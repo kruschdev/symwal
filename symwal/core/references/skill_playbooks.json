@@ -1,0 +1,98 @@
+[
+  {
+    "id": "django-orm-and-runtests",
+    "title": "Django ORM & Test Runner Playbook",
+    "repo_markers": ["tests/runtests.py", "django"],
+    "require_trigger": false,
+    "triggers": "django queryset clone lookup expression deconstruct migration model form field",
+    "guidance": "Django repo: pass tests/<app>/tests.py to audit (executes tests/runtests.py --parallel=1). On QuerySet changes, copy new attributes inside _clone(); on Lookup or Expression edits, keep deconstruct() and get_source_expressions() consistent."
+  },
+  {
+    "id": "sympy-three-valued-logic",
+    "title": "SymPy Three-Valued Logic & Expression Tree Playbook",
+    "repo_markers": ["sympy"],
+    "require_trigger": false,
+    "triggers": "sympy expr is_zero assumptions simplify doit Matrix Basic Pow Mul Add",
+    "guidance": "SymPy repo: assumptions use 3-valued fuzzy logic (True, False, None) so test expr.is_zero is True or fuzzy_not, never truthy not expr.is_zero! Preserve expr.func(*expr.args) rebuild invariance and S.Zero / S.One singletons."
+  },
+  {
+    "id": "sklearn-estimator-api",
+    "title": "scikit-learn Estimator Contract Playbook",
+    "repo_markers": ["sklearn"],
+    "require_trigger": false,
+    "triggers": "sklearn estimator fit predict transform sample_weight check_is_fitted validate_data",
+    "guidance": "scikit-learn repo: never mutate __init__ parameters inside fit (store fitted state on trailing-underscore attributes like self.n_features_in_); propagate sample_weight consistently and call check_is_fitted(self) in predict/transform."
+  },
+  {
+    "id": "scientific-xarray-astropy-mpl",
+    "title": "Scientific Python Metadata & Headless Playbook",
+    "repo_markers": ["xarray", "astropy", "lib/matplotlib"],
+    "require_trigger": false,
+    "triggers": "xarray astropy matplotlib coords attrs quantity units dtype plot figure",
+    "guidance": "Scientific Python repo: preserve Quantity/unit/dtype metadata and DataArray coords/attrs (keep_attrs); use MPLBACKEND=Agg for headless matplotlib verification and np.testing.assert_allclose for floating-point checks."
+  },
+  {
+    "id": "sphinx-pytest-internals",
+    "title": "Sphinx & Pytest Plugin State Playbook",
+    "repo_markers": ["sphinx", "src/_pytest"],
+    "require_trigger": false,
+    "triggers": "sphinx autodoc directive domain fixture conftest pytester collection marker",
+    "guidance": "Sphinx/pytest repo: inspect testing/ alongside tests/ for coupled regression suites; preserve BuildEnvironment domain state across incremental builds and restore any mutated sys.modules or monkeypatched globals."
+  },
+  {
+    "id": "requests-httpx-http-wire",
+    "title": "HTTP Wire, Content-Length & Stream Lifecycle Playbook",
+    "repo_markers": ["src/requests", "src/httpx"],
+    "require_trigger": false,
+    "triggers": "requests httpx super_len JSONDecodeError reduce pickle keepalive stream header redirect url",
+    "guidance": "HTTP client/server repo: use UTF-8 byte length len(s.encode('utf-8')) rather than char len(s) for str bodies in super_len/Content-Length; implement __reduce__ when pickling multi-inheritance exceptions; drain/close active streams on exit."
+  },
+  {
+    "id": "fastapi-callable-and-pep695-deps",
+    "title": "Callable Unwrapping & PEP 695 Dependency Playbook",
+    "repo_markers": ["fastapi"],
+    "require_trigger": true,
+    "triggers": "unwrap partial callable __call__ TypeAliasType pep695 forwardref signature dependant wrapped generator",
+    "guidance": "Callable/PEP695 dependency resolution: inspect.unwrap on a callable class instance inspects the instance unless unwrapping .__call__; handle functools.partial, sync/async/generator wrappers, and PEP 695 TypeAliasType.__value__."
+  },
+  {
+    "id": "fastapi-router-facade-and-scopes",
+    "title": "FastAPI & APIRouter Facade Parity Playbook",
+    "repo_markers": ["fastapi"],
+    "require_trigger": true,
+    "triggers": "APIRouter include_router SecurityScopes Security Depends vibe frontend mount low_priority prefix circular",
+    "guidance": "FastAPI/APIRouter parity: mirror new route helpers on both APIRouter and FastAPI with full explicit sibling parameter lists (never collapse into **kwargs); keep SecurityScopes isolated per dependency branch and make Depends/Security hashable."
+  },
+  {
+    "id": "rich-prompt-and-export-templates",
+    "title": "Rich Prompt & HTML/SVG Export Playbook",
+    "repo_markers": ["rich"],
+    "require_trigger": true,
+    "triggers": "PromptBase case_sensitive choices check_choice process_response CONSOLE_HTML_FORMAT CONSOLE_SVG_FORMAT export_html save_svg",
+    "guidance": "Rich prompt/export contract: when case_sensitive is False, validate in check_choice AND return the matching canonical item from self.choices in process_response; in CONSOLE_HTML_FORMAT/SVG templates, escape CSS braces as {{ }} and keep existing placeholders."
+  },
+  {
+    "id": "sse-crlf-and-html-escaping",
+    "title": "SSE Line-Break & HTML/Swagger Escaping Playbook",
+    "repo_markers": [],
+    "require_trigger": true,
+    "triggers": "sse event_stream ServerSentEvent newline crlf carriage swagger oauth html escape script json",
+    "guidance": "Protocol line-break & HTML safety: reject CR (\\r), LF (\\n), and CRLF (\\r\\n) across all single-line SSE/header fields (event, id, retry); escape HTML special chars and '</' inside embedded Swagger/OAuth script configs."
+  },
+  {
+    "id": "regex-redos-linear-guard",
+    "title": "Linear-Time Regex & ReDoS Elimination Playbook",
+    "repo_markers": [],
+    "require_trigger": true,
+    "triggers": "redos backtracking stall catastrophic regex lookahead repeated long_input latency punctuation_spam",
+    "guidance": "ReDoS elimination: nested quantifiers or '(?!.*\\b...\\b).*?\\b...' lookahead+lazy-dot cause O(N^2) CPU stalls on 5KB inputs; split negative lookaheads into separate fast re.search checks or bound quantifiers."
+  },
+  {
+    "id": "polyglot-go-ts-rust",
+    "title": "Polyglot Go / TypeScript / Rust Playbook",
+    "repo_markers": ["go.mod", "Cargo.toml", "package.json"],
+    "require_trigger": false,
+    "triggers": "golang rust typescript javascript cargo npm vitest jest",
+    "guidance": "Polyglot repo: search and inspect .ts/.js/.go/.rs/.java/.cpp files via grep and peek; stage newly created source files via git add -N and run narrow single-package go test / cargo test / npm test via run_command."
+  }
+]

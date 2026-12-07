@@ -1,0 +1,5 @@
+SymWAL
+Copyright (c) 2026 kruschdev (https://github.com/kruschdev/symwal)
+
+Portions of symwal/core/scripts/symwal.py are derived from
+huggingface/pybot, licensed under the Apache License, Version 2.0.

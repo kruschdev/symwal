@@ -1,0 +1,686 @@
+"""Standalone unit & integration tests for SymWALStore, zero-dep MCP server, CLI, and release hygiene."""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import os
+import re
+import sqlite3
+import subprocess
+import time
+from pathlib import Path
+
+import pytest
+
+from symwal import DEFAULT_MODEL_PROFILES, SymWALStore, resolve_store_dir
+from symwal.mcp_server import (
+    SYMWAL_MCP_TOOLS,
+    dispatch_mcp_tool_sync,
+    handle_jsonrpc_request,
+    parse_ollama_tool_call,
+)
+from symwal.mcp_server import main as cli_main
+from symwal.mcp_server import main_mcp as cli_main_mcp
+from symwal.store import sanitize_model_slug
+
+RELEASE_ROOT = Path(__file__).resolve().parents[1]
+
+
+def _init_git_repo(ws: Path) -> None:
+    ws.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["git", "init", "-q", "-b", "main"], cwd=ws, check=True)
+    subprocess.run(["git", "config", "user.name", "Test User"], cwd=ws, check=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=ws, check=True)
+    (ws / "pkg").mkdir(exist_ok=True)
+    (ws / "tests").mkdir(exist_ok=True)
+    (ws / "pkg" / "__init__.py").write_text("", encoding="utf-8")
+    (ws / "pkg" / "billing.py").write_text(
+        'def compute_fee(amount: float, rate: float = 0.05) -> float:\n'
+        '    """Compute a fee.\n'
+        + "".join(f"    Extra docstring line {i}.\n" for i in range(20))
+        + '    """\n'
+        '    return round(amount * rate, 2)\n',
+        encoding="utf-8",
+    )
+    (ws / "pkg" / "router.js").write_text(
+        "export function routeRequest(req) {\n  return handleHealth(req);\n}\n"
+        "export function handleHealth(req) {\n  return { ok: true, path: req?.path || '/' };\n}\n",
+        encoding="utf-8",
+    )
+    (ws / "tests" / "test_billing.py").write_text(
+        "from pkg.billing import compute_fee\n\n"
+        "def test_compute_fee() -> None:\n"
+        "    assert compute_fee(100.0) == 5.0\n",
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "add", "."], cwd=ws, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=ws, check=True)
+
+
+def test_store_bundle_peek_ticket_audit_compact_and_isolation(tmp_path: Path) -> None:
+    store = SymWALStore(tmp_path / "store")
+    repo = tmp_path / "sample_repo"
+    _init_git_repo(repo)
+
+    seeded = store.seed_fleet_models()
+    assert len(seeded) == len(DEFAULT_MODEL_PROFILES)
+
+    # Turn-1 compound bundle indexes Python + JS symbols and folds long docstrings
+    b1 = store.query_bundle(repo_path=repo, query="compute_fee routeRequest", model_id="qwen3-coder:30b", session_id="s1")
+    assert b1["indexed_symbols"] >= 3
+    assert b1["auto_peek"]
+    assert any("folded" in body.lower() for body in b1["auto_peek"].values())
+
+    # Turn-2 deduplicates previously shown auto_peek spans in the same session
+    b2 = store.query_bundle(repo_path=repo, query="compute_fee routeRequest", model_id="qwen3-coder:30b", session_id="s1")
+    assert b2.get("already_shown_in_prior_init")
+
+    # Multi-span peek works for both Python and JS
+    pk = store.peek_spans(repo_path=repo, targets=["pkg/billing.py:1-30", "pkg/router.js:1-10"], model_id="gemma4:e4b", session_id="s1")
+    assert len(pk["peeks"]) == 2
+
+    # Ticket lifecycle: write -> supersede -> certify -> resolve
+    t1 = store.manage_ticket(
+        repo_path=repo,
+        action="write",
+        model_id="qwen3-coder:30b",
+        session_id="s1",
+        root_cause="Rounding precision edge case",
+        work_items="pkg/billing.py:1-25",
+    )
+    assert t1["active_ticket"]["ticket_id"] == 1
+
+    t2 = store.manage_ticket(
+        repo_path=repo,
+        action="write",
+        model_id="qwen3-coder:30b",
+        session_id="s1",
+        root_cause="Updated hypothesis after checking decimal rate",
+        work_items="pkg/billing.py:1-25",
+        reason="Prior hypothesis did not match failing input",
+    )
+    assert t2["active_ticket"]["supersedes_id"] == 1
+    assert len(t2["superseded_tombstones"]) == 1
+
+    cert = store.manage_ticket(
+        repo_path=repo,
+        action="certify",
+        model_id="qwen3-coder:30b",
+        session_id="s1",
+        target_span="pkg/billing.py:1-24",
+        note="verified",
+    )
+    assert cert["certified"] == "pkg/billing.py:1-24"
+
+    res = store.manage_ticket(
+        repo_path=repo,
+        action="resolve",
+        model_id="qwen3-coder:30b",
+        session_id="s1",
+        reason="Clean pass",
+    )
+    assert res["resolved_ticket_id"] == 2
+
+    # Read-only audit passes cleanly
+    aud = store.audit_workspace(repo_path=repo, model_id="qwen3-coder:30b", session_id="s1", read_only=True)
+    assert aud["ok"] is True
+    assert aud["verdict"] == "CLEAN_READ_ONLY"
+
+    # Model-specific guardrails stay isolated per model
+    store.remember_guardrail("gemma4:e2b", "custom_rule_e2b", "Always check return types.", category="custom")
+    status = store.status_summary()
+    e2b = next(m for m in status["models"] if m["model_id"] == "gemma4:e2b")
+    q30 = next(m for m in status["models"] if m["model_id"] == "qwen3-coder:30b")
+    assert e2b["unpromoted_learned_guardrails"] == 1
+    assert q30["unpromoted_learned_guardrails"] == 0
+
+    # Compaction succeeds
+    comp = store.compact_stores(max_peek_age_hours=168.0, dry_run=True)
+    assert comp["dry_run"] is True
+    assert comp["models_count"] >= len(DEFAULT_MODEL_PROFILES)
+
+
+def test_mcp_jsonrpc_and_cli_standalone(tmp_path: Path, capsys) -> None:
+    store_dir = tmp_path / "mcp_store"
+    store = SymWALStore(store_dir)
+    repo = tmp_path / "mcp_repo"
+    _init_git_repo(repo)
+
+    init_resp = handle_jsonrpc_request({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}, store)
+    assert init_resp["result"]["serverInfo"] == {"name": "symwal", "version": "0.1.0"}
+
+    list_resp = handle_jsonrpc_request({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}, store)
+    tools = list_resp["result"]["tools"]
+    assert len(tools) == len(SYMWAL_MCP_TOOLS) == 5
+    for tool in tools:
+        ann = tool["annotations"]
+        for key in ("title", "readOnlyHint", "destructiveHint", "idempotentHint", "openWorldHint"):
+            assert key in ann
+
+    call_resp = handle_jsonrpc_request(
+        {
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {"name": "symwal_bundle", "arguments": {"repo_path": str(repo), "query": "compute_fee"}},
+        },
+        store,
+    )
+    payload = json.loads(call_resp["result"]["content"][0]["text"])
+    assert payload["ok"] is True
+    assert payload["data"]["indexed_symbols"] >= 2
+
+    bad_resp = handle_jsonrpc_request(
+        {
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {"name": "symwal_bundle", "arguments": {}},
+        },
+        store,
+    )
+    assert bad_resp["result"]["isError"] is True
+
+    # CLI commands
+    assert cli_main(["--store-dir", str(store_dir), "status"]) == 0
+    cli_out = json.loads(capsys.readouterr().out)
+    assert cli_out["ok"] is True
+
+    assert cli_main(["--store-dir", str(store_dir), "--repo", str(repo), "peek", "pkg/billing.py:1-25"]) == 0
+    peek_out = json.loads(capsys.readouterr().out)
+    assert peek_out["ok"] is True
+    assert "pkg/billing.py:1-25" in peek_out["peeks"]
+
+
+def test_resolve_store_dir_honors_xdg_and_env(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.delenv("SYMWAL_STORE_DIR", raising=False)
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "xdg"))
+    resolved = resolve_store_dir()
+    assert resolved == (tmp_path / "xdg" / "symwal").resolve()
+    assert (resolved / "models").is_dir()
+    assert (resolved / "repos").is_dir()
+
+
+def test_public_release_zero_private_leaks() -> None:
+    forbidden_ip_path = re.compile(
+        r"192\.168\.|100\.\d+\.\d+\.\d+|/(?:home|Users)/[a-z0-9_-]+/",
+        re.IGNORECASE,
+    )
+    banned_token_sha256 = {
+        "a70321ab8c2bbef91d4958067f00205d4152a4dbfc48cb33d1c88350d759eb30",
+        "cf87d74d2d82a433e13d8848363cbe809f19ab5d362af8b864470a9119088598",
+        "9183217072747794e2e670c6274a5a695ffd0dce0e17d1405f7aa698f213a7e6",
+        "e53c32ac50a80f395db083844928da3c200eb74de56d1904f54e716c8fa1170c",
+        "0cf9f688c32cbc385b43bd49db6b81b9dae1c04f66cb2d1033f7056e5628e9a5",
+        "193f08ec5a834c5a7857505309f9c4f9763e515a8455b6da90a56958777b6486",
+        "6b098f9bbb25e8b649dede6c680181727a75e9e22b79f8343ee3450b0e08498b",
+        "381ae9644b597ded9fc8bb81652b516bc45552c50e2048ad9aa4582f18d17f77",
+        "ed772833ec1cc7183c90cefa25a071e27f3c952ce967d5830787cfedeb741e81",
+        "73563c255d8ee20287fcfec0619d4d94e21255360293d5ee64f17b4ab39076c6",
+    }
+    word_re = re.compile(r"[A-Za-z0-9_-]{3,}")
+    leaks: list[str] = []
+    scan_paths = (
+        list((RELEASE_ROOT / "symwal").rglob("*.py"))
+        + list((RELEASE_ROOT / "tests").rglob("*.py"))
+        + [
+            RELEASE_ROOT / "symwal" / "core" / "SKILL.md",
+            RELEASE_ROOT / "README.md",
+            RELEASE_ROOT / "pyproject.toml",
+            RELEASE_ROOT / "NOTICE",
+        ]
+    )
+    for path in scan_paths:
+        text = path.read_text(encoding="utf-8")
+        for idx, line in enumerate(text.splitlines(), 1):
+            if path.name != "test_store_and_mcp.py" and forbidden_ip_path.search(line):
+                leaks.append(f"{path.relative_to(RELEASE_ROOT)}:{idx}: {line.strip()[:120]}")
+                continue
+            for tok in word_re.findall(line):
+                digest = hashlib.sha256(f"symwal-guard:{tok.lower()}".encode()).hexdigest()
+                if digest in banned_token_sha256:
+                    leaks.append(f"{path.relative_to(RELEASE_ROOT)}:{idx}: banned token digest {digest[:12]}")
+                    break
+    assert leaks == [], f"Private/legacy references leaked into release repo: {leaks}"
+
+
+def test_mcp_cli_boolean_coercion_jsonrpc_and_subcommand_flags(tmp_path: Path, capsys) -> None:
+    store_dir = tmp_path / "cli_store"
+    repo = tmp_path / "cli_repo"
+    _init_git_repo(repo)
+    scratch = repo / "scratch_repro.py"
+    scratch.write_text("print('keep me')\n", encoding="utf-8")
+
+    # 1. `symwal status` is read-only and does not seed models into a fresh store
+    assert cli_main(["status", "--store-dir", str(store_dir)]) == 0
+    st_out = json.loads(capsys.readouterr().out)
+    assert st_out["ok"] is True
+    assert st_out["models_count"] == 0
+
+    # 2. Subcommands accept trailing --repo / --model / --store-dir as documented in README
+    assert cli_main(["bundle", "--store-dir", str(store_dir), "--repo", str(repo), "--model", "gemma4:e4b", "compute_fee"]) == 0
+    b_out = json.loads(capsys.readouterr().out)
+    assert b_out["ok"] is True
+    assert b_out["model_id"] == "gemma4:e4b"
+
+    assert cli_main(["peek", "--store-dir", str(store_dir), "--repo", str(repo), "pkg/billing.py:1-10"]) == 0
+    pk_out = json.loads(capsys.readouterr().out)
+    assert pk_out["ok"] is True
+    assert "pkg/billing.py:1-10" in pk_out["peeks"]
+
+    # 3. `main_mcp` handles `--store-dir mcp` without colliding with `mcp` subcommand detection
+    mcp_dir = tmp_path / "mcp"
+    store = SymWALStore(store_dir)
+    # Invoke via patched run_stdio_server to confirm `--mcp` is prepended even when an arg is named "mcp"
+    import symwal.mcp_server as mcp_mod
+
+    seen_dirs: list[Path] = []
+    orig_stdio = mcp_mod.run_stdio_server
+    try:
+        def _fake_stdio(st: SymWALStore) -> int:
+            seen_dirs.append(st.store_dir)
+            return 0
+
+        mcp_mod.run_stdio_server = _fake_stdio
+        assert cli_main_mcp(["--store-dir", str(mcp_dir)]) == 0
+        assert seen_dirs == [mcp_dir.resolve()]
+    finally:
+        mcp_mod.run_stdio_server = orig_stdio
+
+    # 4. `repro_cmd` is advertised in `symwal_ticket` schema
+    tkt_tool = next(t for t in SYMWAL_MCP_TOOLS if t["name"] == "symwal_ticket")
+    assert "repro_cmd" in tkt_tool["inputSchema"]["properties"]
+
+    # 5. String `"false"` / `"0"` never coerce to True (e.g., clean_scratch="false" preserves scratch file)
+    aud_resp = handle_jsonrpc_request(
+        {
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": {
+                "name": "symwal_audit",
+                "arguments": {
+                    "repo_path": str(repo),
+                    "read_only": "true",
+                    "clean_scratch": "false",
+                },
+            },
+        },
+        store,
+    )
+    aud_payload = json.loads(aud_resp["result"]["content"][0]["text"])
+    assert aud_payload["ok"] is True
+    assert aud_payload["data"]["verdict"] == "CLEAN_READ_ONLY"
+    assert scratch.exists()
+
+    # 6. `global_scope=None` and `""` preserve True default; `audit_ok=""` stays None; unknown `symwal_memory` action returns isError
+    for raw_gs in (None, ""):
+        mem_ok = handle_jsonrpc_request(
+            {
+                "jsonrpc": "2.0",
+                "id": 11,
+                "method": "tools/call",
+                "params": {
+                    "name": "symwal_memory",
+                    "arguments": {
+                        "action": "remember_guardrail",
+                        "model_id": "gemma4:e4b",
+                        "pattern_key": "keep_global",
+                        "rule_text": "Global default rule.",
+                        "global_scope": raw_gs,
+                    },
+                },
+            },
+            store,
+        )
+        mem_payload = json.loads(mem_ok["result"]["content"][0]["text"])
+        assert mem_payload["ok"] is True
+        assert mem_payload["data"]["scope"] == "global"
+
+    arb_empty_ok = handle_jsonrpc_request(
+        {
+            "jsonrpc": "2.0",
+            "id": 110,
+            "method": "tools/call",
+            "params": {
+                "name": "symwal_memory",
+                "arguments": {
+                    "action": "arbitrate_turn",
+                    "repo_path": str(repo),
+                    "model_id": "gemma4:e4b",
+                    "session_id": "empty-bool",
+                    "post_action": "audit",
+                    "audit_ok": "",
+                },
+            },
+        },
+        store,
+    )
+    arb_empty_payload = json.loads(arb_empty_ok["result"]["content"][0]["text"])
+    assert arb_empty_payload["ok"] is True
+    assert arb_empty_payload["data"]["arbitrated_phase"] != "PHASE_3_REPAIR_DEFECT"
+
+    mem_bad = handle_jsonrpc_request(
+        {
+            "jsonrpc": "2.0",
+            "id": 12,
+            "method": "tools/call",
+            "params": {"name": "symwal_memory", "arguments": {"action": "bogus_action"}},
+        },
+        store,
+    )
+    assert mem_bad["result"]["isError"] is True
+
+    # 7. JSON-RPC notification (`"id"` absent) returns None even with invalid params; `"id": null` returns error
+    assert handle_jsonrpc_request({"jsonrpc": "2.0", "method": "ping", "params": ["bad"]}, store) is None
+    null_id_resp = handle_jsonrpc_request({"jsonrpc": "2.0", "id": None, "method": "ping", "params": ["bad"]}, store)
+    assert null_id_resp is not None and null_id_resp["error"]["code"] == -32602
+
+    # 8. `handle_jsonrpc_request` works cleanly inside an active asyncio event loop
+    async def _call_inside_loop() -> dict | None:
+        return handle_jsonrpc_request(
+            {
+                "jsonrpc": "2.0",
+                "id": 13,
+                "method": "tools/call",
+                "params": {"name": "symwal_memory", "arguments": {"action": "status"}},
+            },
+            store,
+        )
+
+    loop_resp = asyncio.run(_call_inside_loop())
+    assert loop_resp is not None and json.loads(loop_resp["result"]["content"][0]["text"])["ok"] is True
+
+    # 9. `parse_ollama_tool_call` never raises on malformed JSON or non-dict arguments
+    assert parse_ollama_tool_call({"tool_calls": [{"function": {"name": "symwal_peek", "arguments": "{bad"}}]}) is None
+    assert parse_ollama_tool_call({"tool_calls": [{"function": {"name": "symwal_peek", "arguments": "[1,2]"}}]}) is None
+    assert parse_ollama_tool_call({"content": '{"name": "symwal_peek", "arguments": [1, 2]}'}) is None
+
+
+def test_store_security_containment_ts_indexing_and_sweep_invariants(tmp_path: Path) -> None:
+    store = SymWALStore(tmp_path / "sec_store")
+    repo = tmp_path / "sec_repo"
+    _init_git_repo(repo)
+
+    # 1. Symlink escaping workspace is skipped during indexing & blocked in replace_span / certify
+    outside = tmp_path / "secret_outside.py"
+    outside.write_text("def leaked_secret_fn():\n    return 42\n", encoding="utf-8")
+    escape_link = repo / "pkg" / "escape.py"
+    escape_link.symlink_to(outside)
+
+    # Also add a TS file with generics/modifiers/return types and a __tests__ file
+    (repo / "pkg" / "service.ts").write_text(
+        "export abstract class RepoClient<T> {\n"
+        "  public async fetchItem<R>(id: string): Promise<R> {\n"
+        "    return parseResult(id);\n"
+        "  }\n"
+        "}\n"
+        "export function parseResult<T>(raw: string): T {\n"
+        "  return raw as unknown as T;\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    (repo / "pkg" / "__tests__").mkdir(exist_ok=True)
+    (repo / "pkg" / "__tests__" / "service.ts").write_text(
+        "export function helperInTests(): void {}\n",
+        encoding="utf-8",
+    )
+
+    bundle = store.query_bundle(repo_path=repo, query="leaked_secret_fn fetchItem parseResult", model_id="gemma4:e4b")
+    repo_conn, _, _ = store._open_repo_db(repo)
+    try:
+        syms = {r[0]: (r[1], r[2]) for r in repo_conn.execute("SELECT qualname, filepath, is_test FROM symbols").fetchall()}
+    finally:
+        repo_conn.close()
+    assert "leaked_secret_fn" not in syms
+    assert "RepoClient" in syms and syms["RepoClient"][1] == 0
+    assert "fetchItem" in syms and syms["fetchItem"][1] == 0
+    assert "parseResult" in syms and syms["parseResult"][1] == 0
+    assert "helperInTests" in syms and syms["helperInTests"][1] == 1
+    assert bundle["indexed_symbols"] >= 4
+
+    with pytest.raises(ValueError, match="symlink"):
+        store.replace_span(repo_path=repo, target_span="pkg/escape.py:1-2", new_code="x = 1\n")
+    with pytest.raises(ValueError, match="symlink"):
+        store.manage_ticket(repo_path=repo, action="certify", target_span="pkg/escape.py:1-2")
+    dir_link = repo / "pkg_link"
+    dir_link.symlink_to(repo / "pkg")
+    with pytest.raises(ValueError, match="symlink"):
+        store.replace_span(repo_path=repo, target_span="pkg_link/billing.py:1-2", new_code="x = 1\n")
+    with pytest.raises(ValueError, match="symlink"):
+        store.manage_ticket(repo_path=repo, action="certify", target_span="pkg_link/billing.py:1-2")
+
+    # 2. Case-insensitive protected file denylist & malformed line ranges rejected
+    (repo / "license.txt").write_text("Apache 2.0\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="Forbidden"):
+        store.replace_span(repo_path=repo, target_span="license.txt:1-1", new_code="MIT\n")
+    with pytest.raises(ValueError, match="Malformed"):
+        store.replace_span(repo_path=repo, target_span="pkg/billing.py:1-abc", new_code="x = 1\n")
+    with pytest.raises(ValueError, match="Invalid line range"):
+        store.manage_ticket(repo_path=repo, action="certify", target_span="pkg/billing.py:999-1000")
+    with pytest.raises(ValueError, match="Unsupported manage_ticket action"):
+        store.manage_ticket(repo_path=repo, action="delete_all")
+
+    # 3. Deletion in replace_span shifts downstream function right at `s_ln` cleanly
+    (repo / "pkg" / "shift.py").write_text(
+        "# remove line 1\n"
+        "# remove line 2\n"
+        "def after_delete() -> int:\n"
+        "    return 1\n",
+        encoding="utf-8",
+    )
+    rep = store.replace_span(repo_path=repo, target_span="pkg/shift.py:1-2", new_code="")
+    assert rep["line_shift_delta"] == -2
+    assert "after_delete" in rep.get("updated_downstream_symbol_spans", {})
+
+    # 4. Read-only audit skips FIFOs and symlinks safely without hanging
+    fifo_path = repo / "pkg" / "hang_fifo.py"
+    if hasattr(os, "mkfifo"):
+        os.mkfifo(fifo_path)
+    ro_aud = store.audit_workspace(repo_path=repo, model_id="gemma4:e4b", read_only=True)
+    assert ro_aud["ok"] is True
+
+    # 5. Newer peer certification in shared sweep is not wiped by stale per-model row
+    (repo / "pkg" / "billing.py").write_text("def compute_fee(amount: float) -> float:\n    return amount * 0.05\n", encoding="utf-8")
+    store.manage_ticket(repo_path=repo, action="certify", model_id="gemma4:e4b", session_id="sweep:sec", target_span="pkg/billing.py:1-2")
+    time.sleep(0.02)
+    (repo / "pkg" / "billing.py").write_text("def compute_fee(amount: float) -> float:\n    return amount * 0.10\n", encoding="utf-8")
+    store.manage_ticket(repo_path=repo, action="certify", model_id="qwen3-coder:30b", session_id="sweep:sec", target_span="pkg/billing.py:1-2")
+    aud_peer = store.audit_workspace(repo_path=repo, model_id="gemma4:e4b", session_id="sweep:sec", read_only=True)
+    assert aud_peer["ok"] is True
+    assert aud_peer["drifted_certified_spans"] == []
+
+    # 6. `sync_sweep_lineage_from_models` is idempotent across repeated calls with 2 models
+    store.manage_ticket(repo_path=repo, action="write", model_id="gemma4:e4b", session_id="s-a", root_cause="Bug A", work_items="pkg/billing.py:1-2")
+    time.sleep(0.02)
+    store.manage_ticket(repo_path=repo, action="write", model_id="qwen3-coder:30b", session_id="s-b", root_cause="Bug B", work_items="pkg/billing.py:1-2")
+    sync1 = store.sync_sweep_lineage_from_models()
+    assert sync1["tickets_synced"] >= 2
+    sync2 = store.sync_sweep_lineage_from_models()
+    assert sync2["tickets_synced"] == 0
+    assert sync2["certified_spans_synced"] == 0
+
+    # 7. Sticky `stored_dirty` clears after git revert
+    store.arbitrate_turn_scope(repo_path=repo, model_id="gemma4:e4b", session_id="hud-1", post_action="edit_file")
+    m_conn, _, _ = store._open_model_db("gemma4:e4b")
+    try:
+        dirty_before = json.loads(
+            m_conn.execute("SELECT dirty_files_json FROM ws_session_hud WHERE session_id = 'hud-1'").fetchone()[0]
+        )
+    finally:
+        m_conn.close()
+    assert "pkg/billing.py" in dirty_before
+    subprocess.run(["git", "checkout", "--", "pkg/billing.py"], cwd=repo, check=True)
+    store.arbitrate_turn_scope(repo_path=repo, model_id="gemma4:e4b", session_id="hud-1", post_action="peek")
+    m_conn, _, _ = store._open_model_db("gemma4:e4b")
+    try:
+        dirty_after = json.loads(
+            m_conn.execute("SELECT dirty_files_json FROM ws_session_hud WHERE session_id = 'hud-1'").fetchone()[0]
+        )
+    finally:
+        m_conn.close()
+    assert "pkg/billing.py" not in dirty_after
+
+    # 8. `remember_guardrail(global_scope=False, repo_path=None)` scopes to repo (not `*`) and rejects punctuation-only keys
+    with pytest.raises(ValueError, match="non-empty"):
+        store.remember_guardrail("gemma4:e4b", "???", "Rule text")
+    old_cwd = os.getcwd()
+    try:
+        os.chdir(repo)
+        scoped = store.remember_guardrail("gemma4:e4b", "local_only", "Keep local.", global_scope=False, repo_path=None)
+        assert scoped["scope"] != "global"
+    finally:
+        os.chdir(old_cwd)
+
+    # 9. `reset_session(repo_path=None, session_id="sweep:...")` clears `repo_seen_peeks`
+    store.peek_spans(repo_path=repo, targets=["pkg/billing.py:1-2"], model_id="gemma4:e4b", session_id="sweep:resetme")
+    store.reset_session(model_id="gemma4:e4b", repo_path=None, session_id="sweep:resetme")
+    r_conn, _, _ = store._open_repo_db(repo)
+    try:
+        rem = r_conn.execute("SELECT COUNT(*) FROM repo_seen_peeks WHERE session_id = 'sweep:resetme'").fetchone()[0]
+        assert rem == 0
+    finally:
+        r_conn.close()
+
+    # 10. Non-profile model slugs with `/` vs `:` do not collide
+    assert sanitize_model_slug("org/custom-model") != sanitize_model_slug("org:custom-model")
+
+    # 11. Symlink store_dir is rejected
+    sym_store = tmp_path / "sym_store"
+    sym_store.symlink_to(tmp_path / "sec_store")
+    with pytest.raises(ValueError, match="symlink"):
+        resolve_store_dir(sym_store)
+
+    # 12. Corrupted SQLite file in models_dir does not crash `compact_stores`
+    (store.models_dir / "corrupt_peer.sqlite").write_bytes(b"not a valid sqlite file")
+    comp = store.compact_stores(dry_run=True)
+    assert comp["dry_run"] is True
+    (store.models_dir / "corrupt_peer.sqlite").unlink()
+    assert sqlite3.sqlite_version  # sanity
+
+
+def test_dry_run_purity_fleet_seed_sync_incremental_peeks_and_profiles_overlay(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 1. compact_stores(dry_run=True) on an empty store creates zero .sqlite files and rejects non-finite/<=0 hours
+    empty_store = SymWALStore(tmp_path / "empty_dry")
+    for bad_hours in (0.0, -2.0, float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="max_peek_age_hours"):
+            empty_store.compact_stores(max_peek_age_hours=bad_hours, dry_run=True)
+    dry_empty = empty_store.compact_stores(max_peek_age_hours=168.0, dry_run=True)
+    assert dry_empty["dry_run"] is True
+    assert list(empty_store.models_dir.glob("*.sqlite")) == []
+
+    # 2. SYMWAL_PROFILES_FILE overlays custom local models/aliases with clean un-suffixed slugs and syncs promoted rules
+    profiles_json = tmp_path / "custom_profiles.json"
+    profiles_json.write_text(
+        json.dumps(
+            {
+                "models": {
+                    "custom-architect:32b": {
+                        "node": "gpu-node-a",
+                        "context_tokens": 32768,
+                        "role": "Primary Architect",
+                        "seed_guardrails": [
+                            ["custom_seed_rule", "phase_budget", "Canonical rule v1 for custom architect."]
+                        ],
+                    },
+                    "gemma4:e2b": {
+                        "seed_guardrails": [
+                            ["extra_overlay_rule", "tool_fallback", "Overlay rule merged onto built-in profile."]
+                        ]
+                    },
+                },
+                "aliases": {"arch32": "custom-architect:32b"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("SYMWAL_PROFILES_FILE", str(profiles_json))
+    assert sanitize_model_slug("arch32") == "custom-architect_32b"
+
+    overlay_store = SymWALStore(tmp_path / "overlay_store")
+    seeded = overlay_store.seed_fleet_models()
+    seeded_ids = {m["model_id"] for m in seeded}
+    assert "custom-architect:32b" in seeded_ids
+
+    # Simulate a locally learned rule later promoted/updated in SYMWAL_PROFILES_FILE
+    _, arch_db = overlay_store.model_db_path("arch32")
+    conn = sqlite3.connect(str(arch_db))
+    conn.execute(
+        "UPDATE model_guardrails SET source = 'learned', rule_text = 'stale draft text', hit_count = 5 WHERE pattern_key = 'custom_seed_rule' AND ws_scope = '*'"
+    )
+    conn.commit()
+    conn.close()
+
+    overlay_store.seed_fleet_models()
+    conn = sqlite3.connect(str(arch_db))
+    row = conn.execute(
+        "SELECT source, hit_count, rule_text FROM model_guardrails WHERE pattern_key = 'custom_seed_rule' AND ws_scope = '*'"
+    ).fetchone()
+    conn.close()
+    assert row == ("fleet_seed", 5, "Canonical rule v1 for custom architect.")
+    summary = overlay_store.status_summary()
+    arch_summary = next(m for m in summary["models"] if m["model_id"] == "custom-architect:32b")
+    assert arch_summary["unpromoted_learned_guardrails"] == 0
+
+    # 3. Repeated query_bundle skips redundant ws_seen_peeks re-inserts when no new spans are added
+    repo = tmp_path / "inc_repo"
+    _init_git_repo(repo)
+    b1 = overlay_store.query_bundle(repo_path=repo, query="compute_fee", model_id="arch32", session_id="sweep:inc")
+    assert b1["auto_peek"]
+    conn = sqlite3.connect(str(arch_db))
+    ts_before = dict(
+        conn.execute("SELECT span_key, created_at FROM ws_seen_peeks WHERE session_id = 'sweep:inc'").fetchall()
+    )
+    conn.close()
+    assert ts_before
+
+    b2 = overlay_store.query_bundle(repo_path=repo, query="compute_fee", model_id="arch32", session_id="sweep:inc")
+    assert b2.get("already_shown_in_prior_init")
+    conn = sqlite3.connect(str(arch_db))
+    ts_after = dict(
+        conn.execute("SELECT span_key, created_at FROM ws_seen_peeks WHERE session_id = 'sweep:inc'").fetchall()
+    )
+    conn.close()
+    assert ts_after == ts_before
+
+    # 4. Warm _open_model_db performs zero SQLite writes when schema, model_meta, and fleet_seed guardrails match
+    m_conn, _, _ = overlay_store._open_model_db("arch32")
+    try:
+        assert m_conn.total_changes == 0
+    finally:
+        m_conn.close()
+
+
+def test_dispatch_mcp_tool_sync_handles_async_handler_with_and_without_running_loop() -> None:
+    tools = [
+        {
+            "name": "echo_async",
+            "description": "Async echo",
+            "inputSchema": {"type": "object", "properties": {"msg": {"type": "string"}}, "required": ["msg"]},
+        }
+    ]
+
+    async def async_handler(_name: str, args: dict) -> dict:
+        await asyncio.sleep(0)
+        return {"echoed": args["msg"]}
+
+    # Without an active event loop
+    res_no_loop = dispatch_mcp_tool_sync(tools, async_handler, "echo_async", {"msg": "outside"})
+    payload_no_loop = json.loads(res_no_loop["content"][0]["text"])
+    assert payload_no_loop["ok"] is True
+    assert payload_no_loop["data"]["echoed"] == "outside"
+
+    # Inside an already-running event loop (must not fail with asyncio.run RuntimeError)
+    async def call_from_running_loop() -> dict:
+        return dispatch_mcp_tool_sync(tools, async_handler, "echo_async", {"msg": "inside"})
+
+    res_in_loop = asyncio.run(call_from_running_loop())
+    payload_in_loop = json.loads(res_in_loop["content"][0]["text"])
+    assert payload_in_loop["ok"] is True
+    assert payload_in_loop["data"]["echoed"] == "inside"
+
+

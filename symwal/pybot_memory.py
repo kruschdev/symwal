@@ -1,0 +1,432 @@
+"""Persistent SymWAL SQLite WAL + FTS5 Memory Bridge for `huggingface/pybot`.
+
+Connects `huggingface/pybot`'s stateless in-RAM `memory: dict` (`bot.runtime.turn(text, memory)`)
+to a durable SQLite WAL + FTS5 store so user facts (`name`, `city`, `places`, `allergies`),
+explicit rule-outs (`not curry`), and long-horizon turn history survive across process restarts
+and extend beyond PyBot's 4-turn `LOOKBACK` window.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import copy
+import json
+import os
+import re
+import sqlite3
+import time
+from collections.abc import Callable, Iterator
+from pathlib import Path
+from typing import Any
+
+from .store import resolve_store_dir, sw_core
+
+_PERSISTED_DICT_KEYS = ("user", "facts_log", "topics", "topic", "meal", "last_answer", "entry_answers")
+_PASSING_ATTEMPT_OUTCOMES = ("READY_TO_SUBMIT", "PASS", "CLEAN_PASS", "CLEAN_READ_ONLY", "OK")
+
+
+def _format_not_this_rows(rows: list[tuple[Any, ...]]) -> list[str]:
+    out: list[str] = []
+    for target, outcome, note in rows:
+        t_s = str(target or "")
+        o_s = str(outcome or "").strip()
+        n_s = str(note or "")[:80]
+        if o_s and n_s:
+            out.append(f"{t_s}[{o_s}]({n_s})")
+        elif o_s:
+            out.append(f"{t_s}[{o_s}]")
+        else:
+            out.append(f"{t_s}({n_s})")
+    return out
+
+
+def _json_safe(obj: Any, depth: int = 0) -> Any:
+    if depth > 6:
+        return str(obj)
+    if obj is None or isinstance(obj, (bool, int, float, str)):
+        return obj
+    if isinstance(obj, (list, tuple, set, frozenset)):
+        return [_json_safe(x, depth + 1) for x in list(obj)[:64]]
+    if isinstance(obj, dict):
+        return {str(k): _json_safe(v, depth + 1) for k, v in list(obj.items())[:64]}
+    return str(obj)
+
+
+def _sanitize_session_id(session_id: str) -> str:
+    cleaned = re.sub(r"[^a-zA-Z0-9_.-]+", "_", session_id.strip())
+    return cleaned[:80] or "default"
+
+
+class PyBotSymWALMemory:
+    """Durable SQLite WAL + FTS5 episodic & fact memory wrapper around `pybot`'s `turn(text, memory)`."""
+
+    def __init__(self, session_id: str = "default", store_dir: str | Path | None = None, max_recent_turns: int = 8) -> None:
+        base = resolve_store_dir(store_dir)
+        self.db_dir = base / "pybot"
+        self.db_dir.mkdir(parents=True, exist_ok=True)
+        with contextlib.suppress(OSError):
+            os.chmod(self.db_dir, 0o700)
+        self.session_id = _sanitize_session_id(session_id)
+        self.db_path = self.db_dir / f"pybot_{self.session_id}.sqlite"
+        self.max_recent_turns = max(4, int(max_recent_turns))
+        self._init_schema()
+        self.memory: dict[str, Any] = self.hydrate_memory()
+
+    @contextlib.contextmanager
+    def _db(self, *, immediate: bool = False) -> Iterator[sqlite3.Connection]:
+        conn = sqlite3.connect(
+            str(self.db_path),
+            timeout=10.0,
+            isolation_level=None if immediate else "",
+        )
+        try:
+            try:
+                conn.execute("PRAGMA journal_mode=WAL")
+            except sqlite3.OperationalError:
+                with contextlib.suppress(sqlite3.OperationalError):
+                    conn.execute("PRAGMA journal_mode=MEMORY")
+            conn.execute("PRAGMA synchronous=NORMAL")
+            conn.execute("PRAGMA busy_timeout=10000")
+            if immediate:
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    yield conn
+                    conn.execute("COMMIT")
+                except BaseException:
+                    if conn.in_transaction:
+                        with contextlib.suppress(sqlite3.Error):
+                            conn.execute("ROLLBACK")
+                    raise
+            else:
+                with conn:
+                    yield conn
+        finally:
+            conn.close()
+
+    def _init_schema(self) -> None:
+        with self._db() as conn:
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS session_state (
+                    key TEXT PRIMARY KEY,
+                    json_val TEXT NOT NULL,
+                    updated_at REAL NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS turns (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    turn_idx INTEGER NOT NULL,
+                    user_text TEXT NOT NULL,
+                    bot_reply TEXT NOT NULL,
+                    module TEXT NOT NULL,
+                    created_at REAL NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS facts (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    fact_key TEXT NOT NULL,
+                    fact_value TEXT NOT NULL,
+                    source_text TEXT NOT NULL,
+                    turn_idx INTEGER NOT NULL,
+                    updated_at REAL NOT NULL,
+                    UNIQUE(fact_key, fact_value)
+                );
+                CREATE TABLE IF NOT EXISTS ruled_out (
+                    term TEXT PRIMARY KEY,
+                    source_text TEXT NOT NULL,
+                    created_at REAL NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS attempt_not_this (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    target TEXT NOT NULL,
+                    outcome TEXT NOT NULL,
+                    note TEXT NOT NULL,
+                    created_at REAL NOT NULL
+                );
+                """
+            )
+            with contextlib.suppress(sqlite3.OperationalError):
+                conn.execute(
+                    "CREATE VIRTUAL TABLE IF NOT EXISTS turns_fts USING fts5(user_text, bot_reply, module)"
+                )
+
+    def hydrate_memory(self) -> dict[str, Any]:
+        """Rehydrate PyBot's `memory` dict from SQLite across process restarts."""
+        mem: dict[str, Any] = {}
+        with self._db() as conn:
+            for k, raw_json in conn.execute("SELECT key, json_val FROM session_state").fetchall():
+                try:
+                    mem[k] = json.loads(raw_json)
+                except (json.JSONDecodeError, TypeError, ValueError):
+                    continue
+            recent = conn.execute(
+                "SELECT user_text, bot_reply, module FROM turns ORDER BY id DESC LIMIT ?",
+                (self.max_recent_turns,),
+            ).fetchall()
+            if recent:
+                mem["turns"] = [
+                    {"user": u, "bot": b, "module": m}
+                    for u, b, m in reversed(recent)
+                ]
+            ruled = [r[0] for r in conn.execute("SELECT term FROM ruled_out ORDER BY created_at DESC").fetchall()]
+            if ruled:
+                mem["symwal_ruled_out"] = ruled
+            ph = ",".join("?" for _ in _PASSING_ATTEMPT_OUTCOMES)
+            not_this = _format_not_this_rows(
+                conn.execute(
+                    f"SELECT target, outcome, note FROM attempt_not_this WHERE UPPER(outcome) NOT IN ({ph}) ORDER BY id DESC LIMIT 4",
+                    _PASSING_ATTEMPT_OUTCOMES,
+                ).fetchall()
+            )
+            if not_this:
+                mem["symwal_not_this"] = not_this
+        return mem
+
+    def recall_turns(self, query: str, limit: int = 4) -> list[dict[str, Any]]:
+        """BM25 + PyBot morphological recall over historical turns beyond PyBot's 4-turn window."""
+        safe_limit = max(1, min(int(limit or 4), 50))
+        active_q, ruled_out = sw_core._pybot_parse_ruled_out_and_active_query(query, conversational=True)
+        raw_words = [w for w in re.split(r"[^a-zA-Z0-9]+", active_q.lower()) if len(w) >= 3]
+        clean_roots = [
+            tok
+            for w in raw_words
+            if w not in ruled_out
+            and (tok := re.sub(r"[^a-z0-9_]", "", w)) not in ruled_out
+            and len(tok) >= 3
+        ]
+        clean_forms = [
+            tok
+            for w in raw_words
+            if w not in ruled_out
+            for form in sw_core._pybot_word_forms(w)
+            if form not in ruled_out
+            and (tok := re.sub(r"[^a-z0-9_]", "", form)) not in ruled_out
+            and len(tok) >= 3
+        ]
+        expanded = list(dict.fromkeys([*clean_roots, *clean_forms]))
+        if not expanded:
+            return []
+        fts_q = " OR ".join(f'"{tok}"*' for tok in expanded[:12])
+        with self._db() as conn:
+            try:
+                rows = conn.execute(
+                    """
+                    SELECT t.turn_idx, t.user_text, t.bot_reply, t.module
+                    FROM turns_fts f
+                    JOIN turns t ON t.id = f.rowid
+                    WHERE turns_fts MATCH ?
+                    ORDER BY bm25(turns_fts)
+                    LIMIT ?
+                    """,
+                    (fts_q, safe_limit),
+                ).fetchall()
+            except sqlite3.OperationalError:
+                rows = []
+        return [
+            {"turn_idx": int(idx), "user": u, "bot": b, "module": m}
+            for idx, u, b, m in rows
+        ]
+
+    def get_facts(self) -> dict[str, list[Any]]:
+        out: dict[str, list[Any]] = {}
+        with self._db() as conn:
+            for fk, fv in conn.execute("SELECT fact_key, fact_value FROM facts ORDER BY id").fetchall():
+                try:
+                    parsed = json.loads(fv)
+                except (json.JSONDecodeError, TypeError, ValueError):
+                    parsed = fv
+                out.setdefault(fk, []).append(parsed)
+        return out
+
+    def run_turn(self, bot_turn_fn: Callable[[str, dict[str, Any]], dict[str, Any]], text: str) -> dict[str, Any]:
+        """Execute one `pybot` turn with pre-turn FTS5 recall, rule-out enforcement, and post-turn WAL commit."""
+        _, new_ruled_out = sw_core._pybot_parse_ruled_out_and_active_query(text, conversational=True)
+        now = time.time()
+        memory_snapshot = copy.deepcopy(self.memory)
+        try:
+            if new_ruled_out:
+                cur_ro = list(self.memory.get("symwal_ruled_out") or [])
+                for ro in sorted(new_ruled_out):
+                    if len(ro) >= 3 and ro not in cur_ro:
+                        cur_ro.insert(0, ro)
+                self.memory["symwal_ruled_out"] = cur_ro[:32]
+
+            recalled = self.recall_turns(text, limit=3)
+            if recalled:
+                self.memory["symwal_long_horizon_recall"] = recalled
+            else:
+                self.memory.pop("symwal_long_horizon_recall", None)
+
+            result = bot_turn_fn(text, self.memory)
+            active_ro = [str(x).lower() for x in (self.memory.get("symwal_ruled_out") or []) if len(str(x)) >= 3]
+            reply_txt = str(result.get("reply") or "")
+            candidates = list(result.get("candidates") or [])
+            # Guard against PyBot's `arbiter` re-recommending an explicitly ruled-out item when a clean candidate exists
+            if active_ro and reply_txt and candidates and result.get("module") != "ruled_out":
+                low_rep = reply_txt.lower()
+                if any(re.search(rf"\b{re.escape(ro)}\b", low_rep) for ro in active_ro):
+                    for cand in candidates:
+                        c_rep = str(cand.get("reply") or "")
+                        if c_rep and not any(re.search(rf"\b{re.escape(ro)}\b", c_rep.lower()) for ro in active_ro):
+                            result = {**result, "reply": c_rep, "module": cand.get("module", result.get("module")), "symwal_filtered_ruleout": True}
+                            reply_txt = c_rep
+                            break
+
+            self._checkpoint_after_turn(text, reply_txt, str(result.get("module") or "unknown"), now, new_ruled_out=new_ruled_out)
+            return result
+        except BaseException:
+            self.memory.clear()
+            self.memory.update(memory_snapshot)
+            raise
+
+    def _checkpoint_after_turn(
+        self,
+        user_text: str,
+        bot_reply: str,
+        module_name: str,
+        ts: float,
+        new_ruled_out: set[str] | None = None,
+    ) -> None:
+        with self._db(immediate=True) as conn:
+            if new_ruled_out:
+                for ro in sorted(new_ruled_out):
+                    if len(ro) >= 3:
+                        conn.execute(
+                            "INSERT OR REPLACE INTO ruled_out(term, source_text, created_at) VALUES (?, ?, ?)",
+                            (ro, user_text[:240], ts),
+                        )
+            cur_cnt_row = conn.execute("SELECT COUNT(*) FROM turns").fetchone()
+            turn_idx = int(cur_cnt_row[0]) if cur_cnt_row else 0
+            cur = conn.execute(
+                "INSERT INTO turns(turn_idx, user_text, bot_reply, module, created_at) VALUES (?, ?, ?, ?, ?)",
+                (turn_idx, user_text, bot_reply, module_name, ts),
+            )
+            rowid = cur.lastrowid
+            with contextlib.suppress(sqlite3.OperationalError):
+                conn.execute(
+                    "INSERT INTO turns_fts(rowid, user_text, bot_reply, module) VALUES (?, ?, ?, ?)",
+                    (rowid, user_text, bot_reply, module_name),
+                )
+
+            for k in _PERSISTED_DICT_KEYS:
+                if k in self.memory and self.memory[k] is not None:
+                    conn.execute(
+                        "INSERT OR REPLACE INTO session_state(key, json_val, updated_at) VALUES (?, ?, ?)",
+                        (k, json.dumps(_json_safe(self.memory[k])), ts),
+                    )
+                else:
+                    conn.execute("DELETE FROM session_state WHERE key = ?", (k,))
+
+            for item in list(self.memory.get("facts_log") or []):
+                if isinstance(item, dict) and item.get("key"):
+                    raw_turn = item.get("turn")
+                    if raw_turn is None or raw_turn == "" or isinstance(raw_turn, bool):
+                        eff_turn = turn_idx
+                    else:
+                        try:
+                            eff_turn = int(raw_turn)
+                        except (TypeError, ValueError, OverflowError):
+                            eff_turn = turn_idx
+                    conn.execute(
+                        """
+                        INSERT INTO facts(fact_key, fact_value, source_text, turn_idx, updated_at)
+                        VALUES (?, ?, ?, ?, ?)
+                        ON CONFLICT(fact_key, fact_value) DO NOTHING
+                        """,
+                        (
+                            str(item["key"]),
+                            json.dumps(_json_safe(item.get("value"))),
+                            str(item.get("text") or user_text)[:240],
+                            eff_turn,
+                            ts,
+                        ),
+                    )
+        # Keep in-RAM `turns` bounded while full history lives in SQLite + FTS5
+        if isinstance(self.memory.get("turns"), list) and len(self.memory["turns"]) > self.max_recent_turns:
+            self.memory["turns"] = self.memory["turns"][-self.max_recent_turns :]
+
+    def record_attempt(self, target: str, outcome: str, note: str = "") -> list[str]:
+        """Persist an execution/repair attempt into SQLite `attempt_not_this` (`bot/memory/not_this.py` bridge)."""
+        now = time.time()
+        with self._db() as conn:
+            conn.execute(
+                "INSERT INTO attempt_not_this(target, outcome, note, created_at) VALUES (?, ?, ?, ?)",
+                (str(target)[:120], str(outcome)[:48], str(note)[:220], now),
+            )
+            ph = ",".join("?" for _ in _PASSING_ATTEMPT_OUTCOMES)
+            not_this = _format_not_this_rows(
+                conn.execute(
+                    f"SELECT target, outcome, note FROM attempt_not_this WHERE UPPER(outcome) NOT IN ({ph}) ORDER BY id DESC LIMIT 4",
+                    _PASSING_ATTEMPT_OUTCOMES,
+                ).fetchall()
+            )
+        self.memory["symwal_not_this"] = not_this
+        return not_this
+
+    def arbitrate_turn_scope(
+        self,
+        *,
+        post_action: str = "",
+        dirty_files: list[str] | None = None,
+        audit_ok: bool | None = None,
+        has_undef: bool = False,
+        explore_calls: int = 0,
+    ) -> dict[str, Any]:
+        """PyBot 3-phase `observe -> propose -> arbiter.choose` turn-scope controller backed by SQLite WAL."""
+        now = time.time()
+        with self._db(immediate=True) as conn:
+            st_row = conn.execute("SELECT json_val FROM session_state WHERE key='hud_started_at'").fetchone()
+            started_at: float | None = None
+            if st_row:
+                with contextlib.suppress(ValueError, TypeError):
+                    started_at = float(json.loads(st_row[0]))
+            if started_at is None:
+                started_at = now
+                conn.execute(
+                    "INSERT OR REPLACE INTO session_state(key, json_val, updated_at) VALUES ('hud_started_at', ?, ?)",
+                    (json.dumps(started_at), now),
+                )
+            seq_row = conn.execute("SELECT json_val FROM session_state WHERE key='hud_turn_seq'").fetchone()
+            prev_seq = 0
+            if seq_row:
+                with contextlib.suppress(ValueError, TypeError):
+                    prev_seq = int(json.loads(seq_row[0]))
+            seq = prev_seq + 1
+            conn.execute(
+                "INSERT OR REPLACE INTO session_state(key, json_val, updated_at) VALUES ('hud_turn_seq', ?, ?)",
+                (json.dumps(seq), now),
+            )
+            ph = ",".join("?" for _ in _PASSING_ATTEMPT_OUTCOMES)
+            not_this = _format_not_this_rows(
+                conn.execute(
+                    f"SELECT target, outcome, note FROM attempt_not_this WHERE UPPER(outcome) NOT IN ({ph}) ORDER BY id DESC LIMIT 3",
+                    _PASSING_ATTEMPT_OUTCOMES,
+                ).fetchall()
+            )
+        el_s = round(max(0.0, now - started_at), 1)
+        d_files = list(dirty_files or [])
+        candidates: list[tuple[int, str, str]] = []
+        if audit_ok is True:
+            candidates.append((95, "PHASE_4_SUBMIT_NOW", "Patch verified READY_TO_SUBMIT: finish immediately."))
+        elif post_action in ("replace_span", "write_file", "edit_file"):
+            if has_undef:
+                candidates.append((92, "PHASE_3_FIX_MISSING_IMPORT", "Edit wrote an undefined symbol! Fix missing import/attribute first, then run audit."))
+            else:
+                candidates.append((90, "PHASE_3_MANDATORY_AUDIT", "EDIT_APPLIED_MUST_RUN_AUDIT_NEXT: Edit applied — run audit/verification next BEFORE submitting!"))
+        elif audit_ok is False:
+            sfx = f" Ruled-out prior attempts (do not repeat): {not_this}." if not_this else ""
+            candidates.append((85, "PHASE_3_REPAIR_DEFECT", f"Audit found a defect: fix reported failure via edit_file or replace_span, then re-run audit.{sfx}"))
+        elif not d_files and explore_calls >= 4:
+            candidates.append((75, "PHASE_2_EDIT_NOW", f"Turn {seq} ({explore_calls} explore calls, 0 edits): apply surgical source edit NOW!"))
+        elif d_files and post_action in ("peek", "grep", "init", "search"):
+            candidates.append((72, "PHASE_2_APPLY_REMAINING_EDIT", f"Target spans inspected (prior hunk in {d_files[:3]}): apply remaining edit, then run audit!"))
+        elif d_files:
+            candidates.append((70, "PHASE_3_AUDIT_PENDING", f"Modified {d_files[:3]}: run audit/verification before submitting."))
+        else:
+            candidates.append((50, "PHASE_1_LOCATE_AND_EDIT", "PHASE 1: Batch missing reads via peek, apply surgical fix, then run audit!"))
+        candidates.sort(key=lambda item: -item[0])
+        _, phase_name, scope_instr = candidates[0]
+        return {
+            "turn_hud": f"sw_call={seq} | elapsed={el_s:.0f}s | phase={phase_name}",
+            "arbitrated_phase": phase_name,
+            "turn_scope": scope_instr,
+            "not_this": not_this,
+        }
