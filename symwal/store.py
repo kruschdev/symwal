@@ -2072,11 +2072,15 @@ class SymWALStore:
                     raw_items=raw_items,
                     max_peek_chars=max_peek_chars,
                 )
+                if repo_conn.in_transaction:
+                    repo_conn.commit()
+            except BaseException:
+                if repo_conn.in_transaction:
+                    repo_conn.rollback()
+                raise
             finally:
                 _ACTIVE_REPO_CONN.reset(repo_tok)
                 _SWEEP_NORMALIZE_JIT_PATHS.reset(sweep_tok)
-                if repo_conn.in_transaction:
-                    repo_conn.commit()
             if is_shared_sweep:
                 _prioritize_sweep_production_bundle(repo_conn, bundle, raw_items)
             if not bundle.get("literal_grep_matches") and raw_items:
@@ -2093,6 +2097,74 @@ class SymWALStore:
 
             updated_seen_row = repo_conn.execute("SELECT value FROM temp.meta WHERE key='seen_auto_peeks'").fetchone()
             updated_seen: list[str] = json.loads(updated_seen_row[0]) if updated_seen_row else []
+            if is_shared_sweep and (max_peek_chars is None or max_peek_chars > 0) and not bundle.get("auto_peek"):
+                seen_all = set(seen_peeks) | set(updated_seen)
+                seen_ranges: dict[str, list[tuple[int, int]]] = {}
+                for sp in seen_all:
+                    s_rel, s_sep, s_span = sp.partition(":")
+                    if not s_sep:
+                        continue
+                    s_sl_s, _, s_el_s = s_span.partition("-")
+                    if s_sl_s.isdigit():
+                        s_sl = int(s_sl_s)
+                        s_el = max(s_sl, int(s_el_s)) if s_el_s.isdigit() else s_sl
+                        seen_ranges.setdefault(s_rel, []).append((s_sl, s_el))
+                backfill_candidates = [
+                    *(bundle.get("source_matches") or []),
+                    *(bundle.get("ppr_bridge_symbols") or []),
+                ]
+                backfill_repo_tok = _ACTIVE_REPO_CONN.set(repo_conn)
+                try:
+                    for entry in backfill_candidates:
+                        if _is_secondary_sweep_entry(entry):
+                            continue
+                        span_key = _strip_span_key(entry)
+                        rel, sep, span_part = span_key.partition(":")
+                        if not sep or not rel or _is_test_filepath(rel):
+                            continue
+                        sl_str, _, el_str = span_part.partition("-")
+                        if not sl_str.isdigit():
+                            continue
+                        sl = max(1, int(sl_str))
+                        el = max(sl, int(el_str)) if el_str.isdigit() else sl + 80
+                        el_capped = min(el, sl + 119)
+                        norm_key = f"{rel}:{sl}-{el_capped}"
+                        if (
+                            norm_key in seen_all
+                            or span_key in seen_all
+                            or any(
+                                s_sl == sl
+                                or (el_str.isdigit() and s_sl <= sl and el_capped <= s_el)
+                                or (not el_str.isdigit() and s_sl <= sl <= s_el)
+                                for s_sl, s_el in seen_ranges.get(rel, ())
+                            )
+                        ):
+                            continue
+                        snip = sw_core.read_span(
+                            repo_root,
+                            rel,
+                            sl,
+                            el_capped,
+                            max_lines=120,
+                            max_line_chars=190,
+                            fold_docstrings=True,
+                        )
+                        if snip:
+                            auto_peek_map = bundle.get("auto_peek")
+                            if not isinstance(auto_peek_map, dict):
+                                auto_peek_map = {}
+                                bundle["auto_peek"] = auto_peek_map
+                            auto_peek_map[norm_key] = snip[:max_peek_chars]
+                            updated_seen.append(norm_key)
+                            break
+                    if repo_conn.in_transaction:
+                        repo_conn.commit()
+                except BaseException:
+                    if repo_conn.in_transaction:
+                        repo_conn.rollback()
+                    raise
+                finally:
+                    _ACTIVE_REPO_CONN.reset(backfill_repo_tok)
             new_for_model = [sp for sp in updated_seen if sp not in model_seen_set]
             new_for_repo = [sp for sp in updated_seen if sp not in repo_seen_set] if is_shared_sweep else []
             if new_for_model or new_for_repo:

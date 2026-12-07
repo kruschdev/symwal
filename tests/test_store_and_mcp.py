@@ -684,3 +684,121 @@ def test_dispatch_mcp_tool_sync_handles_async_handler_with_and_without_running_l
     assert payload_in_loop["data"]["echoed"] == "inside"
 
 
+def test_sweep_query_bundle_backfills_unpeeked_production_auto_peek(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import symwal.store as store_mod
+
+    store = SymWALStore(tmp_path / "store")
+    repo = tmp_path / "sample_repo"
+    _init_git_repo(repo)
+
+    session_id = "sweep:sample_repo"
+    b1 = store.query_bundle(repo_path=repo, query="compute_fee", model_id="qwen3-coder:30b", session_id=session_id)
+    assert b1["auto_peek"]
+
+    # Simulate the sweep case where all core auto_peek candidates were already seen (auto_peek == {})
+    orig_query = store_mod.sw_core.query_compound_bundle
+
+    def _empty_auto_peek_bundle(*args, **kwargs):
+        res = orig_query(*args, **kwargs)
+        res["auto_peek"] = {}
+        res["already_shown_in_prior_init"] = ["pkg/billing.py:1-24"]
+        return res
+
+    monkeypatch.setattr(store_mod.sw_core, "query_compound_bundle", _empty_auto_peek_bundle)
+
+    b2 = store.query_bundle(repo_path=repo, query="compute_fee", model_id="qwen3-coder:30b", session_id=session_id)
+    assert len(b2["auto_peek"]) == 1
+    backfilled_key = next(iter(b2["auto_peek"]))
+    assert backfilled_key.startswith("pkg/router.js:")
+    assert not backfilled_key.startswith("tests/")
+
+    # Verify the backfilled span was persisted to both ws_seen_peeks and repo_seen_peeks
+    m_conn, _, _ = store._open_model_db("qwen3-coder:30b")
+    r_conn, ws_hash, _ = store._open_repo_db(repo)
+    try:
+        m_seen = {
+            r[0]
+            for r in m_conn.execute(
+                "SELECT span_key FROM ws_seen_peeks WHERE ws_hash = ? AND session_id = ?", (ws_hash, session_id)
+            ).fetchall()
+        }
+        r_seen = {
+            r[0]
+            for r in r_conn.execute("SELECT span_key FROM repo_seen_peeks WHERE session_id = ?", (session_id,)).fetchall()
+        }
+    finally:
+        m_conn.close()
+        r_conn.close()
+    assert backfilled_key in m_seen
+    assert backfilled_key in r_seen
+
+    # Next call picks the next unpeeked production span instead of repeating backfilled_key
+    b3 = store.query_bundle(repo_path=repo, query="compute_fee", model_id="qwen3-coder:30b", session_id=session_id)
+    assert len(b3["auto_peek"]) == 1
+    second_key = next(iter(b3["auto_peek"]))
+    assert second_key != backfilled_key
+    assert second_key.startswith("pkg/router.js:")
+
+    # Interior span subsumption: if an enclosing range (pkg/billing.py:1-24) is already seen,
+    # an interior candidate (pkg/billing.py:10-20) must be skipped rather than re-peeked.
+    (repo / "pkg" / "extra.py").write_text("def extra_fn() -> int:\n    return 42\n", encoding="utf-8")
+
+    def _subsumed_candidate_bundle(*args, **kwargs):
+        res = orig_query(*args, **kwargs)
+        res["auto_peek"] = {}
+        res["source_matches"] = [
+            "pkg/billing.py:10-20 | inner_method -> def inner_method()",
+            "pkg/extra.py:1-2 | extra_fn -> def extra_fn() -> int",
+        ]
+        res["ppr_bridge_symbols"] = []
+        return res
+
+    monkeypatch.setattr(store_mod.sw_core, "query_compound_bundle", _subsumed_candidate_bundle)
+    b4 = store.query_bundle(repo_path=repo, query="compute_fee", model_id="qwen3-coder:30b", session_id=session_id)
+    assert list(b4["auto_peek"].keys()) == ["pkg/extra.py:1-2"]
+
+    # max_peek_chars <= 0 suppresses backfill and must not burn seen_peeks
+    (repo / "pkg" / "never_seen.py").write_text("def never_seen() -> int:\n    return 0\n", encoding="utf-8")
+
+    def _never_seen_bundle(*args, **kwargs):
+        res = orig_query(*args, **kwargs)
+        res["auto_peek"] = {}
+        res["source_matches"] = ["pkg/never_seen.py:1-2 | never_seen -> def never_seen() -> int"]
+        res["ppr_bridge_symbols"] = []
+        return res
+
+    monkeypatch.setattr(store_mod.sw_core, "query_compound_bundle", _never_seen_bundle)
+    b_zero = store.query_bundle(
+        repo_path=repo, query="compute_fee", model_id="qwen3-coder:30b", session_id=session_id, max_peek_chars=0
+    )
+    assert b_zero["auto_peek"] == {}
+    b_neg = store.query_bundle(
+        repo_path=repo, query="compute_fee", model_id="qwen3-coder:30b", session_id=session_id, max_peek_chars=-5
+    )
+    assert b_neg["auto_peek"] == {}
+
+    # Exception during read_span rolls back uncommitted repo_conn writes instead of committing in finally
+    def _failing_read_span(*_args, **_kwargs):
+        active_conn = store_mod._ACTIVE_REPO_CONN.get()
+        assert active_conn is not None
+        active_conn.execute(
+            "INSERT OR REPLACE INTO repo_jit_cache(cache_key, kind, payload_json, updated_at) VALUES (?, ?, ?, ?)",
+            ("rollback_probe", "test", "{}", time.time()),
+        )
+        raise RuntimeError("simulated read_span failure")
+
+    monkeypatch.setattr(store_mod.sw_core, "read_span", _failing_read_span)
+    with pytest.raises(RuntimeError, match="simulated read_span failure"):
+        store.query_bundle(repo_path=repo, query="compute_fee", model_id="qwen3-coder:30b", session_id=session_id)
+
+    r_conn, _, _ = store._open_repo_db(repo)
+    try:
+        probe = r_conn.execute("SELECT 1 FROM repo_jit_cache WHERE cache_key = 'rollback_probe'").fetchone()
+    finally:
+        r_conn.close()
+    assert probe is None
+
+
+
