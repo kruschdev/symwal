@@ -8,6 +8,17 @@ Zero-dependency Python stdlib (`sqlite3` WAL + `FTS5` + `ast` + `symtable`) out-
 
 SymWAL solves a practical problem I kept hitting with local and compact-context coding models (16K to 32K context windows): agents burn half their budget re-reading giant docstrings, grepping blind, repeating failed hypotheses, and missing undefined imports until after they submit a patch. SymWAL keeps the symbol graph, docstring-folded spans, ticket tombstones, and model-specific failure guardrails out-of-context in fast local SQLite WAL databases and hands the agent only what it needs in one tool call.
 
+## Why SymWAL?
+
+Most coding agent harnesses treat the LLM context window as both a filesystem cache and a scratchpad. That breaks down fast on local models with 16K to 32K windows, and it still wastes latency, tokens, and accuracy on larger cloud models. I built SymWAL around six recurring failure modes I wanted to eliminate once at the tool layer:
+
+- **Context windows get spent on boilerplate instead of code**: A typical agent burns 5 to 15 turns running blind greps, reading entire files, and pulling in 100-line docstrings before it ever sees the executable body of a function. SymWAL folds oversized docstrings automatically and packs the symbol hits, 2-to-3 hop call bridges, and folded `auto_peek` spans into a single Turn-1 call (`symwal_bundle`), while `ws_seen_peeks` prevents re-injecting the same spans on later turns.
+- **Literal grep misses structural blast radius**: Text search finds matching strings, not callers, callees, or intra-class `self.<sym>` consumers. Without a call graph, an agent patches one function and silently breaks a caller two hops away. SymWAL maintains an mtime-incremental AST + FTS5 + Personalized PageRank graph in local SQLite so structural lookups stay around 80 to 130 ms with no external index service.
+- **Agents loop on dead hypotheses across turns and compactions**: After a failed test run or a context compaction, models frequently retry the exact fix that already failed or overwrite a span they already verified. SymWAL stores `ACTIVE -> SUPERSEDED` hypothesis tickets (`why_superseded_DO_NOT_REPEAT`) and SHA-256 `certify` locks in SQLite so dead ends persist across compactions without bloating every turn, and verified code cannot drift unnoticed.
+- **Avoidable patch defects should be caught before submission**: Coding models regularly introduce missing imports, `NameError` regressions, accidental line-number gutters, or truncated file rewrites. SymWAL guards edits on write (`replace_span` syntax checks, gutter stripping, and module-wipe protection) and runs a single baseline-grounded `symwal_audit` pass (`compile()`, `symtable` undefined-symbol delta, import probes, narrow `pytest`, and counterfactual `HEAD` checks) before the agent declares victory.
+- **Different models have different failure patterns**: A compact local model and a frontier cloud model do not make the same mistakes. Dumping every lesson into one shared memory file pollutes strong models with guardrails meant for smaller ones. SymWAL splits the shared repository AST cache (`repos/`) from isolated per-model SQLite WAL brains (`models/<model_slug>.sqlite`), so each model learns procedural guardrails from its own audit history.
+- **Zero-dependency, offline-first infrastructure**: I wanted symbol navigation, pre-submit verification, and procedural memory without running Docker containers, vector databases, embedding servers, or cloud APIs. Everything in SymWAL runs on the Python 3.10+ standard library (`sqlite3` WAL + `FTS5`, `ast`, `symtable`).
+
 ## What It Does
 
 - **Turn-1 Compound Bundle (`symwal_bundle`)**: Incrementally indexes Python (`.py`) and JS/TS (`.js`, `.mjs`, `.cjs`, `.ts`, `.tsx`, `.jsx`) symbols and call edges into a shared mtime-tracked SQLite FTS5 graph, then returns Personalized PageRank (`ppr_bridge_symbols`), docstring-folded `auto_peek` spans, matched FTS5 skill playbooks, prior `ACTIVE -> SUPERSEDED` tombstones, and model-specific guardrails in a single call.
@@ -96,7 +107,7 @@ symwal compact --dry-run
     └── <any_model_slug>.sqlite          # Auto-created on first call for any model_id
 ```
 
-- **Shared Repo Graph**: Re-indexes only files whose `(mtime_ns, size)` changed, keeping warm queries around ~80 to 130 ms on real multi-hundred-file repositories.
+- **Shared Repo Graph**: Re-indexes only files whose `(mtime_ns, size)` changed, keeping warm queries around 80 to 130 ms on real multi-hundred-file repositories.
 - **Per-Model SQLite WAL Brains**: Each model learns its own procedural guardrails (`model_guardrails`), records failed attempts (`ws_attempts`), maintains a single active hypothesis ticket per workspace (`ws_tickets`), and locks verified spans by SHA-256 (`ws_certified_spans`).
 - **Session Deduplication**: `ws_seen_peeks` prevents re-injecting identical `auto_peek` spans across turns so context windows stay clean without truncation.
 
