@@ -108,6 +108,9 @@ version = "0.1.0"
 source = { editable = "." }
 
 [package.optional-dependencies]
+audit = [
+    { name = "pytest" },
+]
 dev = [
     { name = "pytest" },
     { name = "ruff" },
@@ -115,10 +118,11 @@ dev = [
 
 [package.metadata]
 requires-dist = [
+    { name = "pytest", marker = "extra == 'audit'", specifier = ">=8.0" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=8.0" },
     { name = "ruff", marker = "extra == 'dev'", specifier = ">=0.8" },
 ]
-provides-extras = ["dev"]
+provides-extras = ["audit", "dev"]
 
 [[package]]
 name = "tomli"

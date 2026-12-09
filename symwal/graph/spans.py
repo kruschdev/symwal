@@ -1,0 +1,369 @@
+from __future__ import annotations
+
+import ast
+import os
+import re
+import time
+from pathlib import Path
+
+from symwal.config import SKIP_DIRS, _is_excluded_subdir
+from symwal.graph.indexer import (
+    _JS_EXTS,
+    _POLYGLOT_TEXT_EXTS,
+    _code_start_line,
+    _format_args_sig,
+)
+from symwal.text import _is_secondary_sweep_entry, _is_test_filepath
+
+
+def _find_large_docstring_ranges(raw_text: str, min_doc_lines: int = 12) -> list[tuple[int, int, int]]:
+    """Locate giant `Doc(\"\"\"...\"\"\")` signature strings and function/class docstrings (`ARCH-SW-21`, `BUG-SW-25`)."""
+    try:
+        tree = ast.parse(raw_text)
+    except Exception:
+        return []
+    ranges: list[tuple[int, int, int]] = []
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                for sub in ast.walk(node.args):
+                    if isinstance(sub, ast.Constant) and isinstance(sub.value, str):
+                        ds = int(getattr(sub, "lineno", 0))
+                        de = int(getattr(sub, "end_lineno", ds))
+                        if (de - ds) >= 6:
+                            ranges.append((ds, de, 1))
+            if node.body:
+                first = node.body[0]
+                if isinstance(first, ast.Expr) and isinstance(first.value, ast.Constant) and isinstance(first.value.value, str):
+                    ds = int(getattr(first, "lineno", 0))
+                    de = int(getattr(first, "end_lineno", ds))
+                    if (de - ds) >= min_doc_lines:
+                        ranges.append((ds, de, 2))
+    ranges.sort()
+    return ranges
+
+
+def read_span(
+    repo_root: Path,
+    rel_path: str,
+    s_ln: int,
+    e_ln: int,
+    max_lines: int = 95,
+    max_line_chars: int = 190,
+    fold_docstrings: bool = True,
+) -> str:
+    root_resolved = repo_root.resolve()
+    target = (root_resolved / rel_path.strip()).resolve()
+    if not target.is_relative_to(root_resolved):
+        return ""
+    if not target.is_file():
+        return ""
+    raw_text = target.read_text(encoding="utf-8", errors="replace")
+    lines = raw_text.splitlines()
+    if not lines:
+        return ""
+    past_eof = s_ln > len(lines)
+    if past_eof:
+        s_ln = max(1, len(lines) - 25)
+        e_ln = len(lines)
+    s_ln = max(1, s_ln)
+    eff_end = min(len(lines), max(s_ln, e_ln))
+
+    elide_map: dict[int, tuple[int, str]] = {}
+    if fold_docstrings and (eff_end - s_ln) >= 20 and rel_path.strip().endswith(".py"):
+        whole_sig_spans: list[tuple[int, int]] = []
+        try:
+            sp_tree = ast.parse(raw_text)
+        except Exception:
+            sp_tree = None
+        if sp_tree is not None:
+            for sp_n in ast.walk(sp_tree):
+                if isinstance(sp_n, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    csl_n = _code_start_line(sp_n)
+                    if (csl_n - sp_n.lineno) >= 45 and s_ln <= sp_n.lineno + 3 and eff_end >= csl_n:
+                        wf_s = max(s_ln, sp_n.lineno + 1)
+                        wf_e = csl_n - 1
+                        if wf_e > wf_s:
+                            whole_sig_spans.append((wf_s, wf_e))
+                            elide_map[wf_s] = (
+                                wf_e,
+                                f"  ... [signature/docstring lines {wf_s}-{wf_e} folded by SymWAL; signature: {_format_args_sig(sp_n)}; executable body follows at line {csl_n}] ...",
+                            )
+        for ds, de, head_keep in _find_large_docstring_ranges(raw_text, min_doc_lines=12):
+            if any(w_s <= ds and de <= w_e for w_s, w_e in whole_sig_spans):
+                continue
+            fold_s = ds + head_keep
+            fold_e = de - 1
+            if fold_e > fold_s and fold_s <= eff_end and fold_e >= s_ln:
+                eff_fe = min(eff_end, fold_e)
+                elide_map[max(s_ln, fold_s)] = (
+                    eff_fe,
+                    f"  ... [docstring lines {max(s_ln, fold_s)}-{eff_fe} folded by SymWAL; executable body follows at line {de + 1}] ...",
+                )
+
+    out: list[str] = []
+    idx = s_ln
+    emitted = 0
+    last_idx = s_ln
+    while idx <= eff_end and emitted < max_lines:
+        if idx in elide_map:
+            fold_end, fold_msg = elide_map[idx]
+            out.append(fold_msg)
+            emitted += 1
+            last_idx = fold_end
+            idx = fold_end + 1
+            continue
+        raw_ln = lines[idx - 1]
+        if len(raw_ln) > max_line_chars:
+            raw_ln = raw_ln[: max_line_chars - 3] + "..."
+        out.append(f"{idx}: {raw_ln}")
+        emitted += 1
+        last_idx = idx
+        idx += 1
+
+    if past_eof:
+        out.append(f"... (clamped to EOF; file has {len(lines)} lines total)")
+    elif eff_end > last_idx:
+        out.append(f"... (truncated at line {last_idx} of {eff_end}; total file lines={len(lines)})")
+    return "\n".join(out)
+
+
+def fast_literal_grep(
+    repo_root: Path,
+    patterns: list[str],
+    path_prefix: str = "",
+    limit: int = 16,
+    *,
+    _allow_fallback: bool = True,
+) -> list[str]:
+    """Zero-subprocess literal/phrase/alternation line search across `.py` & `.md` files (`ARCH-SW-19`, `ARCH-SW-101`)."""
+    expanded_pats: list[str] = []
+    for raw_p in patterns:
+        p = raw_p.strip().replace(r"\|", "|")
+        if not p:
+            continue
+        cands_p = [a.strip() for a in p.split("|")] if "|" in p else [p]
+        for a in cands_p:
+            if len(a) >= 3 and a not in expanded_pats:
+                expanded_pats.append(a)
+            hyph_a = re.sub(r"\s+(?=\d)", "-", a)
+            if hyph_a != a and len(hyph_a) >= 3 and hyph_a not in expanded_pats:
+                expanded_pats.append(hyph_a)
+    if not expanded_pats:
+        return []
+    low_pats = [p.lower() for p in expanded_pats[:16]]
+    pref = path_prefix.strip().strip("/")
+    raw_prefs = [sp.strip().strip("/") for sp in re.split(r"[|,]", pref) if sp.strip().strip("/") and sp.strip().strip("/") != "."] if pref and pref != "." else [""]
+    root_resolved = repo_root.resolve()
+    start_dirs: list[tuple[str, Path]] = []
+    for rp_item in raw_prefs:
+        sd = (root_resolved / rp_item).resolve() if rp_item else root_resolved
+        if not sd.is_relative_to(root_resolved):
+            continue
+        if sd.exists():
+            start_dirs.append((rp_item, sd))
+    if not start_dirs:
+        return []
+
+    # BUG-SW-155 / BUG-SW-157: 4-tier priority (0=package .py, 1=docs_src/*.py, 2=English/root docs & configs, 3=tests/) + multi-prefix alternation (`docs|docs_src`) & docs_src slot reservation!
+    buckets: tuple[list[str], list[str], list[str], list[str]] = ([], [], [], [])
+    files_to_scan: list[Path] = []
+    seen_scan: set[Path] = set()
+    for rp_item, start_dir in start_dirs:
+        if start_dir.is_file():
+            if start_dir not in seen_scan:
+                seen_scan.add(start_dir)
+                files_to_scan.append(start_dir)
+            continue
+        for root_str, dirs, files in os.walk(start_dir):
+            cur_root = Path(root_str)
+            rel_dir = cur_root.relative_to(root_resolved).as_posix() if cur_root != root_resolved else ""
+            if rel_dir == "docs" and not rp_item.startswith("docs/"):
+                # Skip translated human-language doc trees (`docs/de`, `docs/es`, `docs/fr`, etc.) unless explicitly requested
+                dirs[:] = [d for d in sorted(dirs) if d in {"en", "src"} or len(d) > 7]
+            else:
+                dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS and not d.startswith("."))
+            for fn in sorted(files):
+                if fn.endswith(
+                    (
+                        ".py", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs",
+                        ".go", ".rs", ".java", ".kt", ".c", ".cc", ".cpp", ".h", ".hpp",
+                        ".rb", ".php", ".cs", ".swift", ".md", ".yml", ".yaml", ".toml", ".cfg", ".ini",
+                    )
+                ):
+                    fp_c = cur_root / fn
+                    if fp_c not in seen_scan:
+                        seen_scan.add(fp_c)
+                        files_to_scan.append(fp_c)
+            gh_wf = cur_root / ".github" / "workflows"
+            if cur_root == root_resolved and gh_wf.is_dir():
+                for wf in sorted(gh_wf.glob("*.y*ml")):
+                    if wf not in seen_scan:
+                        seen_scan.add(wf)
+                        files_to_scan.append(wf)
+
+    for fpath in files_to_scan:
+        try:
+            fpath_res = fpath.resolve()
+            if not fpath_res.is_relative_to(root_resolved) or not fpath_res.is_file():
+                continue
+            if fpath_res.stat().st_size > 1_200_000:
+                continue
+            rel = fpath_res.relative_to(root_resolved).as_posix()
+            text = fpath_res.read_text(encoding="utf-8", errors="replace")
+        except (OSError, ValueError):
+            continue
+        t_low = text.lower()
+        if not any(lp in t_low for lp in low_pats):
+            continue
+        if rel.startswith("tests/") or "/tests/" in rel:
+            tier = 3
+        elif rel.startswith("docs_src/") and rel.endswith(".py"):
+            tier = 1
+        elif rel.endswith(".py"):
+            tier = 0
+        else:
+            tier = 2
+        if len(buckets[tier]) >= limit:
+            continue
+        for lno, raw_ln in enumerate(text.splitlines(), 1):
+            ln_low = raw_ln.lower()
+            if any(lp in ln_low for lp in low_pats):
+                snippet = raw_ln.strip()
+                if len(snippet) > 150:
+                    snippet = snippet[:147] + "..."
+                buckets[tier].append(f"{rel}:{lno}: {snippet}")
+                if len(buckets[tier]) >= limit:
+                    break
+
+    if buckets[0] and buckets[1] and len(buckets[0]) + len(buckets[1]) > limit:
+        docs_src_slots = min(len(buckets[1]), max(4, limit // 3))
+        pkg_slots = max(1, limit - docs_src_slots)
+        merged = buckets[0][:pkg_slots] + buckets[1][:docs_src_slots] + buckets[2] + buckets[3]
+    else:
+        merged = buckets[0] + buckets[1] + buckets[2] + buckets[3]
+
+    # BUG-SW-181: If multi-word prose grep (`"validation errors"`) had 0 literal matches in `docs_src` / subdir,
+    # retry with joined/singular identifier stems (`validationerror`, `validation_error`) and repo-wide fallback!
+    if not merged and _allow_fallback:
+        synth_pats: list[str] = []
+        for ep in expanded_pats:
+            w_toks = [w.lower() for w in re.findall(r"[A-Za-z0-9]+", ep) if len(w) >= 3]
+            if len(w_toks) >= 2:
+                stem_toks = [w[:-1] if (len(w) >= 5 and w.endswith("s") and not w.endswith("ss")) else w for w in w_toks]
+                for cand_j in ("".join(w_toks), "".join(stem_toks), "_".join(stem_toks), "-".join(w_toks)):
+                    if len(cand_j) >= 6 and cand_j not in low_pats and cand_j not in synth_pats:
+                        synth_pats.append(cand_j)
+        if synth_pats:
+            merged = fast_literal_grep(repo_root, synth_pats[:10], path_prefix=path_prefix, limit=limit, _allow_fallback=False)
+        if not merged and pref and pref != ".":
+            merged = fast_literal_grep(repo_root, expanded_pats + synth_pats[:6], path_prefix="", limit=limit, _allow_fallback=False)
+
+    return merged[:limit]
+
+
+def _polyglot_literal_grep(
+    repo_root: Path,
+    patterns: list[str],
+    path_prefix: str = "",
+    limit: int = 16,
+    *,
+    max_files: int = 600,
+    deadline_s: float = 0.5,
+) -> list[str]:
+    expanded_pats: list[str] = []
+    for raw_p in patterns:
+        p = raw_p.strip()
+        if not p:
+            continue
+        if "|" in p:
+            for alt in p.split("|"):
+                a = alt.strip()
+                if len(a) >= 3 and a not in expanded_pats:
+                    expanded_pats.append(a)
+        elif len(p) >= 3 and p not in expanded_pats:
+            expanded_pats.append(p)
+    if not expanded_pats:
+        return []
+    low_pats = [p.lower() for p in expanded_pats[:16]]
+    root_resolved = repo_root.resolve()
+    pref = path_prefix.strip().strip("/")
+    start_dir = (root_resolved / pref).resolve() if pref else root_resolved
+    if not start_dir.is_relative_to(root_resolved) or not start_dir.exists():
+        return []
+
+    file_cap = max(1, int(max_files))
+    walk_cap = max(file_cap * 4, 2000)
+    deadline = time.monotonic() + max(0.05, float(deadline_s))
+    code_exts = (".py", *_JS_EXTS)
+    primary_code_files: list[Path] = []
+    secondary_code_files: list[Path] = []
+    doc_files: list[Path] = []
+    _primary_dirs = frozenset({"src", "lib", "pkg", "app", "core", "skills"})
+    _secondary_dirs = frozenset({"benchmark", "benchmarks", "examples", "fixtures", "docs", "test", "tests", "__tests__"})
+
+    def _dir_sort_key(dirname: str) -> tuple[int, str]:
+        low = dirname.lower()
+        if low in _primary_dirs:
+            return (0, dirname)
+        if low in _secondary_dirs:
+            return (2, dirname)
+        return (1, dirname)
+
+    if start_dir.is_file():
+        if start_dir.name.endswith(_POLYGLOT_TEXT_EXTS):
+            primary_code_files.append(start_dir)
+    elif start_dir.is_dir():
+        for walked_dirs, (root_str, dirs, files) in enumerate(os.walk(start_dir), 1):
+            if walked_dirs % 16 == 0 and time.monotonic() >= deadline:
+                break
+            root_path = Path(root_str)
+            dirs[:] = sorted((d for d in dirs if not _is_excluded_subdir(root_path, d)), key=_dir_sort_key)
+            for fn in sorted(files):
+                fpath = Path(root_str) / fn
+                if fn.endswith(code_exts):
+                    try:
+                        rel_cand = fpath.relative_to(root_resolved).as_posix()
+                    except ValueError:
+                        rel_cand = fn
+                    if _is_secondary_sweep_entry(rel_cand) or _is_test_filepath(rel_cand):
+                        secondary_code_files.append(fpath)
+                    else:
+                        primary_code_files.append(fpath)
+                elif fn.endswith(_POLYGLOT_TEXT_EXTS):
+                    doc_files.append(fpath)
+                if len(primary_code_files) + len(secondary_code_files) + len(doc_files) >= walk_cap:
+                    break
+            if len(primary_code_files) + len(secondary_code_files) + len(doc_files) >= walk_cap:
+                break
+
+    files_to_scan = primary_code_files + secondary_code_files + doc_files
+    buckets: tuple[list[str], list[str]] = ([], [])
+
+    for idx, fpath in enumerate(files_to_scan):
+        if idx >= file_cap or (idx > 0 and idx % 24 == 0 and time.monotonic() >= deadline):
+            break
+        try:
+            fpath_resolved = fpath.resolve()
+            if not fpath_resolved.is_relative_to(root_resolved):
+                continue
+            if fpath_resolved.stat().st_size > 1_200_000:
+                continue
+            rel = fpath_resolved.relative_to(root_resolved).as_posix()
+            text = fpath_resolved.read_text(encoding="utf-8", errors="replace")
+        except (OSError, ValueError):
+            continue
+        t_low = text.lower()
+        if not any(lp in t_low for lp in low_pats):
+            continue
+        is_test_file = int(_is_test_filepath(rel))
+        for lno, raw_ln in enumerate(text.splitlines(), 1):
+            if any(lp in raw_ln.lower() for lp in low_pats):
+                snippet = raw_ln.strip()
+                if len(snippet) > 150:
+                    snippet = snippet[:147] + "..."
+                if is_test_file == 0 or len(buckets[1]) < limit:
+                    buckets[is_test_file].append(f"{rel}:{lno}: {snippet}")
+                if len(buckets[0]) >= limit:
+                    return buckets[0][:limit]
+    return (buckets[0] + buckets[1])[:limit]

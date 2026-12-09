@@ -1,0 +1,611 @@
+from __future__ import annotations
+
+import contextlib
+import json
+import re
+import sqlite3
+import time
+from pathlib import Path
+from typing import Any
+
+from symwal.config import _run_git, workspace_hash
+
+
+class StoreGuardrailsMixin:
+    def get_model_guardrails(
+        self, model_conn: sqlite3.Connection, ws_hash: str, limit: int = 6
+    ) -> list[dict[str, Any]]:
+        rows = model_conn.execute(
+            """
+            SELECT pattern_key, ws_scope, category, rule_text, hit_count, fixed_count, source
+            FROM model_guardrails
+            WHERE ws_scope IN ('*', ?)
+            ORDER BY (CASE WHEN ws_scope = ? THEN 2 ELSE 0 END + hit_count) DESC, updated_at DESC
+            LIMIT ?
+            """,
+            (ws_hash, ws_hash, limit),
+        ).fetchall()
+        return [
+            {
+                "pattern_key": r[0],
+                "scope": "repo" if r[1] != "*" else "global",
+                "category": r[2],
+                "rule": r[3],
+                "hits": int(r[4]),
+                "fixes": int(r[5]),
+                "source": r[6],
+            }
+            for r in rows
+        ]
+
+    def remember_guardrail(
+        self,
+        model_id: str | None,
+        pattern_key: str,
+        rule_text: str,
+        *,
+        category: str = "custom",
+        repo_path: str | Path | None = None,
+        global_scope: bool = True,
+    ) -> dict[str, Any]:
+        clean_key = re.sub(r"[^a-zA-Z0-9_.:-]+", "_", pattern_key.strip())[:64].strip("_.:-")
+        if not clean_key or not rule_text.strip():
+            raise ValueError("pattern_key and rule_text must be non-empty")
+        ws_scope = "*"
+        if not global_scope:
+            ws_scope = workspace_hash(self.resolve_repo_root(repo_path))
+
+        model_conn, canonical, db_path = self._open_model_db(model_id)
+        with contextlib.closing(model_conn):
+            self._upsert_guardrail(
+                model_conn,
+                pattern_key=clean_key,
+                ws_scope=ws_scope,
+                category=category,
+                rule_text=rule_text.strip()[:360],
+                source="learned",
+            )
+            model_conn.commit()
+        return {
+            "model_id": canonical,
+            "model_db": str(db_path),
+            "pattern_key": clean_key,
+            "scope": "global" if ws_scope == "*" else ws_scope,
+        }
+
+    def _upsert_guardrail(
+        self,
+        model_conn: sqlite3.Connection,
+        *,
+        pattern_key: str,
+        ws_scope: str,
+        category: str,
+        rule_text: str,
+        source: str = "audit_auto",
+    ) -> None:
+        now = time.time()
+        model_conn.execute(
+            """
+            INSERT INTO model_guardrails(pattern_key, ws_scope, category, rule_text, hit_count, fixed_count, source, updated_at)
+            VALUES (?, ?, ?, ?, 1, 0, ?, ?)
+            ON CONFLICT(pattern_key, ws_scope) DO UPDATE SET
+                hit_count = hit_count + 1,
+                category = excluded.category,
+                rule_text = excluded.rule_text,
+                updated_at = excluded.updated_at
+            """,
+            (pattern_key, ws_scope, category, rule_text[:360], source, now),
+        )
+
+    def get_workspace_lineage(self, model_conn: sqlite3.Connection, ws_hash: str) -> dict[str, Any]:
+        spec = dict(
+            model_conn.execute(
+                "SELECT key, value FROM ws_spec_state WHERE ws_hash = ? ORDER BY key", (ws_hash,)
+            ).fetchall()
+        )
+        act = model_conn.execute(
+            "SELECT id, supersedes_id, spec_text FROM ws_tickets WHERE ws_hash = ? AND status = 'ACTIVE' ORDER BY id DESC LIMIT 1",
+            (ws_hash,),
+        ).fetchone()
+        active_ticket = (
+            {"ticket_id": int(act[0]), "supersedes_id": act[1], "spec": act[2]} if act is not None else None
+        )
+        superseded = [
+            {
+                "ticket_id": int(r[0]),
+                "why_superseded_DO_NOT_REPEAT": r[1][:200],
+                "prior_spec": r[2][:220],
+            }
+            for r in model_conn.execute(
+                """
+                SELECT id, superseded_reason, spec_text
+                FROM ws_tickets
+                WHERE ws_hash = ?
+                  AND (status = 'SUPERSEDED' OR (status = 'RESOLVED' AND LOWER(superseded_reason) LIKE 'refuted%'))
+                ORDER BY id DESC LIMIT 4
+                """,
+                (ws_hash,),
+            ).fetchall()
+        ]
+        certified = [
+            f"{r[0]}:{r[1]}-{r[2]}" + (f" ({r[3]})" if r[3] else "")
+            for r in model_conn.execute(
+                "SELECT filepath, start_line, end_line, note FROM ws_certified_spans WHERE ws_hash = ? ORDER BY filepath, start_line",
+                (ws_hash,),
+            ).fetchall()
+        ]
+        attempts = [
+            {"target": r[0], "outcome": r[1], "note": r[2]}
+            for r in model_conn.execute(
+                "SELECT target, outcome, note FROM ws_attempts WHERE ws_hash = ? ORDER BY id DESC LIMIT 5",
+                (ws_hash,),
+            ).fetchall()
+        ]
+        return {
+            "saved_spec": spec,
+            "active_ticket": active_ticket,
+            "superseded_tombstones": superseded,
+            "certified_spans": certified,
+            "recent_attempts": attempts,
+        }
+
+    def get_shared_sweep_lineage(
+        self, repo_conn: sqlite3.Connection, model_conn: sqlite3.Connection, ws_hash: str
+    ) -> dict[str, Any]:
+        base = self.get_workspace_lineage(model_conn, ws_hash)
+        shared_spec = dict(
+            repo_conn.execute("SELECT key, value FROM repo_sweep_spec ORDER BY key").fetchall()
+        )
+        has_shared_tickets = (
+            repo_conn.execute("SELECT 1 FROM repo_sweep_tickets LIMIT 1").fetchone() is not None
+        )
+        act = repo_conn.execute(
+            "SELECT id, supersedes_id, spec_text, owner_model FROM repo_sweep_tickets WHERE status = 'ACTIVE' ORDER BY id DESC LIMIT 1"
+        ).fetchone()
+        active_ticket = (
+            {
+                "ticket_id": int(act[0]),
+                "supersedes_id": act[1],
+                "spec": act[2],
+                "owner_model": act[3] or None,
+            }
+            if act is not None
+            else (None if has_shared_tickets else base["active_ticket"])
+        )
+        sup_rows = repo_conn.execute(
+            """
+            SELECT id, superseded_reason, spec_text
+            FROM repo_sweep_tickets
+            WHERE status = 'SUPERSEDED' OR (status = 'RESOLVED' AND LOWER(superseded_reason) LIKE 'refuted%')
+            ORDER BY id DESC LIMIT 4
+            """
+        ).fetchall()
+        superseded = (
+            [
+                {
+                    "ticket_id": int(r[0]),
+                    "why_superseded_DO_NOT_REPEAT": r[1][:200],
+                    "prior_spec": r[2][:220],
+                }
+                for r in sup_rows
+            ]
+            if (sup_rows or has_shared_tickets)
+            else base["superseded_tombstones"]
+        )
+        cert_seen: set[tuple[str, int, int]] = set()
+        certified: list[str] = []
+        for r in repo_conn.execute(
+            "SELECT filepath, start_line, end_line, note FROM repo_sweep_certified_spans ORDER BY filepath, start_line"
+        ).fetchall():
+            ck = (str(r[0]), int(r[1]), int(r[2]))
+            cert_seen.add(ck)
+            certified.append(f"{r[0]}:{r[1]}-{r[2]}" + (f" ({r[3]})" if r[3] else ""))
+        for r in model_conn.execute(
+            "SELECT filepath, start_line, end_line, note FROM ws_certified_spans WHERE ws_hash = ? ORDER BY filepath, start_line",
+            (ws_hash,),
+        ).fetchall():
+            ck = (str(r[0]), int(r[1]), int(r[2]))
+            if ck not in cert_seen:
+                cert_seen.add(ck)
+                certified.append(f"{r[0]}:{r[1]}-{r[2]}" + (f" ({r[3]})" if r[3] else ""))
+        return {
+            "saved_spec": shared_spec or base["saved_spec"],
+            "active_ticket": active_ticket,
+            "superseded_tombstones": superseded,
+            "certified_spans": certified,
+            "recent_attempts": base["recent_attempts"],
+        }
+
+    def sync_sweep_lineage_from_models(self) -> dict[str, int]:
+        """Idempotently backfill existing per-model ACTIVE/SUPERSEDED tickets and certified spans into shared repo_<ws_hash>.sqlite tables."""
+        tickets_synced = 0
+        spans_synced = 0
+        ws_roots: dict[str, str] = {}
+        for repo_db in sorted(self.repos_dir.glob("repo_*.sqlite")):
+            try:
+                r_conn = sqlite3.connect(str(repo_db), timeout=5.0)
+                with contextlib.closing(r_conn):
+                    row = r_conn.execute("SELECT value FROM meta WHERE key = 'repo_root'").fetchone()
+                    if row and row[0]:
+                        ws_hash = repo_db.stem.removepiprefix("repo_") if hasattr(repo_db.stem, "removepiprefix") else repo_db.stem.removeprefix("repo_")
+                        ws_roots[ws_hash] = str(row[0])
+            except sqlite3.Error:
+                continue
+
+        for db_file in sorted(self.models_dir.glob("*.sqlite")):
+            try:
+                m_conn = sqlite3.connect(str(db_file), timeout=5.0)
+            except sqlite3.Error:
+                continue
+            with contextlib.closing(m_conn):
+                try:
+                    meta = dict(m_conn.execute("SELECT key, value FROM model_meta").fetchall())
+                    mod_id = meta.get("model_id", db_file.stem)
+                    tkt_items = m_conn.execute(
+                        "SELECT ws_hash, repo_root, status, spec_text, superseded_reason, git_diff_stat, created_at FROM ws_tickets WHERE status IN ('ACTIVE', 'SUPERSEDED') ORDER BY created_at ASC, id ASC"
+                    ).fetchall()
+                    span_items = m_conn.execute(
+                        "SELECT ws_hash, filepath, start_line, end_line, span_hash, note, created_at FROM ws_certified_spans"
+                    ).fetchall()
+                except sqlite3.Error:
+                    continue
+
+                for _ws_hash, repo_root_str, status, spec_txt, sup_reason, diff_stat, created_at in tkt_items:
+                    r_path = Path(str(repo_root_str))
+                    if not r_path.is_dir():
+                        continue
+                    ws_roots.setdefault(str(_ws_hash), str(r_path))
+                    try:
+                        repo_conn, _, _ = self._open_repo_db(r_path)
+                    except sqlite3.Error:
+                        continue
+                    with contextlib.closing(repo_conn):
+                        try:
+                            exists = repo_conn.execute(
+                                "SELECT id, status, created_at FROM repo_sweep_tickets WHERE spec_text = ? ORDER BY id DESC LIMIT 1",
+                                (spec_txt,),
+                            ).fetchone()
+                            if (
+                                exists
+                                and exists[1] == "ACTIVE"
+                                and status == "SUPERSEDED"
+                                and float(created_at or 0.0) >= float(exists[2] or 0.0)
+                            ):
+                                repo_conn.execute(
+                                    "UPDATE repo_sweep_tickets SET status = 'SUPERSEDED', superseded_reason = ? WHERE id = ?",
+                                    (str(sup_reason or "Superseded during sweep lineage sync"), exists[0]),
+                                )
+                                repo_conn.commit()
+                                tickets_synced += 1
+                            elif not exists or (
+                                status == "ACTIVE"
+                                and exists[1] != "ACTIVE"
+                                and float(created_at or 0.0) > float(exists[2] or 0.0)
+                            ):
+                                eff_status = str(status)
+                                eff_reason = str(sup_reason or "")
+                                if eff_status == "ACTIVE":
+                                    cur_latest = repo_conn.execute(
+                                        "SELECT id, status, created_at FROM repo_sweep_tickets WHERE status IN ('ACTIVE', 'RESOLVED') ORDER BY created_at DESC, id DESC LIMIT 1"
+                                    ).fetchone()
+                                    if cur_latest is not None:
+                                        if float(created_at or 0.0) >= float(cur_latest[2] or 0.0):
+                                            if cur_latest[1] == "ACTIVE":
+                                                repo_conn.execute(
+                                                    "UPDATE repo_sweep_tickets SET status = 'SUPERSEDED', superseded_reason = 'Superseded during sweep lineage sync' WHERE status = 'ACTIVE'"
+                                                )
+                                        else:
+                                            eff_status = "SUPERSEDED"
+                                            eff_reason = eff_reason or "Superseded during sweep lineage sync"
+                                repo_conn.execute(
+                                    "INSERT INTO repo_sweep_tickets(repo_root, owner_model, status, supersedes_id, spec_text, superseded_reason, git_diff_stat, created_at) VALUES (?, ?, ?, NULL, ?, ?, ?, ?)",
+                                    (str(repo_root_str), mod_id, eff_status, spec_txt, eff_reason, diff_stat, created_at),
+                                )
+                                repo_conn.commit()
+                                tickets_synced += 1
+                        except sqlite3.Error:
+                            continue
+
+                for ws_hash, rel_fp, s_ln, e_ln, sp_hash, note, created_at in span_items:
+                    root_str = ws_roots.get(str(ws_hash))
+                    if not root_str or not Path(root_str).is_dir():
+                        continue
+                    try:
+                        repo_conn, _, _ = self._open_repo_db(Path(root_str))
+                    except sqlite3.Error:
+                        continue
+                    with contextlib.closing(repo_conn):
+                        try:
+                            cur = repo_conn.execute(
+                                """
+                                INSERT INTO repo_sweep_certified_spans(filepath, start_line, end_line, span_hash, note, owner_model, created_at)
+                                VALUES (?, ?, ?, ?, ?, ?, ?)
+                                ON CONFLICT(filepath, start_line, end_line) DO UPDATE SET
+                                    span_hash = excluded.span_hash,
+                                    note = excluded.note,
+                                    owner_model = excluded.owner_model,
+                                    created_at = excluded.created_at
+                                WHERE excluded.created_at > repo_sweep_certified_spans.created_at
+                                   OR (excluded.created_at = repo_sweep_certified_spans.created_at
+                                       AND excluded.span_hash != repo_sweep_certified_spans.span_hash)
+                                """,
+                                (rel_fp, int(s_ln), int(e_ln), sp_hash, note, mod_id, created_at),
+                            )
+                            repo_conn.commit()
+                            if cur.rowcount and cur.rowcount > 0:
+                                spans_synced += cur.rowcount
+                        except sqlite3.Error:
+                            continue
+
+        return {"tickets_synced": tickets_synced, "certified_spans_synced": spans_synced}
+
+    def _arbitrate_session_hud(
+        self,
+        model_conn: sqlite3.Connection,
+        repo_root: Path,
+        ws_hash: str,
+        session_id: str,
+        *,
+        post_action: str = "",
+        goal: str = "",
+        dirty_files_override: list[str] | None = None,
+        audit_ok: bool | None = None,
+        has_undef: bool = False,
+    ) -> dict[str, Any]:
+        """PyBot 3-phase `observe -> propose -> arbiter.choose` + `not_this` turn-scope controller (`ARCH-SW-189`).
+
+        Persists per-(ws_hash, session_id) state inside SQLite so context compaction never causes phase amnesia
+        or premature unverified submission.
+        """
+        if session_id.startswith("sweep:"):
+            goal_snip = goal.strip()[:70] if goal and goal.strip() else ""
+            return {
+                "turn_hud": f"session={session_id} | phase=READ_ONLY_SWEEP"
+                + (f" | goal={goal_snip}" if goal_snip else ""),
+                "arbitrated_phase": "READ_ONLY_SWEEP",
+                "turn_scope": "READ_ONLY_SWEEP: Inspect unvisited spans/symbols via AST/PPR and verify findings without mutating tracked files.",
+                "not_this": [],
+                "pending_audit": False,
+            }
+        now = time.time()
+        row = model_conn.execute(
+            """
+            SELECT sw_turn_seq, started_at, saved_goal, explore_calls, staged_edits,
+                   pending_audit, has_undef, last_audit_ok, last_action, dirty_files_json
+            FROM ws_session_hud
+            WHERE ws_hash = ? AND session_id = ?
+            """,
+            (ws_hash, session_id),
+        ).fetchone()
+        if row is not None:
+            sw_turn_seq = int(row[0]) + 1
+            started_at = float(row[1])
+            saved_goal = str(row[2] or "")
+            exp_n = int(row[3])
+            staged_n = int(row[4])
+            pending_audit = int(row[5])
+            cur_undef = int(row[6])
+            last_audit_ok: int | None = int(row[7]) if row[7] is not None else None
+            last_action = str(row[8] or "")
+            try:
+                parsed_dirty = json.loads(str(row[9] or "[]"))
+                stored_dirty = [str(x) for x in parsed_dirty] if isinstance(parsed_dirty, list) else []
+            except (json.JSONDecodeError, TypeError, ValueError):
+                stored_dirty = []
+        else:
+            sw_turn_seq = 1
+            started_at = now
+            saved_goal = ""
+            exp_n = 0
+            staged_n = 0
+            pending_audit = 0
+            cur_undef = 0
+            last_audit_ok = None
+            last_action = ""
+            stored_dirty = []
+
+        if goal and goal.strip() and not saved_goal:
+            saved_goal = goal.strip()[:160]
+
+        act_norm = (post_action or "").strip().lower()
+        if act_norm in ("peek", "grep", "search", "read_file"):
+            exp_n += 1
+        elif act_norm in ("replace_span", "write_file", "edit_file", "stage_diff"):
+            staged_n += 1
+            pending_audit = 1
+            cur_undef = 1 if has_undef else 0
+            last_audit_ok = None
+        elif act_norm in ("audit", "verify"):
+            if audit_ok is True:
+                pending_audit = 0
+                cur_undef = 0
+                last_audit_ok = 1
+            elif audit_ok is False:
+                pending_audit = 1
+                cur_undef = 1 if has_undef else 0
+                last_audit_ok = 0
+
+        if dirty_files_override is not None:
+            dirty_files = [str(f).strip() for f in dirty_files_override if str(f).strip()]
+        else:
+            ok_git, dirty_raw = _run_git(["status", "--porcelain", "-uno"], repo_root)
+            if ok_git:
+                disk_dirty = [ln[3:].strip() for ln in dirty_raw.splitlines() if len(ln) > 3]
+                dirty_files = disk_dirty if (disk_dirty or act_norm != "stage_diff") else stored_dirty
+            else:
+                dirty_files = stored_dirty
+
+        eff_action = act_norm or last_action
+        model_conn.execute(
+            """
+            INSERT OR REPLACE INTO ws_session_hud(
+                ws_hash, session_id, sw_turn_seq, started_at, saved_goal,
+                explore_calls, staged_edits, pending_audit, has_undef,
+                last_audit_ok, last_action, dirty_files_json, updated_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                ws_hash,
+                session_id,
+                sw_turn_seq,
+                started_at,
+                saved_goal,
+                exp_n,
+                staged_n,
+                pending_audit,
+                cur_undef,
+                last_audit_ok,
+                eff_action,
+                json.dumps(dirty_files[:12]),
+                now,
+            ),
+        )
+        model_conn.commit()
+
+        el_s = round(max(0.0, now - started_at), 1)
+        not_this_rows = [
+            f"{r[0]}({r[2][:80]})"
+            for r in model_conn.execute(
+                "SELECT target, outcome, note FROM ws_attempts WHERE ws_hash = ? AND outcome != 'PASS' ORDER BY id DESC LIMIT 3",
+                (ws_hash,),
+            ).fetchall()
+        ]
+        for (sup_r,) in model_conn.execute(
+            "SELECT superseded_reason FROM ws_tickets WHERE ws_hash = ? AND status = 'SUPERSEDED' ORDER BY id DESC LIMIT 2",
+            (ws_hash,),
+        ).fetchall():
+            if sup_r:
+                entry = f"ticket_tombstone({str(sup_r)[:80]})"
+                if entry not in not_this_rows:
+                    not_this_rows.append(entry)
+        not_this_rows = not_this_rows[:4]
+
+        candidates: list[tuple[int, str, str]] = []
+        if el_s >= 170.0 and (dirty_files or pending_audit):
+            candidates.append(
+                (
+                    100,
+                    "EMERGENCY_VERIFY_AND_SUBMIT",
+                    f"Time {el_s:.0f}s with edits in {(dirty_files or ['staged_diff'])[:3]}: run verification/audit ONCE if unverified, then finish immediately!",
+                )
+            )
+        elif el_s >= 145.0 and not dirty_files and not pending_audit:
+            candidates.append(
+                (
+                    98,
+                    "EMERGENCY_EDIT_NOW",
+                    f"Time {el_s:.0f}s with 0 edits staged: apply minimal surgical fix via edit_file or replace_span NOW!",
+                )
+            )
+        if last_audit_ok == 1 and not pending_audit:
+            candidates.append(
+                (
+                    95,
+                    "PHASE_4_SUBMIT_NOW",
+                    "Patch verified READY_TO_SUBMIT: finish immediately and output a concise summary.",
+                )
+            )
+        elif act_norm in ("replace_span", "write_file", "edit_file", "stage_diff") or (pending_audit and cur_undef):
+            if cur_undef:
+                candidates.append(
+                    (
+                        92,
+                        "PHASE_3_FIX_MISSING_IMPORT",
+                        "Edit wrote an undefined symbol or static AST defect! Fix the missing import/attribute first, then run audit/verification (NEVER finish unverified!).",
+                    )
+                )
+            else:
+                candidates.append(
+                    (
+                        90,
+                        "PHASE_3_MANDATORY_AUDIT",
+                        "EDIT_APPLIED_MUST_RUN_AUDIT_NEXT: Edit applied (UNVERIFIED) — run verification/audit next BEFORE finishing or submitting!",
+                    )
+                )
+        elif last_audit_ok == 0:
+            nt_sfx = f" Ruled-out prior attempts (do not repeat): {not_this_rows}." if not_this_rows else ""
+            candidates.append(
+                (
+                    85,
+                    "PHASE_3_REPAIR_DEFECT",
+                    f"Verification/audit found a defect: fix the reported AST/test failure via surgical edit_file or replace_span, then re-run verification.{nt_sfx}",
+                )
+            )
+        elif not dirty_files and not pending_audit and (exp_n >= 4 or el_s >= 85.0):
+            candidates.append(
+                (
+                    75,
+                    "PHASE_2_EDIT_NOW",
+                    f"Turn {sw_turn_seq} ({exp_n} explore calls, 0 edits): STOP reading/grepping and apply your minimal surgical source edit NOW via edit_file or replace_span!",
+                )
+            )
+        elif (dirty_files or pending_audit) and act_norm in ("peek", "grep", "init", "search"):
+            candidates.append(
+                (
+                    72,
+                    "PHASE_2_APPLY_REMAINING_EDIT",
+                    f"Target spans inspected (prior hunk already in {(dirty_files or ['staged_diff'])[:3]}): apply your remaining surgical edit via edit_file or replace_span, then run verification/audit!",
+                )
+            )
+        elif dirty_files or pending_audit:
+            candidates.append(
+                (
+                    70,
+                    "PHASE_3_AUDIT_PENDING",
+                    f"Modified {(dirty_files or ['staged_diff'])[:3]}: run verification/audit to confirm AST & unit tests pass before finishing.",
+                )
+            )
+        else:
+            candidates.append(
+                (
+                    50,
+                    "PHASE_1_LOCATE_AND_EDIT",
+                    "PHASE 1 (LOCATE COMPLETE): Batch any missing code reads via peek_spans (up to 4 file:start-end spans in 1 call), apply your surgical fix via edit_file or replace_span, then run verification/audit!",
+                )
+            )
+
+        candidates.sort(key=lambda item: -item[0])
+        _, chosen_phase, chosen_instr = candidates[0]
+        verdict_gate: str | None = None
+        if act_norm in ("replace_span", "write_file", "edit_file", "stage_diff"):
+            verdict_gate = "ACTION_REQUIRED_FIX_UNDEFINED_SYMBOL" if cur_undef else "EDIT_APPLIED_MUST_RUN_AUDIT_NEXT"
+
+        return {
+            "turn_hud": f"sw_call={sw_turn_seq} | elapsed={el_s:.0f}s | phase={chosen_phase}"
+            + (f" | goal={saved_goal[:70]}" if saved_goal else ""),
+            "arbitrated_phase": chosen_phase,
+            "turn_scope": chosen_instr,
+            "not_this": not_this_rows,
+            "pending_audit": bool(pending_audit),
+            **({"verdict_gate": verdict_gate} if verdict_gate else {}),
+        }
+
+    def arbitrate_turn_scope(
+        self,
+        *,
+        repo_path: str | Path | None,
+        model_id: str | None = None,
+        session_id: str = "default",
+        post_action: str = "",
+        goal: str = "",
+        dirty_files: list[str] | None = None,
+        audit_ok: bool | None = None,
+        has_undef: bool = False,
+    ) -> dict[str, Any]:
+        repo_root = self.resolve_repo_root(repo_path)
+        ws_hash = workspace_hash(repo_root)
+        model_conn, canonical_model, _ = self._open_model_db(model_id)
+        with contextlib.closing(model_conn):
+            hud = self._arbitrate_session_hud(
+                model_conn,
+                repo_root,
+                ws_hash,
+                session_id,
+                post_action=post_action,
+                goal=goal,
+                dirty_files_override=dirty_files,
+                audit_ok=audit_ok,
+                has_undef=has_undef,
+            )
+            return {"model_id": canonical_model, "session_id": session_id, **hud}

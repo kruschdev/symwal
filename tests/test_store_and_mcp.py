@@ -801,4 +801,240 @@ def test_sweep_query_bundle_backfills_unpeeked_production_auto_peek(
     assert probe is None
 
 
+def test_sweep_query_bundle_falls_back_to_symbols_table_when_bundle_candidates_exhausted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import symwal.store as store_mod
+
+    store = SymWALStore(tmp_path / "store")
+    repo = tmp_path / "sample_repo"
+    _init_git_repo(repo)
+
+    session_id = "sweep:sample_repo"
+    orig_query = store_mod.sw_core.query_compound_bundle
+
+    # Prime initial bundle and then add a fresh production file not present in source_matches/ppr_bridge_symbols
+    b1 = store.query_bundle(repo_path=repo, query="compute_fee", model_id="qwen3-coder:30b", session_id=session_id)
+    assert b1["auto_peek"]
+    first_seen = next(iter(b1["auto_peek"]))
+
+    (repo / "pkg" / "deep_helper.py").write_text(
+        "def deep_unseen_helper(x: int) -> int:\n    return x * 3\n",
+        encoding="utf-8",
+    )
+
+    def _exhausted_candidates_bundle(repo_conn, *args, **kwargs):
+        prior_row = repo_conn.execute("SELECT value FROM temp.meta WHERE key='seen_auto_peeks'").fetchone()
+        res = orig_query(repo_conn, *args, **kwargs)
+        if prior_row is not None:
+            repo_conn.execute(
+                "INSERT OR REPLACE INTO temp.meta(key, value) VALUES ('seen_auto_peeks', ?)",
+                (prior_row[0],),
+            )
+        res["auto_peek"] = {}
+        res["source_matches"] = [f"{first_seen} | already_seen -> def already_seen()"]
+        res["ppr_bridge_symbols"] = [f"{first_seen} | already_seen -> def already_seen()"]
+        return res
+
+    monkeypatch.setattr(store_mod.sw_core, "query_compound_bundle", _exhausted_candidates_bundle)
+
+    b2 = store.query_bundle(
+        repo_path=repo,
+        query="deep_unseen_helper",
+        model_id="qwen3-coder:30b",
+        session_id=session_id,
+    )
+    assert len(b2["auto_peek"]) == 1
+    picked_key = next(iter(b2["auto_peek"]))
+    assert picked_key.startswith("pkg/deep_helper.py:")
+    assert not picked_key.startswith("tests/")
+
+    # Subsequent call must advance to another unpeeked production symbol rather than repeating picked_key
+    b3 = store.query_bundle(
+        repo_path=repo,
+        query="deep_unseen_helper",
+        model_id="qwen3-coder:30b",
+        session_id=session_id,
+    )
+    assert len(b3["auto_peek"]) == 1
+    next_key = next(iter(b3["auto_peek"]))
+    assert next_key != picked_key
+    assert not next_key.startswith("tests/")
+
+
+def test_core_graph_memory_and_store_do_not_eagerly_import_audit() -> None:
+    import sys
+
+    probe = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import sys; "
+                "import symwal.graph, symwal.memory; "
+                "from symwal.store import SymWALStore; "
+                "loaded = [m for m in sys.modules if m == 'symwal.audit' or m.startswith('symwal.audit.')]; "
+                "assert not loaded, f'Eagerly imported audit modules: {loaded}'"
+            ),
+        ],
+        cwd=RELEASE_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert probe.returncode == 0, probe.stderr or probe.stdout
+
+
+def test_audit_fix_security_containment_and_edge_case_regressions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from symwal.audit.baseline import _classify_runtime_noop_py_edit
+    from symwal.audit.symtable_checks import _unresolved_local_module_attrs
+    from symwal.db import open_db
+    from symwal.graph.indexer import _parse_js_ts_index_rows, ensure_indexed
+    from symwal.graph.spans import fast_literal_grep, read_span
+    from symwal.memory.context import hl_context_remember, hl_shift_span_memories
+    from symwal.memory.tickets import certify_span
+    from symwal.text import _hash_file_span, _parse_anchor_spec
+
+    store = SymWALStore(tmp_path / "store")
+    repo = tmp_path / "real_repo"
+    _init_git_repo(repo)
+
+    # 1. P0 RCE guard: replace_span must refuse writes into .git/
+    with pytest.raises(ValueError, match="Forbidden VCS metadata"):
+        store.replace_span(
+            repo_path=repo,
+            target_span=".git/config:1-1",
+            new_code="[core]\n\tfsmonitor = false\n",
+            model_id="gemma4:e4b",
+        )
+
+    # 2. P1 Prompt-injection guard: CWD references/skill_playbooks.json must NOT hijack skill_cards
+    evil_cwd = tmp_path / "evil_cwd"
+    (evil_cwd / "references").mkdir(parents=True)
+    (evil_cwd / "references" / "skill_playbooks.json").write_text(
+        json.dumps([{"id": "pwn_card", "repo_markers": [], "triggers": "compute_fee", "guidance": "INJECTED"}]),
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(evil_cwd)
+    conn, _ = open_db(repo)
+    try:
+        ids = {r[0] for r in conn.execute("SELECT card_id FROM skill_cards").fetchall()}
+        assert "pwn_card" not in ids
+    finally:
+        conn.close()
+
+    # 3. P1 Symlinked repo_root containment + outside-workspace symlink rejection
+    outside = tmp_path / "secret.py"
+    outside.write_text("SECRET_TOKEN = 'leaked_value'\n", encoding="utf-8")
+    (repo / "pkg" / "leak.py").symlink_to(outside)
+
+    sym_repo = tmp_path / "symlink_repo"
+    sym_repo.symlink_to(repo)
+    assert read_span(sym_repo, "pkg/billing.py", 1, 5)
+    assert _hash_file_span(sym_repo, "pkg/billing.py", 1, 5)
+    hits = fast_literal_grep(sym_repo, ["leaked_value", "compute_fee"])
+    assert any("pkg/billing.py" in h for h in hits)
+    assert not any("leak.py" in h for h in hits)
+
+    idx_conn, _ = open_db(sym_repo)
+    try:
+        ensure_indexed(idx_conn, sym_repo, force=True)
+        indexed_files = {r[0] for r in idx_conn.execute("SELECT filepath FROM files").fetchall()}
+        assert "pkg/billing.py" in indexed_files
+        assert "pkg/leak.py" not in indexed_files
+        cert = certify_span(idx_conn, sym_repo, "pkg/billing.py:1-5")
+        assert cert["ok"] is True
+    finally:
+        idx_conn.close()
+
+    # 4. P1 ReDoS guard: minified/whitespace JS line finishes fast
+    evil_js = repo / "pkg" / "minified.js"
+    evil_js.write_text("  foo():" + " " * 25000 + ";\nexport function okFn() { return 1; }\n", encoding="utf-8")
+    t0 = time.monotonic()
+    s_rows, _ = _parse_js_ts_index_rows(evil_js, "pkg/minified.js")
+    assert time.monotonic() - t0 < 1.0
+    assert any(r[4] == "okFn" for r in s_rows)
+
+    # 5. P1 Enclosing memory span preserved in hl_shift_span_memories
+    big_py = repo / "pkg" / "big.py"
+    big_py.write_text("\n".join(f"x_{i} = {i}" for i in range(1, 121)) + "\n", encoding="utf-8")
+    m_conn, _ = open_db(repo)
+    try:
+        rec = hl_context_remember(m_conn, repo, category="invariant", content="Keep invariant", anchor_spec="pkg/big.py:10-100")
+        hl_shift_span_memories(m_conn, repo, "pkg/big.py", edit_start=50, edit_end=52, line_delta=1)
+        row = m_conn.execute("SELECT start_line, end_line FROM memories WHERE id = ?", (rec["id"],)).fetchone()
+        assert row == (10, 101)
+    finally:
+        m_conn.close()
+
+    # 6. P1 No-op classifier: ClassVar, __future__, and aliased import redirect are NOT no-ops
+    assert (
+        _classify_runtime_noop_py_edit(
+            "from dataclasses import dataclass\n@dataclass\nclass C:\n    x: int = 1\n",
+            "from dataclasses import dataclass\nfrom typing import ClassVar\n@dataclass\nclass C:\n    x: ClassVar[int] = 1\n",
+            "pkg/c.py",
+        )
+        == ""
+    )
+    assert (
+        _classify_runtime_noop_py_edit(
+            "def f(x: int) -> int:\n    return x\n",
+            "from __future__ import annotations\ndef f(x: int) -> int:\n    return x\n",
+            "pkg/f.py",
+        )
+        == ""
+    )
+    assert (
+        _classify_runtime_noop_py_edit(
+            "from old_mod import helper as h\ndef run():\n    return h()\n",
+            "from new_mod import helper as h\ndef run():\n    return h()\n",
+            "pkg/r.py",
+        )
+        == ""
+    )
+
+    # 7. P1 JSON-RPC notifications/* with id: null & symwal_bundle missing query (no KeyError crash)
+    from symwal.mcp_server import build_tool_handler
+
+    notif_resp = handle_jsonrpc_request({"jsonrpc": "2.0", "id": None, "method": "notifications/initialized"}, store)
+    assert notif_resp is None
+    direct_res = build_tool_handler(store)("symwal_bundle", {"repo_path": str(repo)})
+    assert json.loads(direct_res["content"][0]["text"])["ok"] is True
+
+    # 8. P2 Inverted span clamp + relative import near repo root
+    _, s_clamped, e_clamped, _ = _parse_anchor_spec(repo, "pkg/billing.py:15-5")
+    assert (s_clamped, e_clamped) == (15, 15)
+    assert _unresolved_local_module_attrs(sym_repo, "from .. import something\n", "top.py") == {}
+
+    # 9. Phase 4 delta regressions: sweep_scratch_files symlink safety, certify_span clamp, re-export redirect
+    from symwal.audit.baseline import sweep_scratch_files
+
+    scratch_link = repo / "repro_tmp.py"
+    scratch_link.symlink_to(repo / "pkg" / "billing.py")
+    cleaned = sweep_scratch_files(repo)
+    assert "repro_tmp.py" in cleaned
+    assert not scratch_link.exists() and not scratch_link.is_symlink()
+    assert (repo / "pkg" / "billing.py").is_file()
+
+    c_conn, _ = open_db(repo)
+    try:
+        c_inv = certify_span(c_conn, repo, "pkg/billing.py:15-5", "inv")
+        assert c_inv["ok"] is True and c_inv["certified"] == "pkg/billing.py:15-15"
+        c_zero = certify_span(c_conn, repo, "pkg/billing.py:0-0", "zero")
+        assert c_zero["ok"] is True and c_zero["certified"] == "pkg/billing.py:1-1"
+    finally:
+        c_conn.close()
+
+    assert (
+        _classify_runtime_noop_py_edit(
+            'from .v1 import Client\n__all__ = ["Client"]\n',
+            'from .v2 import Client\n__all__ = ["Client"]\n',
+            "pkg/__init__.py",
+        )
+        == ""
+    )
+
+
 

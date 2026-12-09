@@ -1,0 +1,417 @@
+from __future__ import annotations
+
+import contextlib
+import json
+import sqlite3
+import time
+from pathlib import Path
+from typing import Any
+
+from symwal.graph.ast_cache import _ACTIVE_REPO_CONN, _SWEEP_NORMALIZE_JIT_PATHS
+from symwal.graph.ppr import _prioritize_sweep_production_bundle, _shadow_repo_meta_temp
+from symwal.graph.spans import _polyglot_literal_grep
+from symwal.text import (
+    _SWEEP_SECONDARY_PREFIXES,
+    _is_secondary_sweep_entry,
+    _is_test_filepath,
+    _strip_span_key,
+)
+
+
+class StoreRetrievalMixin:
+    models_dir: Path
+
+    def _sw_core(self) -> Any:
+        raise NotImplementedError
+
+    def resolve_repo_root(self, repo_path: str | Path | None) -> Path:
+        raise NotImplementedError
+
+    def _open_repo_db(self, repo_root: Path) -> tuple[sqlite3.Connection, str, Path]:
+        raise NotImplementedError
+
+    def _open_model_db(self, model_id: str | None) -> tuple[sqlite3.Connection, str, Path]:
+        raise NotImplementedError
+
+    def ensure_repo_indexed(
+        self, repo_conn: sqlite3.Connection, repo_root: Path, *, force: bool = False
+    ) -> tuple[int, int, int]:
+        raise NotImplementedError
+
+    def get_workspace_lineage(self, model_conn: sqlite3.Connection, ws_hash: str) -> dict[str, Any]:
+        raise NotImplementedError
+
+    def get_shared_sweep_lineage(
+        self, repo_conn: sqlite3.Connection, model_conn: sqlite3.Connection, ws_hash: str
+    ) -> dict[str, Any]:
+        raise NotImplementedError
+
+    def get_model_guardrails(
+        self, model_conn: sqlite3.Connection, ws_hash: str, *, limit: int = 6
+    ) -> list[dict[str, Any]]:
+        raise NotImplementedError
+
+    def _arbitrate_session_hud(
+        self,
+        model_conn: sqlite3.Connection,
+        repo_root: Path,
+        ws_hash: str,
+        session_id: str,
+        *,
+        post_action: str,
+        goal: str = "",
+        has_undef: bool = False,
+    ) -> dict[str, Any]:
+        raise NotImplementedError
+
+    def retrieve_playbooks(
+        self,
+        *,
+        repo_path: str | Path | None,
+        query: str,
+        context_paths: list[str] | None = None,
+        limit: int = 3,
+    ) -> dict[str, Any]:
+        sw_core = self._sw_core()
+        repo_root = self.resolve_repo_root(repo_path)
+        repo_conn, ws_hash, _ = self._open_repo_db(repo_root)
+        with contextlib.closing(repo_conn):
+            cards = sw_core.retrieve_skill_playbooks(
+                repo_conn,
+                repo_root,
+                query,
+                context_paths=context_paths,
+                limit=max(1, min(int(limit or 3), 6)),
+            )
+            return {
+                "repo_root": str(repo_root),
+                "workspace_hash": ws_hash,
+                "query": query,
+                "matched_skill_playbooks": cards,
+            }
+
+    def query_bundle(
+        self,
+        *,
+        repo_path: str | Path | None,
+        query: str,
+        model_id: str | None = None,
+        session_id: str = "default",
+        max_peek_chars: int = 3800,
+    ) -> dict[str, Any]:
+        sw_core = self._sw_core()
+        repo_root = self.resolve_repo_root(repo_path)
+        repo_conn, ws_hash, repo_db = self._open_repo_db(repo_root)
+        model_conn, canonical_model, model_db = self._open_model_db(model_id)
+
+        with contextlib.closing(repo_conn), contextlib.closing(model_conn):
+            n_syms, n_calls, reindexed_files = self.ensure_repo_indexed(repo_conn, repo_root, force=False)
+
+            is_shared_sweep = session_id.startswith("sweep:")
+            seen_peeks = [
+                r[0]
+                for r in model_conn.execute(
+                    "SELECT span_key FROM ws_seen_peeks WHERE ws_hash = ? AND session_id = ?",
+                    (ws_hash, session_id),
+                ).fetchall()
+            ]
+            model_seen_set = set(seen_peeks)
+            repo_seen_set: set[str] = set()
+            if is_shared_sweep:
+                seen_set = set(model_seen_set)
+                for (rk,) in repo_conn.execute(
+                    "SELECT span_key FROM repo_seen_peeks WHERE session_id = ?",
+                    (session_id,),
+                ).fetchall():
+                    repo_seen_set.add(rk)
+                    if rk not in seen_set:
+                        seen_set.add(rk)
+                        seen_peeks.append(rk)
+            _shadow_repo_meta_temp(repo_conn, extra_meta={"seen_auto_peeks": json.dumps(seen_peeks)})
+
+            raw_items = [tok for tok in query.split() if tok.strip()]
+            sweep_tok = _SWEEP_NORMALIZE_JIT_PATHS.set(is_shared_sweep)
+            repo_tok = _ACTIVE_REPO_CONN.set(repo_conn)
+            try:
+                bundle = sw_core.query_compound_bundle(
+                    repo_conn,
+                    repo_root,
+                    query,
+                    raw_items=raw_items,
+                    max_peek_chars=max_peek_chars,
+                )
+                if repo_conn.in_transaction:
+                    repo_conn.commit()
+            except BaseException:
+                if repo_conn.in_transaction:
+                    repo_conn.rollback()
+                raise
+            finally:
+                _ACTIVE_REPO_CONN.reset(repo_tok)
+                _SWEEP_NORMALIZE_JIT_PATHS.reset(sweep_tok)
+            if is_shared_sweep:
+                _prioritize_sweep_production_bundle(repo_conn, bundle, raw_items)
+            if not bundle.get("literal_grep_matches") and raw_items:
+                clean_grep_items = [tok.strip("`'\"(),.:;") for tok in raw_items[:3]]
+                clean_grep_items = [tok for tok in clean_grep_items if len(tok) >= 3]
+                if clean_grep_items:
+                    bundle["literal_grep_matches"] = _polyglot_literal_grep(
+                        repo_root,
+                        clean_grep_items,
+                        limit=8,
+                        max_files=200 if is_shared_sweep else 600,
+                        deadline_s=0.15 if is_shared_sweep else 0.5,
+                    )
+
+            updated_seen_row = repo_conn.execute("SELECT value FROM temp.meta WHERE key='seen_auto_peeks'").fetchone()
+            updated_seen: list[str] = json.loads(updated_seen_row[0]) if updated_seen_row else []
+            if is_shared_sweep and (max_peek_chars is None or max_peek_chars > 0) and not bundle.get("auto_peek"):
+                seen_all = set(seen_peeks) | set(updated_seen)
+                seen_ranges: dict[str, list[tuple[int, int]]] = {}
+                for sp in seen_all:
+                    s_rel, s_sep, s_span = sp.partition(":")
+                    if not s_sep:
+                        continue
+                    s_sl_s, _, s_el_s = s_span.partition("-")
+                    if s_sl_s.isdigit():
+                        s_sl = int(s_sl_s)
+                        s_el = max(s_sl, int(s_el_s)) if s_el_s.isdigit() else s_sl
+                        seen_ranges.setdefault(s_rel, []).append((s_sl, s_el))
+                backfill_candidates = [
+                    *(bundle.get("source_matches") or []),
+                    *(bundle.get("ppr_bridge_symbols") or []),
+                ]
+                backfill_repo_tok = _ACTIVE_REPO_CONN.set(repo_conn)
+                try:
+
+                    def _try_backfill_span(rel: str, sl: int, el: int, *, el_explicit: bool = True) -> bool:
+                        if not rel or _is_test_filepath(rel):
+                            return False
+                        el_capped = min(max(sl, el), sl + 119)
+                        norm_key = f"{rel}:{sl}-{el_capped}"
+                        raw_span_key = f"{rel}:{sl}-{el}" if el_explicit else f"{rel}:{sl}"
+                        if (
+                            norm_key in seen_all
+                            or raw_span_key in seen_all
+                            or any(
+                                s_sl == sl
+                                or (el_explicit and s_sl <= sl and el_capped <= s_el)
+                                or (not el_explicit and s_sl <= sl <= s_el)
+                                for s_sl, s_el in seen_ranges.get(rel, ())
+                            )
+                        ):
+                            return False
+                        snip = sw_core.read_span(
+                            repo_root,
+                            rel,
+                            sl,
+                            el_capped,
+                            max_lines=120,
+                            max_line_chars=190,
+                            fold_docstrings=True,
+                        )
+                        if not snip:
+                            return False
+                        auto_peek_map = bundle.get("auto_peek")
+                        if not isinstance(auto_peek_map, dict):
+                            auto_peek_map = {}
+                            bundle["auto_peek"] = auto_peek_map
+                        auto_peek_map[norm_key] = snip[:max_peek_chars]
+                        updated_seen.append(norm_key)
+                        return True
+
+                    backfilled = False
+                    for entry in backfill_candidates:
+                        if _is_secondary_sweep_entry(entry):
+                            continue
+                        span_key = _strip_span_key(entry)
+                        rel, sep, span_part = span_key.partition(":")
+                        if not sep or not rel:
+                            continue
+                        sl_str, _, el_str = span_part.partition("-")
+                        if not sl_str.isdigit():
+                            continue
+                        sl = max(1, int(sl_str))
+                        el = max(sl, int(el_str)) if el_str.isdigit() else sl + 80
+                        if _try_backfill_span(rel, sl, el, el_explicit=el_str.isdigit()):
+                            backfilled = True
+                            break
+
+                    if not backfilled:
+                        sec_clauses = " ".join("AND s.filepath NOT LIKE ?" for _ in _SWEEP_SECONDARY_PREFIXES)
+                        sec_params = [f"{pref}%" for pref in _SWEEP_SECONDARY_PREFIXES]
+                        low_toks = [
+                            t.lower().strip("`'\"(),.:;")
+                            for t in raw_items
+                            if len(t.strip("`'\"(),.:;")) >= 3
+                        ]
+                        call_counts = {
+                            str(r[0]): int(r[1])
+                            for r in repo_conn.execute(
+                                "SELECT callee_name, COUNT(*) FROM calls GROUP BY callee_name"
+                            ).fetchall()
+                        }
+                        prod_rows = repo_conn.execute(
+                            f"""
+                            SELECT s.filepath, s.start_line, s.end_line, s.qualname, s.tokens, s.kind
+                            FROM symbols s
+                            WHERE s.is_test = 0
+                              AND s.kind IN ('function', 'method', 'class')
+                              {sec_clauses}
+                            ORDER BY s.id ASC
+                            LIMIT 2000
+                            """,
+                            tuple(sec_params),
+                        ).fetchall()
+                        ranked_prod: list[tuple[int, int, int, str, int, int]] = []
+                        for fp, sl_val, el_val, qn, toks, kind in prod_rows:
+                            if _is_test_filepath(fp):
+                                continue
+                            sl_i = max(1, int(sl_val))
+                            el_i = max(sl_i, int(el_val))
+                            leaf = str(qn).rsplit(".", 1)[-1]
+                            in_deg = call_counts.get(leaf, 0)
+                            hay = f"{fp} {qn} {toks}".lower()
+                            tok_hits = sum(1 for t in low_toks if t in hay)
+                            kind_rank = 1 if kind in ("function", "method", "class") else 0
+                            ranked_prod.append((tok_hits, in_deg, kind_rank, str(fp), sl_i, el_i))
+                        ranked_prod.sort(key=lambda item: (-item[0], -item[1], -item[2], item[3], item[4]))
+                        for _th, _idg, _kr, fp, sl_i, el_i in ranked_prod:
+                            if _try_backfill_span(fp, sl_i, el_i, el_explicit=True):
+                                break
+                    if repo_conn.in_transaction:
+                        repo_conn.commit()
+                except BaseException:
+                    if repo_conn.in_transaction:
+                        repo_conn.rollback()
+                    raise
+                finally:
+                    _ACTIVE_REPO_CONN.reset(backfill_repo_tok)
+            new_for_model = [sp for sp in updated_seen if sp not in model_seen_set]
+            new_for_repo = [sp for sp in updated_seen if sp not in repo_seen_set] if is_shared_sweep else []
+            if new_for_model or new_for_repo:
+                now = time.time()
+                if new_for_model:
+                    model_conn.executemany(
+                        "INSERT OR IGNORE INTO ws_seen_peeks(ws_hash, session_id, span_key, created_at) VALUES (?, ?, ?, ?)",
+                        [(ws_hash, session_id, sp, now) for sp in new_for_model],
+                    )
+                    model_conn.commit()
+                if new_for_repo:
+                    repo_conn.executemany(
+                        "INSERT OR IGNORE INTO repo_seen_peeks(session_id, span_key, created_at) VALUES (?, ?, ?)",
+                        [(session_id, sp, now) for sp in new_for_repo],
+                    )
+                    repo_conn.commit()
+
+            lineage = (
+                self.get_shared_sweep_lineage(repo_conn, model_conn, ws_hash)
+                if is_shared_sweep
+                else self.get_workspace_lineage(model_conn, ws_hash)
+            )
+            guardrails = self.get_model_guardrails(model_conn, ws_hash, limit=6)
+            hud = self._arbitrate_session_hud(
+                model_conn,
+                repo_root,
+                ws_hash,
+                session_id,
+                post_action="init",
+                goal=query,
+            )
+
+            return {
+                "model_id": canonical_model,
+                "model_db": str(model_db),
+                "repo_root": str(repo_root),
+                "repo_db": str(repo_db),
+                "workspace_hash": ws_hash,
+                "session_id": session_id,
+                "indexed_symbols": n_syms,
+                "indexed_call_edges": n_calls,
+                "incrementally_reindexed_files": reindexed_files,
+                "persistent_model_guardrails": guardrails,
+                "active_ticket": lineage["active_ticket"],
+                "superseded_tombstones": lineage["superseded_tombstones"],
+                "certified_spans": lineage["certified_spans"],
+                **hud,
+                **bundle,
+            }
+
+    def peek_spans(
+        self,
+        *,
+        repo_path: str | Path | None,
+        targets: list[str],
+        model_id: str | None = None,
+        session_id: str = "default",
+    ) -> dict[str, Any]:
+        sw_core = self._sw_core()
+        repo_root = self.resolve_repo_root(repo_path)
+        repo_conn, ws_hash, _ = self._open_repo_db(repo_root)
+        model_conn, canonical_model, _ = self._open_model_db(model_id)
+
+        peeks: dict[str, str] = {}
+        used = 0
+        now = time.time()
+        with contextlib.closing(repo_conn), contextlib.closing(model_conn):
+            repo_tok = _ACTIVE_REPO_CONN.set(repo_conn)
+            try:
+                for pk in targets[:4]:
+                    rel, _, span = pk.strip().partition(":")
+                    rel = rel.strip()
+                    parts = [p.strip() for p in span.split("-", 1)] if span else ["1", "120"]
+                    sl = int(parts[0]) if parts[0].isascii() and parts[0].isdigit() else 1
+                    el = int(parts[1]) if len(parts) > 1 and parts[1].isascii() and parts[1].isdigit() else sl + 119
+                    snip = sw_core.read_span(
+                        repo_root, rel, sl, el, max_lines=120, max_line_chars=190, fold_docstrings=True
+                    )
+                    if snip and (used + len(snip) <= 6000 or not peeks):
+                        key = f"{rel}:{sl}-{el}"
+                        peeks[key] = snip[:6000]
+                        used += len(snip)
+                        model_conn.execute(
+                            "INSERT OR IGNORE INTO ws_seen_peeks(ws_hash, session_id, span_key, created_at) VALUES (?, ?, ?, ?)",
+                            (ws_hash, session_id, key, now),
+                        )
+                model_conn.commit()
+                if peeks and session_id.startswith("sweep:"):
+                    for key in peeks:
+                        repo_conn.execute(
+                            "INSERT OR IGNORE INTO repo_seen_peeks(session_id, span_key, created_at) VALUES (?, ?, ?)",
+                            (session_id, key, now),
+                        )
+                    repo_conn.commit()
+                sweep_tok = _SWEEP_NORMALIZE_JIT_PATHS.set(session_id.startswith("sweep:"))
+                try:
+                    jit_pb = sw_core.extract_jit_ast_playbook(repo_root, list(peeks.keys()))
+                finally:
+                    _SWEEP_NORMALIZE_JIT_PATHS.reset(sweep_tok)
+            finally:
+                _ACTIVE_REPO_CONN.reset(repo_tok)
+                if repo_conn.in_transaction:
+                    repo_conn.commit()
+            matched_playbooks = sw_core.retrieve_skill_playbooks(
+                repo_conn,
+                repo_root,
+                " ".join(targets[:4]),
+                context_paths=list(peeks.keys()),
+                limit=2,
+            )
+            guardrails = self.get_model_guardrails(model_conn, ws_hash, limit=4)
+            hud = self._arbitrate_session_hud(
+                model_conn,
+                repo_root,
+                ws_hash,
+                session_id,
+                post_action="peek",
+            )
+
+        return {
+            "model_id": canonical_model,
+            "repo_root": str(repo_root),
+            **hud,
+            "peeks": peeks,
+            "persistent_model_guardrails": guardrails,
+            **({"matched_skill_playbooks": matched_playbooks} if matched_playbooks else {}),
+            **jit_pb,
+        }

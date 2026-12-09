@@ -30,6 +30,7 @@ Repository = "https://github.com/kruschdev/symwal"
 Issues = "https://github.com/kruschdev/symwal/issues"
 
 [project.optional-dependencies]
+audit = ["pytest>=8.0"]
 dev = ["pytest>=8.0", "ruff>=0.8"]
 
 [project.scripts]

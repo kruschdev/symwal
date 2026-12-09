@@ -1,0 +1,226 @@
+from __future__ import annotations
+
+import sqlite3
+from collections import defaultdict
+from typing import Any
+
+from symwal.graph.indexer import _format_span_label
+from symwal.text import _SWEEP_SECONDARY_PREFIXES, _is_secondary_sweep_entry, _strip_span_key
+
+
+def compute_ppr_bridges(
+    conn: sqlite3.Connection,
+    seed_leaf_names: list[str],
+    exclude_entries: set[str],
+    alpha: float = 0.20,
+    iterations: int = 16,
+    limit: int = 6,
+) -> list[str]:
+    """Graph-based Personalized PageRank (`strategy: ppr`) over bidirectional call edges to surface 2-3 hop bridge symbols."""
+    if not seed_leaf_names:
+        return []
+
+    total_calls_cnt = int(conn.execute("SELECT COUNT(*) FROM calls").fetchone()[0])
+    if total_calls_cnt > 25_000:
+        # BUG-SW-164: Bound PageRank subgraph on giant monorepos (`sympy`/`django` with >25k edges) so PPR stays <0.1s!
+        ph_s = ",".join("?" for _ in seed_leaf_names[:8])
+        seed_files: set[str] = {
+            str(r[0])
+            for r in conn.execute(
+                f"SELECT DISTINCT caller_file FROM calls WHERE callee_name IN ({ph_s}) AND caller_file NOT LIKE 'docs_src/%' LIMIT 80",
+                seed_leaf_names[:8],
+            ).fetchall()
+        }
+        for (fp_sd,) in conn.execute(
+            f"SELECT DISTINCT filepath FROM symbols WHERE is_test = 0 AND (qualname IN ({ph_s}) OR qualname LIKE ?) LIMIT 40",
+            (*seed_leaf_names[:8], f"%.{seed_leaf_names[0]}"),
+        ).fetchall():
+            seed_files.add(str(fp_sd))
+        if not seed_files:
+            return []
+        sf_list = sorted(seed_files)[:90]
+        ph_f = ",".join("?" for _ in sf_list)
+        sym_rows = conn.execute(
+            f"SELECT filepath, qualname, start_line, code_start_line, end_line, signature FROM symbols WHERE is_test = 0 AND is_overload = 0 AND filepath IN ({ph_f})",
+            sf_list,
+        ).fetchall()
+        raw_call_rows = conn.execute(
+            f"SELECT caller_file, caller_qual, caller_line, callee_name FROM calls WHERE caller_file IN ({ph_f}) LIMIT 12000",
+            sf_list,
+        ).fetchall()
+    else:
+        sym_rows = conn.execute(
+            "SELECT filepath, qualname, start_line, code_start_line, end_line, signature FROM symbols WHERE is_test = 0 AND is_overload = 0 AND filepath NOT LIKE 'docs_src/%'"
+        ).fetchall()
+        raw_call_rows = (
+            conn.execute(
+                "SELECT caller_file, caller_qual, caller_line, callee_name FROM calls WHERE caller_file NOT LIKE 'docs_src/%'"
+            ).fetchall()
+            if sym_rows
+            else []
+        )
+    if not sym_rows:
+        return []
+
+    leaf_to_nodes: dict[str, list[str]] = defaultdict(list)
+    qual_to_nodes: dict[str, list[str]] = defaultdict(list)
+    node_meta: dict[str, str] = {}
+    for fp, qn, sl, csl, el, sig in sym_rows:
+        nid = f"{fp}::{qn}:{sl}"
+        leaf = qn.rsplit(".", 1)[-1]
+        leaf_to_nodes[leaf].append(nid)
+        qual_to_nodes[f"{fp}::{qn}"].append(nid)
+        node_meta[nid] = _format_span_label(fp, int(sl), int(csl), int(el), qn, sig)
+
+    adj: dict[str, set[str]] = defaultdict(set)
+    for caller_file, caller_qual, _ln, callee_name in raw_call_rows:
+        src_ids = qual_to_nodes.get(f"{caller_file}::{caller_qual}", ())
+        if not src_ids:
+            continue
+        targets = leaf_to_nodes.get(callee_name, ())
+        if not targets or len(targets) > 12:
+            continue
+        for src_id in src_ids:
+            for dst_id in targets:
+                if dst_id != src_id:
+                    adj[src_id].add(dst_id)
+                    adj[dst_id].add(src_id)
+
+    seeds: list[str] = []
+    for s_leaf in seed_leaf_names:
+        for nid in leaf_to_nodes.get(s_leaf, ()):
+            if nid not in seeds:
+                seeds.append(nid)
+    if not seeds:
+        return []
+
+    seed_weight = 1.0 / len(seeds)
+    scores: dict[str, float] = {nid: seed_weight for nid in seeds}
+    for _ in range(iterations):
+        nxt: dict[str, float] = {nid: alpha * seed_weight for nid in seeds}
+        for nid, val in scores.items():
+            nbrs = adj.get(nid)
+            if not nbrs:
+                nxt[nid] = nxt.get(nid, 0.0) + (1.0 - alpha) * val
+                continue
+            share = (1.0 - alpha) * val / len(nbrs)
+            for nb in nbrs:
+                nxt[nb] = nxt.get(nb, 0.0) + share
+        scores = nxt
+
+    seed_set = set(seeds)
+    ranked = sorted(
+        ((sc, nid) for nid, sc in scores.items() if nid not in seed_set and node_meta.get(nid) not in exclude_entries),
+        key=lambda x: (-x[0], x[1]),
+    )
+    return [node_meta[nid] for _sc, nid in ranked[:limit]]
+
+
+def _shadow_repo_meta_temp(
+    repo_conn: sqlite3.Connection,
+    *,
+    extra_meta: dict[str, str] | None = None,
+) -> None:
+    """Shadow `main.meta` with a connection-local `temp.meta` so per-model/session keys never race across Chairs."""
+    was_in_tx = repo_conn.in_transaction
+    repo_conn.execute("CREATE TEMP TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT)")
+    repo_conn.execute("DELETE FROM temp.meta")
+    repo_conn.execute(
+        """
+        INSERT INTO temp.meta(key, value)
+        SELECT key, value FROM main.meta
+        WHERE key IN ('fts5_enabled', 'schema_v7', 'schema_v8', 'repo_root')
+           OR key LIKE 'last_good_py:%'
+        """
+    )
+    if extra_meta:
+        repo_conn.executemany(
+            "INSERT OR REPLACE INTO temp.meta(key, value) VALUES (?, ?)",
+            [(str(k), str(v)) for k, v in extra_meta.items()],
+        )
+    if not was_in_tx:
+        repo_conn.commit()
+
+
+def _prioritize_sweep_production_bundle(
+    repo_conn: sqlite3.Connection, bundle: dict[str, Any], raw_items: list[str]
+) -> None:
+    """For sweep:* sessions, sort production source matches/bridges ahead of benchmark/doc noise without hiding explicit queries."""
+    sec_clauses = " ".join("AND s.filepath NOT LIKE ?" for _ in _SWEEP_SECONDARY_PREFIXES)
+    sec_params = [f"{pref}%" for pref in _SWEEP_SECONDARY_PREFIXES]
+    call_counts_cache: dict[str, int] | None = None
+
+    def _get_prod_candidates(limit_rows: int = 2000) -> tuple[list[tuple[Any, ...]], dict[str, int]]:
+        nonlocal call_counts_cache
+        if call_counts_cache is None:
+            call_counts_cache = {
+                str(r[0]): int(r[1])
+                for r in repo_conn.execute("SELECT callee_name, COUNT(*) FROM calls GROUP BY callee_name").fetchall()
+            }
+        rows = repo_conn.execute(
+            f"""
+            SELECT s.filepath, s.start_line, s.code_start_line, s.end_line, s.qualname, s.signature, s.tokens, s.kind
+            FROM symbols s
+            WHERE s.is_test = 0
+              AND s.kind IN ('function', 'method', 'class')
+              {sec_clauses}
+            ORDER BY s.id ASC
+            LIMIT ?
+            """,
+            (*sec_params, limit_rows),
+        ).fetchall()
+        return rows, call_counts_cache
+
+    src_matches = bundle.get("source_matches")
+    if isinstance(src_matches, list):
+        primary_src = [e for e in src_matches if not _is_secondary_sweep_entry(e)]
+        secondary_src = [e for e in src_matches if _is_secondary_sweep_entry(e)]
+        if (not src_matches or secondary_src) and len(primary_src) < 4:
+            existing_keys = {_strip_span_key(e) for e in primary_src}
+            low_toks = [t.lower().strip("`'\"(),.:;") for t in raw_items if len(t.strip("`'\"(),.:;")) >= 3]
+            rows, call_counts = _get_prod_candidates(2000)
+            scored: list[tuple[int, int, int, str]] = []
+            for fp, sl, csl, el, qn, sig, toks, kind in rows:
+                span_key = f"{fp}:{sl}-{el}"
+                if span_key in existing_keys:
+                    continue
+                leaf = str(qn).rsplit(".", 1)[-1]
+                in_deg = call_counts.get(leaf, 0)
+                hay = f"{fp} {qn} {toks}".lower()
+                tok_hits = sum(1 for t in low_toks if t in hay)
+                kind_rank = 1 if kind in ("function", "method", "class") else 0
+                label = _format_span_label(fp, int(sl), int(csl or sl), int(el), qn, sig)
+                scored.append((tok_hits, in_deg, kind_rank, label))
+            scored.sort(key=lambda item: (-item[0], -item[1], -item[2]))
+            backfill = [item[3] for item in scored[: max(0, 4 - len(primary_src))]]
+            primary_src.extend(backfill)
+        bundle["source_matches"] = (primary_src + secondary_src)[: max(len(src_matches), 14)]
+
+    ppr_bridges = bundle.get("ppr_bridge_symbols")
+    if isinstance(ppr_bridges, list):
+        primary_ppr = [e for e in ppr_bridges if not _is_secondary_sweep_entry(e)]
+        secondary_ppr = [e for e in ppr_bridges if _is_secondary_sweep_entry(e)]
+        if not ppr_bridges or secondary_ppr:
+            if len(primary_ppr) < 3:
+                existing_ppr = {_strip_span_key(e) for e in (*primary_ppr, *(bundle.get("source_matches") or []))}
+                rows, call_counts = _get_prod_candidates(2000)
+                scored_ppr: list[tuple[int, int, str, str]] = []
+                for fp, sl, csl, el, qn, sig, _toks, kind in rows:
+                    span_key = f"{fp}:{sl}-{el}"
+                    if span_key in existing_ppr:
+                        continue
+                    leaf = str(qn).rsplit(".", 1)[-1]
+                    in_deg = call_counts.get(leaf, 0)
+                    kind_rank = 1 if kind in ("function", "method", "class") else 0
+                    label = _format_span_label(fp, int(sl), int(csl or sl), int(el), qn, sig)
+                    scored_ppr.append((in_deg, kind_rank, span_key, label))
+                scored_ppr.sort(key=lambda item: (-item[0], -item[1]))
+                for _in_deg, _kr, span_key, label in scored_ppr:
+                    if span_key in existing_ppr:
+                        continue
+                    existing_ppr.add(span_key)
+                    primary_ppr.append(label)
+                    if len(primary_ppr) >= 4:
+                        break
+            if primary_ppr:
+                bundle["ppr_bridge_symbols"] = primary_ppr[: max(len(ppr_bridges), 5)]
