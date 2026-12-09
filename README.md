@@ -47,6 +47,8 @@ For local editable development from a clone:
 
 ```bash
 pip install -e .
+# Optional: include pytest for baseline-grounded symwal_audit verification
+pip install -e ".[audit]"
 ```
 
 ## Quickstart: Connect as an MCP Server
@@ -95,6 +97,23 @@ symwal compact --dry-run
 ```
 
 ## Architecture
+
+### Modular Package Layout (`L0` to `L5`, Zero Import Cycles)
+
+```text
+symwal/
+├── text.py, config.py, db.py            # L0: stdlib text/span hashing, profile config, SQLite WAL + FTS5 schema
+├── graph/                               # L1: AST cache, Python + JS/TS indexer, docstring-folded spans, PPR, bundle
+├── memory/                              # L2: superseding hypothesis tickets, SHA-256 certify locks, anchored context
+├── audit/                               # L3: lazy-loaded compile/symtable/contract/JIT-playbook/baseline auditor
+├── store/                               # L4: lifecycle, per-model guardrails, retrieval, guarded editor, audit adapter
+├── cli/app.py & mcp_server.py           # L5: zero-dependency CLI and stdio JSON-RPC MCP server
+└── core/scripts/symwal.py               # Legacy compound audit & compatibility facade
+```
+
+Core bundle, peek, ticket, and memory operations load only layers `L0` to `L2` and `L4`, keeping `symwal.audit` lazy-loaded until `symwal_audit` is invoked.
+
+### On-Disk Store Layout
 
 ```text
 ~/.local/share/symwal/
