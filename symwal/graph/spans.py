@@ -1,12 +1,23 @@
 from __future__ import annotations
 
 import ast
+import hashlib
 import os
 import re
 import time
 from pathlib import Path
 
 from symwal.config import SKIP_DIRS, _is_excluded_subdir
+from symwal.graph.ast_cache import (
+    _DOCSTRING_CACHE_MAX,
+    _DOCSTRING_RANGES_CACHE,
+    _READ_SPAN_CACHE,
+    _READ_SPAN_CACHE_MAX,
+    _CachedAstProxy,
+    _lru_put,
+    _repo_jit_cache_get,
+    _repo_jit_cache_put,
+)
 from symwal.graph.indexer import (
     _JS_EXTS,
     _POLYGLOT_TEXT_EXTS,
@@ -15,15 +26,14 @@ from symwal.graph.indexer import (
 )
 from symwal.text import _is_secondary_sweep_entry, _is_test_filepath
 
+_cached_ast = _CachedAstProxy()
 
-def _find_large_docstring_ranges(raw_text: str, min_doc_lines: int = 12) -> list[tuple[int, int, int]]:
-    """Locate giant `Doc(\"\"\"...\"\"\")` signature strings and function/class docstrings (`ARCH-SW-21`, `BUG-SW-25`)."""
-    try:
-        tree = ast.parse(raw_text)
-    except Exception:
-        return []
+
+def _extract_large_docstring_ranges_from_tree(
+    tree: ast.AST, min_doc_lines: int = 12
+) -> list[tuple[int, int, int]]:
     ranges: list[tuple[int, int, int]] = []
-    for node in ast.walk(tree):
+    for node in _cached_ast.walk(tree):
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 for sub in ast.walk(node.args):
@@ -43,6 +53,43 @@ def _find_large_docstring_ranges(raw_text: str, min_doc_lines: int = 12) -> list
     return ranges
 
 
+def _get_cached_docstring_ranges(
+    raw_text: str,
+    min_doc_lines: int = 12,
+    *,
+    digest: bytes | None = None,
+    parsed_tree: ast.AST | None = None,
+) -> list[tuple[int, int, int]]:
+    eff_digest = digest or hashlib.blake2b(raw_text.encode("utf-8", errors="replace"), digest_size=16).digest()
+    min_lines_i = int(min_doc_lines)
+    key = (eff_digest, min_lines_i)
+    hit = _DOCSTRING_RANGES_CACHE.get(key)
+    if hit is not None:
+        _DOCSTRING_RANGES_CACHE.move_to_end(key)
+        return list(hit)
+    disk_key = f"doc:{eff_digest.hex()}:{min_lines_i}"
+    disk_hit = _repo_jit_cache_get(disk_key)
+    if isinstance(disk_hit, list):
+        res = [(int(r[0]), int(r[1]), int(r[2])) for r in disk_hit if isinstance(r, list) and len(r) == 3]
+        _lru_put(_DOCSTRING_RANGES_CACHE, key, res, max_size=_DOCSTRING_CACHE_MAX)
+        return list(res)
+    tree = parsed_tree
+    if tree is None:
+        try:
+            tree = _cached_ast.parse(raw_text)
+        except Exception:
+            return []
+    res = _extract_large_docstring_ranges_from_tree(tree, min_doc_lines=min_lines_i)
+    _lru_put(_DOCSTRING_RANGES_CACHE, key, res, max_size=_DOCSTRING_CACHE_MAX)
+    _repo_jit_cache_put(disk_key, "doc", [[int(a), int(b), int(c)] for a, b, c in res])
+    return list(res)
+
+
+def _find_large_docstring_ranges(raw_text: str, min_doc_lines: int = 12) -> list[tuple[int, int, int]]:
+    """Locate giant `Doc(\"\"\"...\"\"\")` signature strings and function/class docstrings (`ARCH-SW-21`, `BUG-SW-25`)."""
+    return _get_cached_docstring_ranges(raw_text, min_doc_lines=min_doc_lines)
+
+
 def read_span(
     repo_root: Path,
     rel_path: str,
@@ -52,13 +99,38 @@ def read_span(
     max_line_chars: int = 190,
     fold_docstrings: bool = True,
 ) -> str:
+    rel_clean = rel_path.strip()
     root_resolved = repo_root.resolve()
-    target = (root_resolved / rel_path.strip()).resolve()
+    target = (root_resolved / rel_clean).resolve()
     if not target.is_relative_to(root_resolved):
         return ""
     if not target.is_file():
         return ""
-    raw_text = target.read_text(encoding="utf-8", errors="replace")
+    try:
+        raw_bytes = target.read_bytes()
+    except OSError:
+        return ""
+
+    is_foldable_py = bool(fold_docstrings and rel_clean.endswith(".py"))
+    digest: bytes | None = None
+    span_cache_key: tuple[bytes, str, int, int, int, int] | None = None
+    span_disk_key: str | None = None
+    if is_foldable_py:
+        digest = hashlib.blake2b(raw_bytes, digest_size=16).digest()
+        s_i, e_i, ml_i, mc_i = int(s_ln), int(e_ln), int(max_lines), int(max_line_chars)
+        span_cache_key = (digest, rel_clean, s_i, e_i, ml_i, mc_i)
+        hit = _READ_SPAN_CACHE.get(span_cache_key)
+        if hit is not None:
+            _READ_SPAN_CACHE.move_to_end(span_cache_key)
+            return hit
+        rel_hash = hashlib.blake2b(rel_clean.encode("utf-8"), digest_size=6).hexdigest()
+        span_disk_key = f"span:{digest.hex()}:{rel_hash}:{s_i}:{e_i}:{ml_i}:{mc_i}"
+        disk_hit = _repo_jit_cache_get(span_disk_key)
+        if isinstance(disk_hit, str):
+            _lru_put(_READ_SPAN_CACHE, span_cache_key, disk_hit, max_size=_READ_SPAN_CACHE_MAX)
+            return disk_hit
+
+    raw_text = raw_bytes.decode("utf-8", errors="replace")
     lines = raw_text.splitlines()
     if not lines:
         return ""
@@ -70,14 +142,14 @@ def read_span(
     eff_end = min(len(lines), max(s_ln, e_ln))
 
     elide_map: dict[int, tuple[int, str]] = {}
-    if fold_docstrings and (eff_end - s_ln) >= 20 and rel_path.strip().endswith(".py"):
+    if is_foldable_py and (eff_end - s_ln) >= 20:
         whole_sig_spans: list[tuple[int, int]] = []
         try:
-            sp_tree = ast.parse(raw_text)
+            sp_tree: ast.AST | None = _cached_ast.parse(raw_text, filename=rel_clean)
         except Exception:
             sp_tree = None
         if sp_tree is not None:
-            for sp_n in ast.walk(sp_tree):
+            for sp_n in _cached_ast.walk(sp_tree):
                 if isinstance(sp_n, (ast.FunctionDef, ast.AsyncFunctionDef)):
                     csl_n = _code_start_line(sp_n)
                     if (csl_n - sp_n.lineno) >= 45 and s_ln <= sp_n.lineno + 3 and eff_end >= csl_n:
@@ -89,7 +161,12 @@ def read_span(
                                 wf_e,
                                 f"  ... [signature/docstring lines {wf_s}-{wf_e} folded by SymWAL; signature: {_format_args_sig(sp_n)}; executable body follows at line {csl_n}] ...",
                             )
-        for ds, de, head_keep in _find_large_docstring_ranges(raw_text, min_doc_lines=12):
+            doc_ranges = _get_cached_docstring_ranges(
+                raw_text, min_doc_lines=12, digest=digest, parsed_tree=sp_tree
+            )
+        else:
+            doc_ranges = []
+        for ds, de, head_keep in doc_ranges:
             if any(w_s <= ds and de <= w_e for w_s, w_e in whole_sig_spans):
                 continue
             fold_s = ds + head_keep
@@ -125,7 +202,11 @@ def read_span(
         out.append(f"... (clamped to EOF; file has {len(lines)} lines total)")
     elif eff_end > last_idx:
         out.append(f"... (truncated at line {last_idx} of {eff_end}; total file lines={len(lines)})")
-    return "\n".join(out)
+    rendered = "\n".join(out)
+    if span_cache_key is not None and span_disk_key is not None:
+        _lru_put(_READ_SPAN_CACHE, span_cache_key, rendered, max_size=_READ_SPAN_CACHE_MAX)
+        _repo_jit_cache_put(span_disk_key, "span", rendered)
+    return rendered
 
 
 def fast_literal_grep(

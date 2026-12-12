@@ -113,15 +113,22 @@ class StoreGuardrailsMixin:
         superseded = [
             {
                 "ticket_id": int(r[0]),
-                "why_superseded_DO_NOT_REPEAT": r[1][:200],
-                "prior_spec": r[2][:220],
+                "why_superseded_DO_NOT_REPEAT": str(r[1] or "")[:200],
+                "prior_spec": str(r[2] or "")[:220],
             }
             for r in model_conn.execute(
                 """
-                SELECT id, superseded_reason, spec_text
+                SELECT id, COALESCE(superseded_reason, ''), spec_text
                 FROM ws_tickets
                 WHERE ws_hash = ?
-                  AND (status = 'SUPERSEDED' OR (status = 'RESOLVED' AND LOWER(superseded_reason) LIKE 'refuted%'))
+                  AND (
+                        (status = 'SUPERSEDED'
+                         AND LOWER(COALESCE(superseded_reason, '')) NOT LIKE 'master backlog cycle%'
+                         AND LOWER(COALESCE(superseded_reason, '')) NOT LIKE 'superseded during sweep lineage sync%')
+                        OR (status = 'RESOLVED'
+                            AND (LOWER(COALESCE(superseded_reason, '')) LIKE 'refuted%'
+                                 OR LOWER(COALESCE(superseded_reason, '')) LIKE '%false positive%'))
+                      )
                 ORDER BY id DESC LIMIT 4
                 """,
                 (ws_hash,),
@@ -174,24 +181,41 @@ class StoreGuardrailsMixin:
         )
         sup_rows = repo_conn.execute(
             """
-            SELECT id, superseded_reason, spec_text
+            SELECT id, COALESCE(superseded_reason, ''), spec_text
             FROM repo_sweep_tickets
-            WHERE status = 'SUPERSEDED' OR (status = 'RESOLVED' AND LOWER(superseded_reason) LIKE 'refuted%')
+            WHERE (status = 'RESOLVED'
+                   AND (LOWER(COALESCE(superseded_reason, '')) LIKE 'refuted%'
+                        OR LOWER(COALESCE(superseded_reason, '')) LIKE '%false positive%'))
+               OR (status = 'SUPERSEDED'
+                   AND (LOWER(COALESCE(superseded_reason, '')) LIKE 'refuted%'
+                        OR LOWER(COALESCE(superseded_reason, '')) LIKE '%false positive%'))
             ORDER BY id DESC LIMIT 4
             """
         ).fetchall()
-        superseded = (
-            [
+        superseded: list[dict[str, Any]] = []
+        sup_seen_specs: set[str] = set()
+        for r in sup_rows:
+            p_spec = str(r[2] or "")[:220]
+            sup_seen_specs.add(p_spec)
+            superseded.append(
                 {
                     "ticket_id": int(r[0]),
-                    "why_superseded_DO_NOT_REPEAT": r[1][:200],
-                    "prior_spec": r[2][:220],
+                    "why_superseded_DO_NOT_REPEAT": str(r[1] or "")[:200],
+                    "prior_spec": p_spec,
                 }
-                for r in sup_rows
-            ]
-            if (sup_rows or has_shared_tickets)
-            else base["superseded_tombstones"]
-        )
+            )
+        if len(superseded) < 4:
+            for m_tomb in base["superseded_tombstones"]:
+                m_reason_low = str(m_tomb.get("why_superseded_DO_NOT_REPEAT") or "").lower()
+                m_spec = str(m_tomb.get("prior_spec") or "")
+                if (
+                    (m_reason_low.startswith("refuted") or "false positive" in m_reason_low)
+                    and m_spec not in sup_seen_specs
+                ):
+                    sup_seen_specs.add(m_spec)
+                    superseded.append(m_tomb)
+                    if len(superseded) >= 4:
+                        break
         cert_seen: set[tuple[str, int, int]] = set()
         certified: list[str] = []
         for r in repo_conn.execute(

@@ -150,6 +150,7 @@ class StoreLifecycleMixin:
             ]
 
             needs_schema = True
+            needs_hud_col_rename = False
             existing_meta: dict[str, str] = {}
             existing_seeds: dict[str, tuple[str, str, str]] = {}
             try:
@@ -158,7 +159,19 @@ class StoreLifecycleMixin:
                     for r in conn.execute("SELECT key, value FROM model_meta").fetchall()
                 }
                 if existing_meta.get("schema_ready") == "1":
-                    needs_schema = False
+                    hud_cols = {
+                        str(r[1]) for r in conn.execute("PRAGMA table_info(ws_session_hud)").fetchall()
+                    }
+                    has_audit_meta = (
+                        conn.execute(
+                            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='ws_audit_meta'"
+                        ).fetchone()
+                        is not None
+                    )
+                    if "hl_turn_seq" in hud_cols and "sw_turn_seq" not in hud_cols:
+                        needs_hud_col_rename = True
+                    if ("sw_turn_seq" in hud_cols or needs_hud_col_rename) and has_audit_meta:
+                        needs_schema = False
                     if expected_seeds:
                         existing_seeds = {
                             str(r[0]): (str(r[1]), str(r[2]), str(r[3]))
@@ -177,8 +190,11 @@ class StoreLifecycleMixin:
                 existing_seeds.get(p_key) != (cat, rule, "fleet_seed")
                 for p_key, cat, rule in expected_seeds
             )
-            if not needs_schema and not needs_meta_write and not needs_seed_write:
+            if not needs_schema and not needs_hud_col_rename and not needs_meta_write and not needs_seed_write:
                 return conn, canonical, db_path
+
+            if needs_hud_col_rename:
+                conn.execute("ALTER TABLE ws_session_hud RENAME COLUMN hl_turn_seq TO sw_turn_seq")
 
             if needs_schema:
                 conn.executescript(

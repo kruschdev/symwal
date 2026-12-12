@@ -1037,4 +1037,137 @@ def test_audit_fix_security_containment_and_edge_case_regressions(
     )
 
 
+def test_read_span_ast_cache_hud_column_migration_and_sweep_refuted_tombstones(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import ast as std_ast
+
+    from symwal.graph import ast_cache
+    from symwal.graph import spans as spans_mod
+
+    store = SymWALStore(tmp_path / "store")
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+
+    # 1. Cold read_span parses Python AST once (not twice) and hits RAM + repo_jit_cache on warm calls
+    ast_cache._READ_SPAN_CACHE.clear()
+    ast_cache._DOCSTRING_RANGES_CACHE.clear()
+    ast_cache._AST_PARSE_CACHE.clear()
+
+    parse_calls = 0
+    orig_std_parse = std_ast.parse
+
+    def _counting_parse(*args, **kwargs):
+        nonlocal parse_calls
+        parse_calls += 1
+        return orig_std_parse(*args, **kwargs)
+
+    monkeypatch.setattr(std_ast, "parse", _counting_parse)
+
+    repo_conn, _, _ = store._open_repo_db(repo)
+    tok = ast_cache._ACTIVE_REPO_CONN.set(repo_conn)
+    try:
+        cold = spans_mod.read_span(repo, "pkg/billing.py", 1, 25, fold_docstrings=True)
+        assert "folded by SymWAL" in cold
+        assert parse_calls == 1
+
+        # Warm RAM hit: 0 additional ast.parse calls
+        warm_ram = spans_mod.read_span(repo, "pkg/billing.py", 1, 25, fold_docstrings=True)
+        assert warm_ram == cold
+        assert parse_calls == 1
+
+        # Evict RAM caches -> warm SQLite repo_jit_cache hit: still 0 additional ast.parse calls
+        ast_cache._READ_SPAN_CACHE.clear()
+        ast_cache._DOCSTRING_RANGES_CACHE.clear()
+        ast_cache._AST_PARSE_CACHE.clear()
+        warm_disk = spans_mod.read_span(repo, "pkg/billing.py", 1, 25, fold_docstrings=True)
+        assert warm_disk == cold
+        assert parse_calls == 1
+    finally:
+        ast_cache._ACTIVE_REPO_CONN.reset(tok)
+        repo_conn.close()
+
+    # 2. Legacy ws_session_hud.hl_turn_seq + missing ws_audit_meta migrate once; subsequent open is 0-write
+    store.seed_fleet_models()
+    _, e4b_db = store.model_db_path("gemma4:e4b")
+    raw_conn = sqlite3.connect(str(e4b_db))
+    raw_conn.execute("ALTER TABLE ws_session_hud RENAME COLUMN sw_turn_seq TO hl_turn_seq")
+    raw_conn.execute(
+        "INSERT INTO ws_session_hud(ws_hash, session_id, hl_turn_seq, started_at, updated_at) VALUES ('legacyws', 's-leg', 3, 1.0, 1.0)"
+    )
+    raw_conn.commit()
+    raw_conn.close()
+
+    hud_res = store.arbitrate_turn_scope(
+        repo_path=repo,
+        model_id="gemma4:e4b",
+        session_id="non-sweep-hud",
+        post_action="peek",
+        goal="Verify HUD migration",
+    )
+    assert hud_res["arbitrated_phase"] == "PHASE_1_LOCATE_AND_EDIT"
+
+    warm_conn, _, _ = store._open_model_db("gemma4:e4b")
+    try:
+        assert warm_conn.total_changes == 0
+        cols = {str(r[1]) for r in warm_conn.execute("PRAGMA table_info(ws_session_hud)").fetchall()}
+        assert "sw_turn_seq" in cols and "hl_turn_seq" not in cols
+        preserved = warm_conn.execute(
+            "SELECT sw_turn_seq FROM ws_session_hud WHERE ws_hash = 'legacyws' AND session_id = 's-leg'"
+        ).fetchone()
+        assert preserved == (3,)
+    finally:
+        warm_conn.close()
+
+    # Legacy DB with schema_ready=1 but missing ws_session_hud & ws_audit_meta backfills cleanly
+    _, q7b_db = store.model_db_path("qwen2.5-coder:7b")
+    raw_q7 = sqlite3.connect(str(q7b_db))
+    raw_q7.execute("DROP TABLE ws_session_hud")
+    raw_q7.execute("DROP TABLE ws_audit_meta")
+    raw_q7.commit()
+    raw_q7.close()
+
+    hud_q7 = store.arbitrate_turn_scope(
+        repo_path=repo,
+        model_id="qwen2.5-coder:7b",
+        session_id="backfilled-hud",
+        post_action="peek",
+    )
+    assert "PHASE_1" in hud_q7["arbitrated_phase"]
+
+    # 3. Sweep lineage excludes unresolved Master Backlog rollovers from superseded_tombstones while keeping refutations
+    store.manage_ticket(
+        repo_path=repo,
+        action="write",
+        model_id="qwen3-coder:30b",
+        session_id="sweep:repo",
+        root_cause="TEST-01 (P1): Failing unit test in suite",
+        work_items="tests/test_billing.py:1-6",
+        reason="Master Backlog cycle 10 (1 verified card(s))",
+    )
+    t_rollover = store.manage_ticket(
+        repo_path=repo,
+        action="write",
+        model_id="qwen3-coder:30b",
+        session_id="sweep:repo",
+        root_cause="TEST-01 (P1): Failing unit test in suite; BUG-02 (P2): Extra edge case",
+        work_items="tests/test_billing.py:1-6, pkg/billing.py:1-25",
+        reason="Master Backlog cycle 21 (2 verified card(s))",
+    )
+    assert t_rollover["active_ticket"] is not None
+    assert t_rollover["superseded_tombstones"] == []
+
+    # Resolving an active sweep ticket with an explicit refutation reason DOES surface as a sweep tombstone
+    t_refuted = store.manage_ticket(
+        repo_path=repo,
+        action="resolve",
+        model_id="qwen3-coder:30b",
+        session_id="sweep:repo",
+        reason="Refuted false positive: intentional 400 validation response",
+    )
+    assert len(t_refuted["superseded_tombstones"]) == 1
+    assert "Refuted false positive" in t_refuted["superseded_tombstones"][0]["why_superseded_DO_NOT_REPEAT"]
+
+
+
 
