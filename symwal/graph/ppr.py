@@ -17,12 +17,12 @@ def compute_ppr_bridges(
     limit: int = 6,
 ) -> list[str]:
     """Graph-based Personalized PageRank (`strategy: ppr`) over bidirectional call edges to surface 2-3 hop bridge symbols."""
-    if not seed_leaf_names:
+    if not seed_leaf_names or limit <= 0:
         return []
 
     total_calls_cnt = int(conn.execute("SELECT COUNT(*) FROM calls").fetchone()[0])
-    if total_calls_cnt > 25_000:
-        # BUG-SW-164: Bound PageRank subgraph on giant monorepos (`sympy`/`django` with >25k edges) so PPR stays <0.1s!
+    if total_calls_cnt > 10_000:
+        # BUG-SW-164: Bound PageRank subgraph on large monorepos (>10k edges) so PPR stays <0.05s!
         ph_s = ",".join("?" for _ in seed_leaf_names[:8])
         seed_files: set[str] = {
             str(r[0])
@@ -62,58 +62,100 @@ def compute_ppr_bridges(
     if not sym_rows:
         return []
 
-    leaf_to_nodes: dict[str, list[str]] = defaultdict(list)
-    qual_to_nodes: dict[str, list[str]] = defaultdict(list)
-    node_meta: dict[str, str] = {}
+    nids: list[str] = []
+    raw_meta: list[tuple[str, int, int, int, str, str]] = []
+    nid_to_idx: dict[str, int] = {}
+    leaf_to_nodes: dict[str, list[int]] = defaultdict(list)
+    qual_to_nodes: dict[str, list[int]] = defaultdict(list)
     for fp, qn, sl, csl, el, sig in sym_rows:
-        nid = f"{fp}::{qn}:{sl}"
+        sl_i = int(sl)
+        nid = f"{fp}::{qn}:{sl_i}"
+        idx = nid_to_idx.get(nid)
+        if idx is None:
+            idx = len(nids)
+            nid_to_idx[nid] = idx
+            nids.append(nid)
+            raw_meta.append((fp, sl_i, int(csl), int(el), qn, sig))
+        else:
+            raw_meta[idx] = (fp, sl_i, int(csl), int(el), qn, sig)
         leaf = qn.rsplit(".", 1)[-1]
-        leaf_to_nodes[leaf].append(nid)
-        qual_to_nodes[f"{fp}::{qn}"].append(nid)
-        node_meta[nid] = _format_span_label(fp, int(sl), int(csl), int(el), qn, sig)
+        leaf_to_nodes[leaf].append(idx)
+        qual_to_nodes[f"{fp}::{qn}"].append(idx)
 
-    adj: dict[str, set[str]] = defaultdict(set)
+    n_nodes = len(nids)
+    adj_sets: list[set[int]] = [set() for _ in range(n_nodes)]
     for caller_file, caller_qual, _ln, callee_name in raw_call_rows:
-        src_ids = qual_to_nodes.get(f"{caller_file}::{caller_qual}", ())
+        src_ids = qual_to_nodes.get(f"{caller_file}::{caller_qual}")
         if not src_ids:
             continue
-        targets = leaf_to_nodes.get(callee_name, ())
+        targets = leaf_to_nodes.get(callee_name)
         if not targets or len(targets) > 12:
             continue
         for src_id in src_ids:
+            src_adj = adj_sets[src_id]
             for dst_id in targets:
                 if dst_id != src_id:
-                    adj[src_id].add(dst_id)
-                    adj[dst_id].add(src_id)
+                    src_adj.add(dst_id)
+                    adj_sets[dst_id].add(src_id)
 
-    seeds: list[str] = []
+    seeds: list[int] = []
+    seed_set: set[int] = set()
     for s_leaf in seed_leaf_names:
-        for nid in leaf_to_nodes.get(s_leaf, ()):
-            if nid not in seeds:
-                seeds.append(nid)
+        for idx in leaf_to_nodes.get(s_leaf, ()):
+            if idx not in seed_set:
+                seed_set.add(idx)
+                seeds.append(idx)
     if not seeds:
         return []
 
+    adj_tuples: list[tuple[int, ...]] = [tuple(s) for s in adj_sets]
+    damping = 1.0 - alpha
+    inv_deg: list[float] = [damping / len(t) if t else damping for t in adj_tuples]
     seed_weight = 1.0 / len(seeds)
-    scores: dict[str, float] = {nid: seed_weight for nid in seeds}
+    teleport = alpha * seed_weight
+
+    scores: list[float] = [0.0] * n_nodes
+    reachable: list[bool] = [False] * n_nodes
+    active: list[int] = []
+    for idx in seeds:
+        scores[idx] = seed_weight
+        reachable[idx] = True
+        active.append(idx)
+
     for _ in range(iterations):
-        nxt: dict[str, float] = {nid: alpha * seed_weight for nid in seeds}
-        for nid, val in scores.items():
-            nbrs = adj.get(nid)
+        nxt: list[float] = [0.0] * n_nodes
+        for idx in seeds:
+            nxt[idx] = teleport
+        new_active: list[int] = []
+        for idx in active:
+            val = scores[idx]
+            nbrs = adj_tuples[idx]
             if not nbrs:
-                nxt[nid] = nxt.get(nid, 0.0) + (1.0 - alpha) * val
+                nxt[idx] += damping * val
                 continue
-            share = (1.0 - alpha) * val / len(nbrs)
+            share = val * inv_deg[idx]
             for nb in nbrs:
-                nxt[nb] = nxt.get(nb, 0.0) + share
+                nxt[nb] += share
+                if not reachable[nb]:
+                    reachable[nb] = True
+                    new_active.append(nb)
+        if new_active:
+            active.extend(new_active)
         scores = nxt
 
-    seed_set = set(seeds)
     ranked = sorted(
-        ((sc, nid) for nid, sc in scores.items() if nid not in seed_set and node_meta.get(nid) not in exclude_entries),
+        ((scores[idx], nids[idx], idx) for idx in active if idx not in seed_set),
         key=lambda x: (-x[0], x[1]),
     )
-    return [node_meta[nid] for _sc, nid in ranked[:limit]]
+    out: list[str] = []
+    for _sc, _nid, idx in ranked:
+        fp, sl_i, csl_i, el_i, qn, sig = raw_meta[idx]
+        label = _format_span_label(fp, sl_i, csl_i, el_i, qn, sig)
+        if label not in exclude_entries:
+            out.append(label)
+            if len(out) >= limit:
+                break
+    return out
 
 
 def _shadow_repo_meta_temp(

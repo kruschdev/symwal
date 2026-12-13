@@ -1169,5 +1169,72 @@ def test_read_span_ast_cache_hud_column_migration_and_sweep_refuted_tombstones(
     assert "Refuted false positive" in t_refuted["superseded_tombstones"][0]["why_superseded_DO_NOT_REPEAT"]
 
 
+def test_ppr_lazy_formatting_and_conditional_polyglot_grep(tmp_path: Path, monkeypatch) -> None:
+    import symwal.graph.ppr as ppr_mod
+    import symwal.store.retrieval as ret_mod
 
+    store = SymWALStore(tmp_path / "store")
+    repo = tmp_path / "ppr_repo"
+    _init_git_repo(repo)
+
+    # Add enough connected symbols + disconnected background symbols so source_matches >= 3 and PPR is exercised
+    (repo / "pkg" / "pipeline.py").write_text(
+        "def step_alpha(x: int) -> int:\n    return step_beta(x) + step_gamma(x)\n\n"
+        "def step_beta(x: int) -> int:\n    return bridge_sink(x)\n\n"
+        "def step_gamma(x: int) -> int:\n    return bridge_sink(x)\n\n"
+        "def bridge_sink(x: int) -> int:\n    return final_hop(x)\n\n"
+        "def final_hop(x: int) -> int:\n    return x * 2\n\n"
+        + "\n".join(f"def unrelated_sym_{i}(v: int) -> int:\n    return v + {i}\n" for i in range(40)),
+        encoding="utf-8",
+    )
+    (repo / "package.json").write_text('{"rare_config_token_xyz": true}\n', encoding="utf-8")
+
+    grep_calls: list[list[str]] = []
+    orig_grep = ret_mod._polyglot_literal_grep
+
+    def tracked_grep(root: Path, pats: list[str], **kwargs):
+        grep_calls.append(list(pats))
+        return orig_grep(root, pats, **kwargs)
+
+    monkeypatch.setattr(ret_mod, "_polyglot_literal_grep", tracked_grep)
+
+    # 1. Query with >= 3 AST symbol matches skips redundant _polyglot_literal_grep disk walk
+    b_rich = store.query_bundle(
+        repo_path=repo,
+        query="step_alpha step_beta step_gamma",
+        model_id="qwen3-coder:30b",
+        session_id="sweep:ppr",
+    )
+    assert len(b_rich["source_matches"]) >= 3
+    assert any("bridge_sink" in s for s in b_rich["ppr_bridge_symbols"])
+    assert grep_calls == []
+
+    # 2. Sparse/non-code query with < 3 AST symbol matches still falls back to _polyglot_literal_grep
+    b_sparse = store.query_bundle(
+        repo_path=repo,
+        query="rare_config_token_xyz",
+        model_id="qwen3-coder:30b",
+        session_id="s-sparse",
+    )
+    assert len(grep_calls) == 1
+    assert any("package.json" in hit for hit in b_sparse["literal_grep_matches"])
+
+    # 3. compute_ppr_bridges formats labels lazily (only ranked candidates, not all 40+ unrelated symbols) and handles limit <= 0
+    repo_conn, _, _ = store._open_repo_db(repo)
+    try:
+        assert ppr_mod.compute_ppr_bridges(repo_conn, ["step_alpha"], set(), limit=0) == []
+        fmt_calls = 0
+        orig_fmt = ppr_mod._format_span_label
+
+        def tracked_fmt(*args, **kwargs):
+            nonlocal fmt_calls
+            fmt_calls += 1
+            return orig_fmt(*args, **kwargs)
+
+        monkeypatch.setattr(ppr_mod, "_format_span_label", tracked_fmt)
+        bridges = ppr_mod.compute_ppr_bridges(repo_conn, ["step_alpha"], set(), limit=2)
+        assert len(bridges) == 2
+        assert fmt_calls <= 5
+    finally:
+        repo_conn.close()
 

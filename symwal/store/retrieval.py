@@ -151,7 +151,11 @@ class StoreRetrievalMixin:
                 _SWEEP_NORMALIZE_JIT_PATHS.reset(sweep_tok)
             if is_shared_sweep:
                 _prioritize_sweep_production_bundle(repo_conn, bundle, raw_items)
-            if not bundle.get("literal_grep_matches") and raw_items:
+            if (
+                not bundle.get("literal_grep_matches")
+                and raw_items
+                and len(bundle.get("source_matches") or []) < 3
+            ):
                 clean_grep_items = [tok.strip("`'\"(),.:;") for tok in raw_items[:3]]
                 clean_grep_items = [tok for tok in clean_grep_items if len(tok) >= 3]
                 if clean_grep_items:

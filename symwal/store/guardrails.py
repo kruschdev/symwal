@@ -251,7 +251,7 @@ class StoreGuardrailsMixin:
                 with contextlib.closing(r_conn):
                     row = r_conn.execute("SELECT value FROM meta WHERE key = 'repo_root'").fetchone()
                     if row and row[0]:
-                        ws_hash = repo_db.stem.removepiprefix("repo_") if hasattr(repo_db.stem, "removepiprefix") else repo_db.stem.removeprefix("repo_")
+                        ws_hash = repo_db.stem.removeprefix("repo_")
                         ws_roots[ws_hash] = str(row[0])
             except sqlite3.Error:
                 continue
