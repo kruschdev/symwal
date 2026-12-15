@@ -1238,3 +1238,68 @@ def test_ppr_lazy_formatting_and_conditional_polyglot_grep(tmp_path: Path, monke
     finally:
         repo_conn.close()
 
+
+def test_read_span_caches_whole_sig_candidates_across_distinct_spans(tmp_path: Path, monkeypatch) -> None:
+    import symwal.graph.ast_cache as ast_cache
+    import symwal.graph.spans as spans_mod
+
+    store = SymWALStore(tmp_path / "store")
+    repo = tmp_path / "sig_repo"
+    _init_git_repo(repo)
+
+    # Create a Python file with a >=45-line function signature/docstring plus a second body function below
+    long_params = "".join(f"    arg_{i}: int = {i},\n" for i in range(50))
+    (repo / "pkg" / "heavy.py").write_text(
+        f"def big_handler(\n{long_params}) -> int:\n"
+        '    """Big handler summary.\n'
+        + "".join(f"    Doc line {i}.\n" for i in range(15))
+        + '    """\n'
+        "    return arg_0 + arg_1\n\n"
+        "def secondary_helper(x: int) -> int:\n"
+        '    """Secondary helper.\n'
+        + "".join(f"    Secondary doc line {i}.\n" for i in range(15))
+        + '    """\n'
+        "    return x * 3\n",
+        encoding="utf-8",
+    )
+
+    repo_conn, _, _ = store._open_repo_db(repo)
+    tok = ast_cache._ACTIVE_REPO_CONN.set(repo_conn)
+    try:
+        ast_cache._READ_SPAN_CACHE.clear()
+        ast_cache._DOCSTRING_RANGES_CACHE.clear()
+        ast_cache._WHOLE_SIG_CANDIDATES_CACHE.clear()
+        ast_cache._AST_PARSE_CACHE.clear()
+
+        parse_calls = 0
+        orig_parse = spans_mod._cached_ast.parse
+
+        def tracked_parse(*args, **kwargs):
+            nonlocal parse_calls
+            parse_calls += 1
+            return orig_parse(*args, **kwargs)
+
+        monkeypatch.setattr(spans_mod._cached_ast, "parse", tracked_parse)
+
+        # 1. Cold read of span 1..80 folds the >=45-line signature and populates sig: + doc: in repo_jit_cache
+        span1 = spans_mod.read_span(repo, "pkg/heavy.py", 1, 80, fold_docstrings=True)
+        assert "signature/docstring lines" in span1
+        assert "folded by SymWAL" in span1
+        assert parse_calls == 1
+
+        # 2. Clear all in-memory caches and read a DIFFERENT line range (70..100) of the same file:
+        #    both sig: and doc: must hit repo_jit_cache on disk with 0 additional ast.parse calls!
+        ast_cache._READ_SPAN_CACHE.clear()
+        ast_cache._DOCSTRING_RANGES_CACHE.clear()
+        ast_cache._WHOLE_SIG_CANDIDATES_CACHE.clear()
+        ast_cache._AST_PARSE_CACHE.clear()
+
+        span2 = spans_mod.read_span(repo, "pkg/heavy.py", 70, 100, fold_docstrings=True)
+        assert "secondary_helper" in span2
+        assert "docstring lines" in span2
+        assert parse_calls == 1
+    finally:
+        ast_cache._ACTIVE_REPO_CONN.reset(tok)
+        repo_conn.close()
+
+

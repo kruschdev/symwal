@@ -13,6 +13,8 @@ from symwal.graph.ast_cache import (
     _DOCSTRING_RANGES_CACHE,
     _READ_SPAN_CACHE,
     _READ_SPAN_CACHE_MAX,
+    _WHOLE_SIG_CACHE_MAX,
+    _WHOLE_SIG_CANDIDATES_CACHE,
     _CachedAstProxy,
     _lru_put,
     _repo_jit_cache_get,
@@ -29,39 +31,67 @@ from symwal.text import _is_secondary_sweep_entry, _is_test_filepath
 _cached_ast = _CachedAstProxy()
 
 
+def _iter_scope_defs(tree: ast.AST) -> list[ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef]:
+    """Statement-block DFS returning all FunctionDef/AsyncFunctionDef/ClassDef nodes without walking expressions."""
+    scope_types = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+    defs: list[ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef] = []
+    stack: list[ast.AST] = [tree]
+    while stack:
+        cur = stack.pop()
+        for attr in ("body", "orelse", "handlers", "finalbody", "cases"):
+            children = getattr(cur, attr, None)
+            if not children:
+                continue
+            for child in children:
+                if isinstance(child, scope_types):
+                    defs.append(child)
+                if (
+                    hasattr(child, "body")
+                    or hasattr(child, "orelse")
+                    or hasattr(child, "handlers")
+                    or hasattr(child, "finalbody")
+                    or hasattr(child, "cases")
+                ):
+                    stack.append(child)
+    return defs
+
+
 def _extract_large_docstring_ranges_from_tree(
     tree: ast.AST, min_doc_lines: int = 12
 ) -> list[tuple[int, int, int]]:
     ranges: list[tuple[int, int, int]] = []
-    for node in _cached_ast.walk(tree):
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                for sub in ast.walk(node.args):
-                    if isinstance(sub, ast.Constant) and isinstance(sub.value, str):
-                        ds = int(getattr(sub, "lineno", 0))
-                        de = int(getattr(sub, "end_lineno", ds))
-                        if (de - ds) >= 6:
-                            ranges.append((ds, de, 1))
-            if node.body:
-                first = node.body[0]
-                if isinstance(first, ast.Expr) and isinstance(first.value, ast.Constant) and isinstance(first.value.value, str):
-                    ds = int(getattr(first, "lineno", 0))
-                    de = int(getattr(first, "end_lineno", ds))
-                    if (de - ds) >= min_doc_lines:
-                        ranges.append((ds, de, 2))
+    for node in _iter_scope_defs(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            for sub in ast.walk(node.args):
+                if isinstance(sub, ast.Constant) and isinstance(sub.value, str):
+                    ds = int(getattr(sub, "lineno", 0))
+                    de = int(getattr(sub, "end_lineno", ds))
+                    if (de - ds) >= 6:
+                        ranges.append((ds, de, 1))
+        if node.body:
+            first = node.body[0]
+            if isinstance(first, ast.Expr) and isinstance(first.value, ast.Constant) and isinstance(first.value.value, str):
+                ds = int(getattr(first, "lineno", 0))
+                de = int(getattr(first, "end_lineno", ds))
+                if (de - ds) >= min_doc_lines:
+                    ranges.append((ds, de, 2))
     ranges.sort()
     return ranges
 
 
-def _get_cached_docstring_ranges(
-    raw_text: str,
-    min_doc_lines: int = 12,
-    *,
-    digest: bytes | None = None,
-    parsed_tree: ast.AST | None = None,
-) -> list[tuple[int, int, int]]:
-    eff_digest = digest or hashlib.blake2b(raw_text.encode("utf-8", errors="replace"), digest_size=16).digest()
-    min_lines_i = int(min_doc_lines)
+def _extract_whole_sig_candidates_from_tree(tree: ast.AST) -> list[tuple[int, int, str]]:
+    """Extract `(lineno, code_start_line, args_sig)` for functions with `>= 45`-line signatures/docstrings."""
+    candidates: list[tuple[int, int, str]] = []
+    for sp_n in _iter_scope_defs(tree):
+        if isinstance(sp_n, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            csl_n = _code_start_line(sp_n)
+            if (csl_n - sp_n.lineno) >= 45:
+                candidates.append((int(sp_n.lineno), int(csl_n), _format_args_sig(sp_n)))
+    candidates.sort()
+    return candidates
+
+
+def _lookup_cached_docstring_ranges(eff_digest: bytes, min_lines_i: int) -> list[tuple[int, int, int]] | None:
     key = (eff_digest, min_lines_i)
     hit = _DOCSTRING_RANGES_CACHE.get(key)
     if hit is not None:
@@ -73,6 +103,39 @@ def _get_cached_docstring_ranges(
         res = [(int(r[0]), int(r[1]), int(r[2])) for r in disk_hit if isinstance(r, list) and len(r) == 3]
         _lru_put(_DOCSTRING_RANGES_CACHE, key, res, max_size=_DOCSTRING_CACHE_MAX)
         return list(res)
+    return None
+
+
+def _lookup_cached_whole_sig_candidates(eff_digest: bytes) -> list[tuple[int, int, str]] | None:
+    hit = _WHOLE_SIG_CANDIDATES_CACHE.get(eff_digest)
+    if hit is not None:
+        _WHOLE_SIG_CANDIDATES_CACHE.move_to_end(eff_digest)
+        return list(hit)
+    disk_key = f"sig:{eff_digest.hex()}"
+    disk_hit = _repo_jit_cache_get(disk_key)
+    if isinstance(disk_hit, list):
+        res = [
+            (int(r[0]), int(r[1]), str(r[2]))
+            for r in disk_hit
+            if isinstance(r, list) and len(r) == 3
+        ]
+        _lru_put(_WHOLE_SIG_CANDIDATES_CACHE, eff_digest, res, max_size=_WHOLE_SIG_CACHE_MAX)
+        return list(res)
+    return None
+
+
+def _get_cached_docstring_ranges(
+    raw_text: str,
+    min_doc_lines: int = 12,
+    *,
+    digest: bytes | None = None,
+    parsed_tree: ast.AST | None = None,
+) -> list[tuple[int, int, int]]:
+    eff_digest = digest or hashlib.blake2b(raw_text.encode("utf-8", errors="replace"), digest_size=16).digest()
+    min_lines_i = int(min_doc_lines)
+    cached = _lookup_cached_docstring_ranges(eff_digest, min_lines_i)
+    if cached is not None:
+        return cached
     tree = parsed_tree
     if tree is None:
         try:
@@ -80,8 +143,39 @@ def _get_cached_docstring_ranges(
         except Exception:
             return []
     res = _extract_large_docstring_ranges_from_tree(tree, min_doc_lines=min_lines_i)
-    _lru_put(_DOCSTRING_RANGES_CACHE, key, res, max_size=_DOCSTRING_CACHE_MAX)
-    _repo_jit_cache_put(disk_key, "doc", [[int(a), int(b), int(c)] for a, b, c in res])
+    _lru_put(_DOCSTRING_RANGES_CACHE, (eff_digest, min_lines_i), res, max_size=_DOCSTRING_CACHE_MAX)
+    _repo_jit_cache_put(
+        f"doc:{eff_digest.hex()}:{min_lines_i}",
+        "doc",
+        [[int(a), int(b), int(c)] for a, b, c in res],
+    )
+    return list(res)
+
+
+def _get_cached_whole_sig_candidates(
+    raw_text: str,
+    *,
+    digest: bytes | None = None,
+    parsed_tree: ast.AST | None = None,
+    rel_clean: str = "<unknown>",
+) -> list[tuple[int, int, str]]:
+    eff_digest = digest or hashlib.blake2b(raw_text.encode("utf-8", errors="replace"), digest_size=16).digest()
+    cached = _lookup_cached_whole_sig_candidates(eff_digest)
+    if cached is not None:
+        return cached
+    tree = parsed_tree
+    if tree is None:
+        try:
+            tree = _cached_ast.parse(raw_text, filename=rel_clean)
+        except Exception:
+            return []
+    res = _extract_whole_sig_candidates_from_tree(tree)
+    _lru_put(_WHOLE_SIG_CANDIDATES_CACHE, eff_digest, res, max_size=_WHOLE_SIG_CACHE_MAX)
+    _repo_jit_cache_put(
+        f"sig:{eff_digest.hex()}",
+        "sig",
+        [[int(a), int(b), str(c)] for a, b, c in res],
+    )
     return list(res)
 
 
@@ -144,28 +238,37 @@ def read_span(
     elide_map: dict[int, tuple[int, str]] = {}
     if is_foldable_py and (eff_end - s_ln) >= 20:
         whole_sig_spans: list[tuple[int, int]] = []
-        try:
-            sp_tree: ast.AST | None = _cached_ast.parse(raw_text, filename=rel_clean)
-        except Exception:
-            sp_tree = None
-        if sp_tree is not None:
-            for sp_n in _cached_ast.walk(sp_tree):
-                if isinstance(sp_n, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                    csl_n = _code_start_line(sp_n)
-                    if (csl_n - sp_n.lineno) >= 45 and s_ln <= sp_n.lineno + 3 and eff_end >= csl_n:
-                        wf_s = max(s_ln, sp_n.lineno + 1)
-                        wf_e = csl_n - 1
-                        if wf_e > wf_s:
-                            whole_sig_spans.append((wf_s, wf_e))
-                            elide_map[wf_s] = (
-                                wf_e,
-                                f"  ... [signature/docstring lines {wf_s}-{wf_e} folded by SymWAL; signature: {_format_args_sig(sp_n)}; executable body follows at line {csl_n}] ...",
-                            )
-            doc_ranges = _get_cached_docstring_ranges(
-                raw_text, min_doc_lines=12, digest=digest, parsed_tree=sp_tree
-            )
-        else:
-            doc_ranges = []
+        eff_digest = digest or hashlib.blake2b(raw_bytes, digest_size=16).digest()
+        sig_candidates = _lookup_cached_whole_sig_candidates(eff_digest)
+        doc_ranges_opt = _lookup_cached_docstring_ranges(eff_digest, 12)
+        if sig_candidates is None or doc_ranges_opt is None:
+            try:
+                sp_tree: ast.AST | None = _cached_ast.parse(raw_text, filename=rel_clean)
+            except Exception:
+                sp_tree = None
+            if sp_tree is not None:
+                if sig_candidates is None:
+                    sig_candidates = _get_cached_whole_sig_candidates(
+                        raw_text, digest=eff_digest, parsed_tree=sp_tree, rel_clean=rel_clean
+                    )
+                if doc_ranges_opt is None:
+                    doc_ranges_opt = _get_cached_docstring_ranges(
+                        raw_text, min_doc_lines=12, digest=eff_digest, parsed_tree=sp_tree
+                    )
+            else:
+                sig_candidates = sig_candidates or []
+                doc_ranges_opt = doc_ranges_opt or []
+        for fn_lineno, csl_n, args_sig in sig_candidates:
+            if s_ln <= fn_lineno + 3 and eff_end >= csl_n:
+                wf_s = max(s_ln, fn_lineno + 1)
+                wf_e = csl_n - 1
+                if wf_e > wf_s:
+                    whole_sig_spans.append((wf_s, wf_e))
+                    elide_map[wf_s] = (
+                        wf_e,
+                        f"  ... [signature/docstring lines {wf_s}-{wf_e} folded by SymWAL; signature: {args_sig}; executable body follows at line {csl_n}] ...",
+                    )
+        doc_ranges = doc_ranges_opt
         for ds, de, head_keep in doc_ranges:
             if any(w_s <= ds and de <= w_e for w_s, w_e in whole_sig_spans):
                 continue

@@ -17,6 +17,7 @@ _AST_PARSE_CACHE_MAX = 512
 _AST_WALK_CACHE_MAX = 512
 _AST_SUBTREE_WALK_CACHE_MAX = 1024
 _DOCSTRING_CACHE_MAX = 512
+_WHOLE_SIG_CACHE_MAX = 512
 _UNDEF_CACHE_MAX = 512
 _JIT_PLAYBOOK_CACHE_MAX = 256
 _READ_SPAN_CACHE_MAX = 512
@@ -24,6 +25,7 @@ _SW_AST_CACHE_MAX = 512
 _REPO_JIT_CACHE_SCHEMA_V = 1
 
 _DOCSTRING_RANGES_CACHE: OrderedDict[tuple[bytes, int], list[tuple[int, int, int]]] = OrderedDict()
+_WHOLE_SIG_CANDIDATES_CACHE: OrderedDict[bytes, list[tuple[int, int, str]]] = OrderedDict()
 _UNDEF_GLOBALS_CACHE: OrderedDict[tuple[bytes, str], dict[str, tuple[str, int]]] = OrderedDict()
 _UNRESOLVED_GLOBALS_CACHE = _UNDEF_GLOBALS_CACHE
 _JIT_PLAYBOOK_CACHE: OrderedDict[tuple[Any, ...], dict[str, object]] = OrderedDict()
