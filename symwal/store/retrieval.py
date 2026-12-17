@@ -188,13 +188,11 @@ class StoreRetrievalMixin:
                 backfill_repo_tok = _ACTIVE_REPO_CONN.set(repo_conn)
                 try:
 
-                    def _try_backfill_span(rel: str, sl: int, el: int, *, el_explicit: bool = True) -> bool:
-                        if not rel or _is_test_filepath(rel):
-                            return False
+                    def _is_span_already_seen(rel: str, sl: int, el: int, *, el_explicit: bool = True) -> bool:
                         el_capped = min(max(sl, el), sl + 119)
                         norm_key = f"{rel}:{sl}-{el_capped}"
                         raw_span_key = f"{rel}:{sl}-{el}" if el_explicit else f"{rel}:{sl}"
-                        if (
+                        return (
                             norm_key in seen_all
                             or raw_span_key in seen_all
                             or any(
@@ -203,8 +201,13 @@ class StoreRetrievalMixin:
                                 or (not el_explicit and s_sl <= sl <= s_el)
                                 for s_sl, s_el in seen_ranges.get(rel, ())
                             )
-                        ):
+                        )
+
+                    def _try_backfill_span(rel: str, sl: int, el: int, *, el_explicit: bool = True) -> bool:
+                        if not rel or _is_test_filepath(rel) or _is_span_already_seen(rel, sl, el, el_explicit=el_explicit):
                             return False
+                        el_capped = min(max(sl, el), sl + 119)
+                        norm_key = f"{rel}:{sl}-{el_capped}"
                         snip = sw_core.read_span(
                             repo_root,
                             rel,
@@ -244,17 +247,6 @@ class StoreRetrievalMixin:
                     if not backfilled:
                         sec_clauses = " ".join("AND s.filepath NOT LIKE ?" for _ in _SWEEP_SECONDARY_PREFIXES)
                         sec_params = [f"{pref}%" for pref in _SWEEP_SECONDARY_PREFIXES]
-                        low_toks = [
-                            t.lower().strip("`'\"(),.:;")
-                            for t in raw_items
-                            if len(t.strip("`'\"(),.:;")) >= 3
-                        ]
-                        call_counts = {
-                            str(r[0]): int(r[1])
-                            for r in repo_conn.execute(
-                                "SELECT callee_name, COUNT(*) FROM calls GROUP BY callee_name"
-                            ).fetchall()
-                        }
                         prod_rows = repo_conn.execute(
                             f"""
                             SELECT s.filepath, s.start_line, s.end_line, s.qualname, s.tokens, s.kind
@@ -267,22 +259,41 @@ class StoreRetrievalMixin:
                             """,
                             tuple(sec_params),
                         ).fetchall()
-                        ranked_prod: list[tuple[int, int, int, str, int, int]] = []
+                        unseen_prod: list[tuple[str, int, int, str, str, str]] = []
                         for fp, sl_val, el_val, qn, toks, kind in prod_rows:
-                            if _is_test_filepath(fp):
+                            fp_s = str(fp)
+                            if _is_test_filepath(fp_s):
                                 continue
                             sl_i = max(1, int(sl_val))
                             el_i = max(sl_i, int(el_val))
-                            leaf = str(qn).rsplit(".", 1)[-1]
-                            in_deg = call_counts.get(leaf, 0)
-                            hay = f"{fp} {qn} {toks}".lower()
-                            tok_hits = sum(1 for t in low_toks if t in hay)
-                            kind_rank = 1 if kind in ("function", "method", "class") else 0
-                            ranked_prod.append((tok_hits, in_deg, kind_rank, str(fp), sl_i, el_i))
-                        ranked_prod.sort(key=lambda item: (-item[0], -item[1], -item[2], item[3], item[4]))
-                        for _th, _idg, _kr, fp, sl_i, el_i in ranked_prod:
-                            if _try_backfill_span(fp, sl_i, el_i, el_explicit=True):
-                                break
+                            if _is_span_already_seen(fp_s, sl_i, el_i, el_explicit=True):
+                                continue
+                            unseen_prod.append((fp_s, sl_i, el_i, str(qn), str(toks), str(kind)))
+
+                        if unseen_prod:
+                            low_toks = [
+                                t.lower().strip("`'\"(),.:;")
+                                for t in raw_items
+                                if len(t.strip("`'\"(),.:;")) >= 3
+                            ]
+                            call_counts = {
+                                str(r[0]): int(r[1])
+                                for r in repo_conn.execute(
+                                    "SELECT callee_name, COUNT(*) FROM calls GROUP BY callee_name"
+                                ).fetchall()
+                            }
+                            ranked_prod: list[tuple[int, int, int, str, int, int]] = []
+                            for fp_s, sl_i, el_i, qn, toks, kind in unseen_prod:
+                                leaf = qn.rsplit(".", 1)[-1]
+                                in_deg = call_counts.get(leaf, 0)
+                                hay = f"{fp_s} {qn} {toks}".lower()
+                                tok_hits = sum(1 for t in low_toks if t in hay)
+                                kind_rank = 1 if kind in ("function", "method", "class") else 0
+                                ranked_prod.append((tok_hits, in_deg, kind_rank, fp_s, sl_i, el_i))
+                            ranked_prod.sort(key=lambda item: (-item[0], -item[1], -item[2], item[3], item[4]))
+                            for _th, _idg, _kr, fp_s, sl_i, el_i in ranked_prod:
+                                if _try_backfill_span(fp_s, sl_i, el_i, el_explicit=True):
+                                    break
                     if repo_conn.in_transaction:
                         repo_conn.commit()
                 except BaseException:

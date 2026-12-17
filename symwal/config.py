@@ -27,7 +27,9 @@ SKIP_DIRS = {
     "dist",
     "node_modules",
 }
-_EXTRA_SKIP_DIRS = frozenset({"vendor", "third_party", "site-packages", "coverage", "archive_scratch", "scratch"})
+_EXTRA_SKIP_DIRS = frozenset(
+    {"vendor", "third_party", "site-packages", "coverage", "archive_scratch", "scratch", "benchmark", "benchmarks"}
+)
 
 
 def _is_excluded_subdir(parent: Path, dirname: str) -> bool:

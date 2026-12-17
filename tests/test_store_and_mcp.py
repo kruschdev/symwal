@@ -629,8 +629,10 @@ def test_dry_run_purity_fleet_seed_sync_incremental_peeks_and_profiles_overlay(
     # 3. Repeated query_bundle skips redundant ws_seen_peeks re-inserts when no new spans are added
     repo = tmp_path / "inc_repo"
     _init_git_repo(repo)
-    b1 = overlay_store.query_bundle(repo_path=repo, query="compute_fee", model_id="arch32", session_id="sweep:inc")
-    assert b1["auto_peek"]
+    for _ in range(5):
+        b_prime = overlay_store.query_bundle(repo_path=repo, query="compute_fee", model_id="arch32", session_id="sweep:inc")
+        if not b_prime["auto_peek"]:
+            break
     conn = sqlite3.connect(str(arch_db))
     ts_before = dict(
         conn.execute("SELECT span_key, created_at FROM ws_seen_peeks WHERE session_id = 'sweep:inc'").fetchall()
@@ -1301,5 +1303,119 @@ def test_read_span_caches_whole_sig_candidates_across_distinct_spans(tmp_path: P
     finally:
         ast_cache._ACTIVE_REPO_CONN.reset(tok)
         repo_conn.close()
+
+
+def test_benchmark_dirs_excluded_and_pruned_from_repo_index(tmp_path: Path) -> None:
+    store = SymWALStore(tmp_path / "store")
+    repo = tmp_path / "bench_repo"
+    _init_git_repo(repo)
+    for dname in ("benchmark", "benchmarks"):
+        d = repo / dname
+        d.mkdir()
+        (d / "eval_runner.py").write_text("def run_eval_noise() -> int:\n    return 1\n", encoding="utf-8")
+
+    # Seed stale benchmark rows to ensure incremental reindex prunes them too
+    r_conn, _, _ = store._open_repo_db(repo)
+    try:
+        store.ensure_repo_indexed(r_conn, repo, force=False)
+        r_conn.execute(
+            "INSERT INTO files(filepath, mtime_ns, size) VALUES (?, ?, ?)",
+            ("benchmark/legacy_eval.py", 1, 10),
+        )
+        r_conn.execute(
+            "INSERT INTO symbols(filepath, is_test, is_overload, kind, qualname, tokens, start_line, code_start_line, end_line, signature) "
+            "VALUES (?, 0, 0, 'function', 'legacy_eval', 'legacy eval', 1, 1, 2, 'def legacy_eval()')",
+            ("benchmark/legacy_eval.py",),
+        )
+        r_conn.commit()
+    finally:
+        r_conn.close()
+
+    res = store.query_bundle(repo_path=repo, query="run_eval_noise compute_fee", model_id="qwen3-coder:30b", session_id="sweep:bench")
+    assert not any("benchmark/" in e or "benchmarks/" in e for e in res["source_matches"])
+    r_conn, _, _ = store._open_repo_db(repo)
+    try:
+        bench_rows = r_conn.execute(
+            "SELECT filepath FROM symbols WHERE filepath LIKE 'benchmark/%' OR filepath LIKE 'benchmarks/%'"
+        ).fetchall()
+        assert bench_rows == []
+    finally:
+        r_conn.close()
+
+
+def test_polyglot_literal_fallback_skips_markdown_secondary_and_seen_spans(tmp_path: Path) -> None:
+    store = SymWALStore(tmp_path / "store")
+    repo = tmp_path / "poly_repo"
+    repo.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["git", "init", "-q", "-b", "main"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.name", "Test User"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo, check=True)
+    (repo / "AGENTS.md").write_text("special_poly_token_999 documented here\n", encoding="utf-8")
+    (repo / "docs").mkdir()
+    (repo / "docs" / "guide.ts").write_text("export const guide = 'special_poly_token_999';\n", encoding="utf-8")
+    (repo / "src").mkdir()
+    (repo / "src" / "app.ts").write_text("export const special_poly_token_999 = 42;\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=repo, check=True)
+
+    b1 = store.query_bundle(repo_path=repo, query="special_poly_token_999", model_id="qwen3-coder:30b", session_id="sweep:poly")
+    assert len(b1["auto_peek"]) == 1
+    peek_key = next(iter(b1["auto_peek"]))
+    assert peek_key.startswith("src/app.ts:")
+
+    # Second query in same session must not re-emit the already-seen src/app.ts span or fall back to AGENTS.md/docs/
+    b2 = store.query_bundle(repo_path=repo, query="special_poly_token_999", model_id="qwen3-coder:30b", session_id="sweep:poly")
+    assert not any(k.startswith(("AGENTS.md:", "docs/")) for k in b2["auto_peek"])
+    assert peek_key not in b2["auto_peek"]
+
+
+def test_exhausted_sweep_short_circuits_calls_groupby_scan(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import symwal.store as store_mod
+
+    store = SymWALStore(tmp_path / "store")
+    repo = tmp_path / "exhausted_repo"
+    _init_git_repo(repo)
+    session_id = "sweep:exhausted"
+
+    # First exhaust all production spans via normal sweep calls
+    for _ in range(6):
+        res = store.query_bundle(repo_path=repo, query="compute_fee routeRequest", model_id="qwen3-coder:30b", session_id=session_id)
+        if not res["auto_peek"]:
+            break
+
+    orig_open_repo = store._open_repo_db
+    traced_sql: list[str] = []
+
+    def _tracing_open_repo(repo_root: Path):
+        conn, ws_hash, db_path = orig_open_repo(repo_root)
+        conn.set_trace_callback(traced_sql.append)
+        return conn, ws_hash, db_path
+
+    def _empty_bundle(*args, **kwargs):
+        return {
+            "source_matches": [
+                "pkg/billing.py:1-24 | compute_fee -> def compute_fee(amount, rate)",
+                "pkg/router.js:1-3 | routeRequest -> function routeRequest(req)",
+                "pkg/router.js:4-6 | handleHealth -> function handleHealth(req)",
+                "pkg/__init__.py:1-1 | init -> ",
+            ],
+            "ppr_bridge_symbols": [
+                "pkg/billing.py:1-24 | compute_fee -> def compute_fee(amount, rate)",
+                "pkg/router.js:1-3 | routeRequest -> function routeRequest(req)",
+                "pkg/router.js:4-6 | handleHealth -> function handleHealth(req)",
+            ],
+            "inbound_callers": [],
+            "test_matches": [],
+            "literal_grep_matches": [],
+            "auto_peek": {},
+        }
+
+    monkeypatch.setattr(store, "_open_repo_db", _tracing_open_repo)
+    monkeypatch.setattr(store_mod.sw_core, "query_compound_bundle", _empty_bundle)
+
+    b_done = store.query_bundle(repo_path=repo, query="compute_fee", model_id="qwen3-coder:30b", session_id=session_id)
+    assert b_done["auto_peek"] == {}
+    assert not any("FROM calls GROUP BY callee_name" in sql for sql in traced_sql)
+
 
 

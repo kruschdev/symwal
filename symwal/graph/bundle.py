@@ -13,7 +13,7 @@ from symwal.db import _ensure_skill_cards_seeded, _has_fts5
 from symwal.graph.indexer import _format_span_label
 from symwal.graph.ppr import compute_ppr_bridges
 from symwal.graph.spans import fast_literal_grep, read_span
-from symwal.text import split_identifier_tokens
+from symwal.text import _is_secondary_sweep_entry, _is_test_filepath, split_identifier_tokens
 
 _PYBOT_NOT_S_STRIP: frozenset[str] = frozenset(
     {"this", "thus", "pass", "class", "args", "kwargs", "cls", "sys", "os", "ws", "is", "as", "us", "status", "alias"}
@@ -617,19 +617,37 @@ def query_compound_bundle(
     grep_pats = phrase_items if phrase_items else (raw_terms[:4] if len(top_entries) < 3 else [])
     literal_hits = fast_literal_grep(repo_root, grep_pats, limit=10 if max_peek_chars > 1600 else 5) if grep_pats else []
     # BUG-SW-165: Polyglot Turn-1 `auto_peek` fallback when repository has zero `.py` AST matches (e.g. TypeScript/JS/Go/Rust repos)
-    if not auto_peek and max_peek_chars > 0 and literal_hits:
-        for lh in literal_hits[:3]:
+    added_fallback = False
+    if not auto_peek and not already_shown and max_peek_chars > 0 and literal_hits:
+        allow_test_fallback = "test" in active_q_low
+        for lh in literal_hits:
+            if len(auto_peek) >= 3:
+                break
             parts_lh = lh.split(":", 2)
             if len(parts_lh) >= 2 and parts_lh[1].isdigit():
                 fp_lh = parts_lh[0].strip()
+                if (
+                    fp_lh.lower().endswith((".md", ".markdown", ".rst", ".txt"))
+                    or _is_secondary_sweep_entry(fp_lh)
+                    or (_is_test_filepath(fp_lh) and not allow_test_fallback)
+                ):
+                    continue
                 ln_lh = int(parts_lh[1])
                 sl_lh, el_lh = max(1, ln_lh - 15), ln_lh + 20
+                if _is_already_peeked(fp_lh, sl_lh, el_lh):
+                    continue
                 key_lh = f"{fp_lh}:{sl_lh}-{el_lh}"
                 if key_lh not in auto_peek:
                     snip_lh = read_span(repo_root, fp_lh, sl_lh, el_lh, max_lines=40, max_line_chars=185, fold_docstrings=False)
                     if snip_lh and (used_chars + len(snip_lh) <= max_peek_chars or not auto_peek):
                         auto_peek[key_lh] = snip_lh[:max_peek_chars]
                         used_chars += len(auto_peek[key_lh])
+                        if key_lh not in seen_peeks:
+                            seen_peeks.append(key_lh)
+                            added_fallback = True
+    if added_fallback:
+        conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('seen_auto_peeks', ?)", (json.dumps(seen_peeks),))
+        conn.commit()
 
     peeked_rels = (
         [f"{w[0]}:{w[1]}-{w[2]}" for w in peek_windows]
