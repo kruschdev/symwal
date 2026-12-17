@@ -1415,7 +1415,108 @@ def test_exhausted_sweep_short_circuits_calls_groupby_scan(tmp_path: Path, monke
 
     b_done = store.query_bundle(repo_path=repo, query="compute_fee", model_id="qwen3-coder:30b", session_id=session_id)
     assert b_done["auto_peek"] == {}
+    assert not any("FROM symbols s" in sql for sql in traced_sql)
     assert not any("FROM calls GROUP BY callee_name" in sql for sql in traced_sql)
+
+    # Resetting the session invalidates the exhausted short-circuit and resumes backfilling
+    store.reset_session(model_id="qwen3-coder:30b", repo_path=repo, session_id=session_id)
+    b_reset = store.query_bundle(repo_path=repo, query="compute_fee", model_id="qwen3-coder:30b", session_id=session_id)
+    assert b_reset["auto_peek"] != {}
+
+    # Re-exhaust, then add a new production file so reindexed_files > 0 / n_syms change invalidates the cache
+    for _ in range(6):
+        res = store.query_bundle(repo_path=repo, query="compute_fee routeRequest", model_id="qwen3-coder:30b", session_id=session_id)
+        if not res["auto_peek"]:
+            break
+    traced_sql.clear()
+    b_done2 = store.query_bundle(repo_path=repo, query="compute_fee", model_id="qwen3-coder:30b", session_id=session_id)
+    assert b_done2["auto_peek"] == {}
+    assert not any("FROM symbols s" in sql for sql in traced_sql)
+
+    (repo / "pkg" / "extra.py").write_text("def newly_added_prod_fn() -> int:\n    return 7\n", encoding="utf-8")
+    b_added = store.query_bundle(repo_path=repo, query="compute_fee", model_id="qwen3-coder:30b", session_id=session_id)
+    assert any(k.startswith("pkg/extra.py:") for k in b_added["auto_peek"])
+
+
+def test_sweep_lineage_deduplicates_recurring_refuted_tombstones(tmp_path: Path) -> None:
+    store = SymWALStore(tmp_path / "store")
+    repo = tmp_path / "tomb_dedupe_repo"
+    _init_git_repo(repo)
+    session_id = "sweep:dedupe"
+
+    # Older distinct refutation that would be pushed off a naive LIMIT 4 without deduplication
+    store.manage_ticket(
+        repo_path=repo,
+        action="write",
+        model_id="qwen4-35b-a3b:arete-wave82",
+        session_id=session_id,
+        root_cause="SEC-02 (P2): Validate origin header",
+        work_items="SEC-02@src/http.ts:44",
+        reason="Initial backlog",
+    )
+    store.manage_ticket(
+        repo_path=repo,
+        action="resolve",
+        model_id="qwen4-35b-a3b:arete-wave82",
+        session_id=session_id,
+        reason="Refuted: origin validated in shared middleware",
+    )
+
+    # 3 recurring refutations of the exact same TYPE-01 finding (with and without inline citation parens)
+    store.manage_ticket(
+        repo_path=repo,
+        action="write",
+        model_id="qwen4-35b-a3b:arete-wave82",
+        session_id=session_id,
+        root_cause="TYPE-01 (P1): Add runtime shape validation at AI-output JSON parse boundary (`src/cascade.ts:374`)",
+        work_items="TYPE-01@src/cascade.ts:374",
+        reason="Master Backlog cycle 1",
+    )
+    store.manage_ticket(
+        repo_path=repo,
+        action="resolve",
+        model_id="qwen4-35b-a3b:arete-wave82",
+        session_id=session_id,
+        reason="Refuted: generic JSON helper validated by callers",
+    )
+    store.manage_ticket(
+        repo_path=repo,
+        action="write",
+        model_id="qwen4-35b-a3b:arete-wave82",
+        session_id=session_id,
+        root_cause="TYPE-01 (P1): Add runtime shape validation at AI-output JSON parse boundary (`src/cascade.ts:374`)",
+        work_items="TYPE-01@src/cascade.ts:374",
+        reason="Master Backlog cycle 2",
+    )
+    store.manage_ticket(
+        repo_path=repo,
+        action="resolve",
+        model_id="qwen4-35b-a3b:arete-wave82",
+        session_id=session_id,
+        reason="Refuted (2nd recurrence): generic JSON helper validated by callers",
+    )
+    store.manage_ticket(
+        repo_path=repo,
+        action="write",
+        model_id="qwen4-35b-a3b:arete-wave82",
+        session_id=session_id,
+        root_cause="TYPE-01 (P1): Add runtime shape validation at AI-output JSON parse boundary",
+        work_items="TYPE-01@src/cascade.ts:374",
+        reason="Master Backlog cycle 3",
+    )
+    store.manage_ticket(
+        repo_path=repo,
+        action="resolve",
+        model_id="qwen4-35b-a3b:arete-wave82",
+        session_id=session_id,
+        reason="Refuted (3rd recurrence): generic JSON helper validated by callers",
+    )
+
+    bundle = store.query_bundle(repo_path=repo, query="compute_fee", model_id="qwen4-35b-a3b:arete-wave82", session_id=session_id)
+    tombs = bundle["superseded_tombstones"]
+    assert len(tombs) == 2
+    assert "3rd recurrence" in tombs[0]["why_superseded_DO_NOT_REPEAT"]
+    assert "SEC-02@src/http.ts:44" in tombs[1]["prior_spec"]
 
 
 

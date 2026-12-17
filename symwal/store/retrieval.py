@@ -3,7 +3,9 @@ from __future__ import annotations
 import contextlib
 import json
 import sqlite3
+import threading
 import time
+from collections import OrderedDict
 from pathlib import Path
 from typing import Any
 
@@ -16,6 +18,49 @@ from symwal.text import (
     _is_test_filepath,
     _strip_span_key,
 )
+
+_EXHAUSTED_SWEEP_CACHE_MAX = 256
+_EXHAUSTED_SWEEP_LOCK = threading.Lock()
+_EXHAUSTED_SWEEP_BACKFILL_CACHE: OrderedDict[tuple[str, str], tuple[int, int, frozenset[str]]] = OrderedDict()
+
+
+def _clear_exhausted_sweep_cache(repo_db_key: str | None = None) -> None:
+    """Clear exhausted-backfill entries globally or for a single repo cache path."""
+    with _EXHAUSTED_SWEEP_LOCK:
+        if repo_db_key is None:
+            _EXHAUSTED_SWEEP_BACKFILL_CACHE.clear()
+            return
+        stale_keys = [k for k in _EXHAUSTED_SWEEP_BACKFILL_CACHE if k[0] == repo_db_key]
+        for k in stale_keys:
+            _EXHAUSTED_SWEEP_BACKFILL_CACHE.pop(k, None)
+
+
+def _is_sweep_backfill_exhausted(
+    repo_db_key: str, session_id: str, n_syms: int, n_calls: int, seen_all: set[str]
+) -> bool:
+    """Check whether all production spans in this sweep session are already seen."""
+    with _EXHAUSTED_SWEEP_LOCK:
+        entry = _EXHAUSTED_SWEEP_BACKFILL_CACHE.get((repo_db_key, session_id))
+        if entry is None:
+            return False
+        c_syms, c_calls, snap = entry
+        if c_syms != n_syms or c_calls != n_calls or len(seen_all) < len(snap) or not snap.issubset(seen_all):
+            _EXHAUSTED_SWEEP_BACKFILL_CACHE.pop((repo_db_key, session_id), None)
+            return False
+        _EXHAUSTED_SWEEP_BACKFILL_CACHE.move_to_end((repo_db_key, session_id))
+        return True
+
+
+def _mark_sweep_backfill_exhausted(
+    repo_db_key: str, session_id: str, n_syms: int, n_calls: int, seen_all: set[str]
+) -> None:
+    """Record an exhausted production backfill state bounded by LRU capacity."""
+    with _EXHAUSTED_SWEEP_LOCK:
+        key = (repo_db_key, session_id)
+        _EXHAUSTED_SWEEP_BACKFILL_CACHE.pop(key, None)
+        _EXHAUSTED_SWEEP_BACKFILL_CACHE[key] = (n_syms, n_calls, frozenset(seen_all))
+        while len(_EXHAUSTED_SWEEP_BACKFILL_CACHE) > _EXHAUSTED_SWEEP_CACHE_MAX:
+            _EXHAUSTED_SWEEP_BACKFILL_CACHE.popitem(last=False)
 
 
 class StoreRetrievalMixin:
@@ -106,6 +151,9 @@ class StoreRetrievalMixin:
 
         with contextlib.closing(repo_conn), contextlib.closing(model_conn):
             n_syms, n_calls, reindexed_files = self.ensure_repo_indexed(repo_conn, repo_root, force=False)
+            repo_db_key = str(repo_db)
+            if reindexed_files > 0:
+                _clear_exhausted_sweep_cache(repo_db_key)
 
             is_shared_sweep = session_id.startswith("sweep:")
             seen_peeks = [
@@ -244,7 +292,9 @@ class StoreRetrievalMixin:
                             backfilled = True
                             break
 
-                    if not backfilled:
+                    if not backfilled and not _is_sweep_backfill_exhausted(
+                        repo_db_key, session_id, n_syms, n_calls, seen_all
+                    ):
                         sec_clauses = " ".join("AND s.filepath NOT LIKE ?" for _ in _SWEEP_SECONDARY_PREFIXES)
                         sec_params = [f"{pref}%" for pref in _SWEEP_SECONDARY_PREFIXES]
                         prod_rows = repo_conn.execute(
@@ -294,6 +344,8 @@ class StoreRetrievalMixin:
                             for _th, _idg, _kr, fp_s, sl_i, el_i in ranked_prod:
                                 if _try_backfill_span(fp_s, sl_i, el_i, el_explicit=True):
                                     break
+                        else:
+                            _mark_sweep_backfill_exhausted(repo_db_key, session_id, n_syms, n_calls, seen_all)
                     if repo_conn.in_transaction:
                         repo_conn.commit()
                 except BaseException:

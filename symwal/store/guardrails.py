@@ -11,6 +11,18 @@ from typing import Any
 from symwal.config import _run_git, workspace_hash
 
 
+def _tombstone_dedupe_key(spec_text: str) -> str:
+    """Normalize sweep tombstone specs so repeated refutations collapse to one entry."""
+    norm = re.sub(r"\s+", " ", str(spec_text or "")).strip().lower()
+    if not norm:
+        return ""
+    if "| work_items:" in norm:
+        rc_part, _, wi_part = norm.partition("| work_items:")
+        rc_clean = re.sub(r"\s*\(`?[^`()]+`?\)\s*$", "", rc_part.strip())
+        return f"{rc_clean}|{wi_part.strip()}"
+    return re.sub(r"\s*\(`?[^`()]+`?\)\s*$", "", norm)
+
+
 class StoreGuardrailsMixin:
     def get_model_guardrails(
         self, model_conn: sqlite3.Connection, ws_hash: str, limit: int = 6
@@ -110,30 +122,41 @@ class StoreGuardrailsMixin:
         active_ticket = (
             {"ticket_id": int(act[0]), "supersedes_id": act[1], "spec": act[2]} if act is not None else None
         )
-        superseded = [
-            {
-                "ticket_id": int(r[0]),
-                "why_superseded_DO_NOT_REPEAT": str(r[1] or "")[:200],
-                "prior_spec": str(r[2] or "")[:220],
-            }
-            for r in model_conn.execute(
-                """
-                SELECT id, COALESCE(superseded_reason, ''), spec_text
-                FROM ws_tickets
-                WHERE ws_hash = ?
-                  AND (
-                        (status = 'SUPERSEDED'
-                         AND LOWER(COALESCE(superseded_reason, '')) NOT LIKE 'master backlog cycle%'
-                         AND LOWER(COALESCE(superseded_reason, '')) NOT LIKE 'superseded during sweep lineage sync%')
-                        OR (status = 'RESOLVED'
-                            AND (LOWER(COALESCE(superseded_reason, '')) LIKE 'refuted%'
-                                 OR LOWER(COALESCE(superseded_reason, '')) LIKE '%false positive%'))
-                      )
-                ORDER BY id DESC LIMIT 4
-                """,
-                (ws_hash,),
-            ).fetchall()
-        ]
+        sup_rows = model_conn.execute(
+            """
+            SELECT id, COALESCE(superseded_reason, ''), spec_text
+            FROM ws_tickets
+            WHERE ws_hash = ?
+              AND (
+                    (status = 'SUPERSEDED'
+                     AND LOWER(COALESCE(superseded_reason, '')) NOT LIKE 'master backlog cycle%'
+                     AND LOWER(COALESCE(superseded_reason, '')) NOT LIKE 'superseded during sweep lineage sync%')
+                    OR (status = 'RESOLVED'
+                        AND (LOWER(COALESCE(superseded_reason, '')) LIKE 'refuted%'
+                             OR LOWER(COALESCE(superseded_reason, '')) LIKE '%false positive%'))
+                  )
+            ORDER BY id DESC LIMIT 16
+            """,
+            (ws_hash,),
+        ).fetchall()
+        superseded: list[dict[str, Any]] = []
+        seen_keys: set[str] = set()
+        for r in sup_rows:
+            p_spec = str(r[2] or "")[:220]
+            dkey = _tombstone_dedupe_key(p_spec)
+            if dkey and dkey in seen_keys:
+                continue
+            if dkey:
+                seen_keys.add(dkey)
+            superseded.append(
+                {
+                    "ticket_id": int(r[0]),
+                    "why_superseded_DO_NOT_REPEAT": str(r[1] or "")[:200],
+                    "prior_spec": p_spec,
+                }
+            )
+            if len(superseded) >= 4:
+                break
         certified = [
             f"{r[0]}:{r[1]}-{r[2]}" + (f" ({r[3]})" if r[3] else "")
             for r in model_conn.execute(
@@ -189,14 +212,18 @@ class StoreGuardrailsMixin:
                OR (status = 'SUPERSEDED'
                    AND (LOWER(COALESCE(superseded_reason, '')) LIKE 'refuted%'
                         OR LOWER(COALESCE(superseded_reason, '')) LIKE '%false positive%'))
-            ORDER BY id DESC LIMIT 4
+            ORDER BY id DESC LIMIT 16
             """
         ).fetchall()
         superseded: list[dict[str, Any]] = []
         sup_seen_specs: set[str] = set()
         for r in sup_rows:
             p_spec = str(r[2] or "")[:220]
-            sup_seen_specs.add(p_spec)
+            dkey = _tombstone_dedupe_key(p_spec)
+            if dkey and dkey in sup_seen_specs:
+                continue
+            if dkey:
+                sup_seen_specs.add(dkey)
             superseded.append(
                 {
                     "ticket_id": int(r[0]),
@@ -204,15 +231,19 @@ class StoreGuardrailsMixin:
                     "prior_spec": p_spec,
                 }
             )
+            if len(superseded) >= 4:
+                break
         if len(superseded) < 4:
             for m_tomb in base["superseded_tombstones"]:
                 m_reason_low = str(m_tomb.get("why_superseded_DO_NOT_REPEAT") or "").lower()
                 m_spec = str(m_tomb.get("prior_spec") or "")
+                m_dkey = _tombstone_dedupe_key(m_spec)
                 if (
                     (m_reason_low.startswith("refuted") or "false positive" in m_reason_low)
-                    and m_spec not in sup_seen_specs
+                    and (not m_dkey or m_dkey not in sup_seen_specs)
                 ):
-                    sup_seen_specs.add(m_spec)
+                    if m_dkey:
+                        sup_seen_specs.add(m_dkey)
                     superseded.append(m_tomb)
                     if len(superseded) >= 4:
                         break
