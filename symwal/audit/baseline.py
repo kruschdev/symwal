@@ -156,11 +156,14 @@ def sweep_scratch_files(repo_root: Path) -> list[str]:
     cleaned: list[str] = []
     if not (repo_root / ".git").exists():
         return cleaned
-    if subprocess.run(["git", "rev-parse", "--verify", "--quiet", "HEAD"], cwd=repo_root, capture_output=True).returncode != 0:
+    try:
+        if subprocess.run(["git", "rev-parse", "--verify", "--quiet", "HEAD"], cwd=repo_root, capture_output=True, timeout=15).returncode != 0:
+            return cleaned
+        resolved_root = repo_root.resolve()
+        has_pkg_dir = _repo_has_package_dir(resolved_root)
+        st = subprocess.run(["git", "status", "--porcelain", "-z"], cwd=resolved_root, capture_output=True, timeout=15)
+    except subprocess.TimeoutExpired:
         return cleaned
-    resolved_root = repo_root.resolve()
-    has_pkg_dir = _repo_has_package_dir(resolved_root)
-    st = subprocess.run(["git", "status", "--porcelain", "-z"], cwd=resolved_root, capture_output=True)
     entries = st.stdout.decode("utf-8", errors="replace").split("\0")
     idx = 0
     while idx < len(entries):
@@ -409,7 +412,10 @@ def _find_same_file_twin_unedited_lines(
         p = repo_root / rel
         if not p.is_file():
             continue
-        diff_res = subprocess.run(["git", "diff", "-U1", base_ref, "--", rel], cwd=repo_root, capture_output=True, text=True)
+        try:
+            diff_res = subprocess.run(["git", "diff", "-U1", base_ref, "--", rel], cwd=repo_root, capture_output=True, text=True, timeout=15)
+        except subprocess.TimeoutExpired:
+            continue
         if diff_res.returncode != 0 or not diff_res.stdout:
             continue
         removed_stripped: list[str] = []
@@ -522,8 +528,11 @@ def _did_pytest_pass_at_baseline(
             if rel in new_set:
                 p.unlink(missing_ok=True)
             else:
-                show = subprocess.run(["git", "show", f"{base_ref}:{rel}"], cwd=repo_root, capture_output=True)
-                if show.returncode == 0:
+                try:
+                    show = subprocess.run(["git", "show", f"{base_ref}:{rel}"], cwd=repo_root, capture_output=True, timeout=15)
+                except subprocess.TimeoutExpired:
+                    show = None
+                if show is not None and show.returncode == 0:
                     p.write_bytes(show.stdout)
         base_proc = subprocess.run(
             [sys.executable, "-B", "-m", "pytest", "-o", f"cache_dir={pt_cache}", *targets, "--maxfail=1", "-q"],
@@ -574,8 +583,11 @@ def _find_baseline_regression_nodes(
             if rel in new_set:
                 p.unlink(missing_ok=True)
             else:
-                show = subprocess.run(["git", "show", f"{base_ref}:{rel}"], cwd=repo_root, capture_output=True)
-                if show.returncode == 0:
+                try:
+                    show = subprocess.run(["git", "show", f"{base_ref}:{rel}"], cwd=repo_root, capture_output=True, timeout=15)
+                except subprocess.TimeoutExpired:
+                    show = None
+                if show is not None and show.returncode == 0:
                     p.write_bytes(show.stdout)
         base_proc = subprocess.run(
             [sys.executable, "-B", "-m", "pytest", "-o", f"cache_dir={pt_cache}", *fail_nodes[:12], "--maxfail=18", "-q"],
