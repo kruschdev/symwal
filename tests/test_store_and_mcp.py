@@ -1519,4 +1519,125 @@ def test_sweep_lineage_deduplicates_recurring_refuted_tombstones(tmp_path: Path)
     assert "SEC-02@src/http.ts:44" in tombs[1]["prior_spec"]
 
 
+def test_jit_playbook_per_file_cache_reused_across_phase_tuples_and_restarts(tmp_path: Path, monkeypatch) -> None:
+    import symtable as _symtable
+
+    import symwal.audit.jit_playbook as jit_playbook_mod
+    import symwal.graph.ast_cache as ast_cache
+
+    store = SymWALStore(tmp_path / "store")
+    repo = tmp_path / "jit_cache_repo"
+    _init_git_repo(repo)
+
+    alpha_src = (
+        "class Alpha:\n"
+        '    """Alpha docstring.\n'
+        "    Line 1.\n"
+        "    Line 2.\n"
+        "    Line 3.\n"
+        "    Line 4.\n"
+        '    """\n'
+        "    def __init__(self) -> None:\n"
+        "        self._hash = None\n"
+        "    def validate(self, x: object) -> int:\n"
+        "        if not isinstance(x, (int, float)):\n"
+        '            raise ValueError("bad input")\n'
+        "        return int(x)\n"
+    )
+    beta_src = (
+        "class Beta:\n"
+        "    def _helper(self, n: int) -> int:\n"
+        "        return n + 1\n"
+        "    def run(self, n: int) -> int:\n"
+        "        return self._helper(n) * 2\n"
+    )
+    gamma_src = (
+        "def gamma_fn(val: int) -> int:\n"
+        '    """Gamma docstring."""\n'
+        "    if val < 0:\n"
+        '        raise ValueError("neg value")\n'
+        "    return val\n"
+    )
+    (repo / "pkg" / "alpha.py").write_text(alpha_src, encoding="utf-8")
+    (repo / "pkg" / "beta.py").write_text(beta_src, encoding="utf-8")
+    (repo / "pkg" / "gamma.py").write_text(gamma_src, encoding="utf-8")
+
+    def _clear_mem_caches() -> None:
+        ast_cache._JIT_PLAYBOOK_CACHE.clear()
+        ast_cache._JIT_FILE_SUMMARY_CACHE.clear()
+        ast_cache._UNDEF_GLOBALS_CACHE.clear()
+        ast_cache._AST_PARSE_CACHE.clear()
+
+    repo_conn, _, _ = store._open_repo_db(repo)
+    tok = ast_cache._ACTIVE_REPO_CONN.set(repo_conn)
+    try:
+        _clear_mem_caches()
+        parse_calls = 0
+        symtable_calls = 0
+        orig_parse = jit_playbook_mod._cached_ast.parse
+        orig_symtable = _symtable.symtable
+
+        def tracked_parse(*args, **kwargs):
+            nonlocal parse_calls
+            parse_calls += 1
+            return orig_parse(*args, **kwargs)
+
+        def tracked_symtable(*args, **kwargs):
+            nonlocal symtable_calls
+            symtable_calls += 1
+            return orig_symtable(*args, **kwargs)
+
+        monkeypatch.setattr(jit_playbook_mod._cached_ast, "parse", tracked_parse)
+        monkeypatch.setattr(_symtable, "symtable", tracked_symtable)
+
+        pb1 = jit_playbook_mod.extract_jit_ast_playbook(
+            repo, ["pkg/alpha.py:1-30", "pkg/beta.py:1-30"]
+        )
+        assert parse_calls == 2
+        assert symtable_calls == 2
+        assert any("bad input" in t for t in pb1.get("neighbor_error_templates_in_file", []))
+        assert any("_hash" in g for g in pb1.get("jit_ast_guards", []))
+
+        # Different tuple, different span midpoints, and for_implementer=True must reuse beta.py
+        pb2 = jit_playbook_mod.extract_jit_ast_playbook(
+            repo, ["pkg/beta.py:2-4", "pkg/gamma.py:1-30"], for_implementer=True
+        )
+        assert parse_calls == 3
+        assert symtable_calls == 3
+        assert any("Beta.run" in c for c in pb2.get("sibling_methods_consuming_target", []))
+        assert any("neg value" in t for t in pb2.get("neighbor_error_templates_in_file", []))
+        assert pb2.get("implementer_playbook")
+
+        # Simulate process restart: clear all in-memory caches and verify SQLite repo_jit_cache hits
+        _clear_mem_caches()
+        jitf_rows = repo_conn.execute(
+            "SELECT cache_key FROM repo_jit_cache WHERE cache_key LIKE 'jitf:v1:%'"
+        ).fetchall()
+        undef_rows = repo_conn.execute(
+            "SELECT cache_key FROM repo_jit_cache WHERE kind = 'undef'"
+        ).fetchall()
+        assert len(jitf_rows) == 3
+        assert len(undef_rows) == 3
+
+        pb3 = jit_playbook_mod.extract_jit_ast_playbook(
+            repo, ["pkg/alpha.py:1-20", "pkg/gamma.py:1-20"]
+        )
+        assert parse_calls == 3
+        assert symtable_calls == 3
+        assert any("bad input" in t for t in pb3.get("neighbor_error_templates_in_file", []))
+        assert any("neg value" in t for t in pb3.get("neighbor_error_templates_in_file", []))
+
+        # Same-byte-length mutation invalidates content-digest cache immediately
+        mutated_alpha = alpha_src.replace("bad input", "new error")
+        assert len(mutated_alpha) == len(alpha_src)
+        (repo / "pkg" / "alpha.py").write_text(mutated_alpha, encoding="utf-8")
+
+        pb4 = jit_playbook_mod.extract_jit_ast_playbook(repo, ["pkg/alpha.py:1-20"])
+        assert parse_calls == 4
+        assert any("new error" in t for t in pb4.get("neighbor_error_templates_in_file", []))
+    finally:
+        ast_cache._ACTIVE_REPO_CONN.reset(tok)
+        repo_conn.close()
+
+
 

@@ -1,5 +1,6 @@
 import ast
 import contextlib
+import hashlib
 import os
 import re
 import subprocess
@@ -15,17 +16,50 @@ from symwal.audit.class_checks import (
 )
 from symwal.audit.contracts import _check_api_and_template_contracts  # [VERIFY_LOCALLY]
 from symwal.config import SKIP_DIRS, _baseline_ref
+from symwal.graph.ast_cache import (
+    _UNDEF_CACHE_MAX,
+    _UNDEF_GLOBALS_CACHE,
+    _CachedAstProxy,
+    _lru_put,
+    _repo_jit_cache_get,
+    _repo_jit_cache_put,
+)
 from symwal.graph.indexer import _iter_block_defs
 from symwal.text import BUILTIN_NAMES
+
+_cached_ast = _CachedAstProxy()
 
 
 def _unresolved_globals_with_scope_lines(src: str, filename: str = "<module>") -> dict[str, tuple[str, int]]:
     """Return `symbol_name -> (scope_name, exact_load_lineno)` for unresolved global/free names (`BUG-SW-04`, `BUG-SW-42`)."""
+    fn_str = str(filename)
+    digest = hashlib.blake2b(src.encode("utf-8", errors="replace"), digest_size=16).digest()
+    mem_key = (digest, fn_str)
+    hit = _UNDEF_GLOBALS_CACHE.get(mem_key)
+    if hit is not None:
+        _UNDEF_GLOBALS_CACHE.move_to_end(mem_key)
+        return dict(hit)
+    disk_key = f"undef:{digest.hex()}:{fn_str}"
+    disk_hit = _repo_jit_cache_get(disk_key)
+    if isinstance(disk_hit, dict):
+        cached_res = {
+            str(k): (str(v[0]), int(v[1]))
+            for k, v in disk_hit.items()
+            if isinstance(v, list) and len(v) == 2
+        }
+        _lru_put(_UNDEF_GLOBALS_CACHE, mem_key, cached_res, max_size=_UNDEF_CACHE_MAX)
+        return dict(cached_res)
+
+    def _store_undef_cache(res: dict[str, tuple[str, int]]) -> dict[str, tuple[str, int]]:
+        _lru_put(_UNDEF_GLOBALS_CACHE, mem_key, dict(res), max_size=_UNDEF_CACHE_MAX)
+        _repo_jit_cache_put(disk_key, "undef", {k: [v[0], int(v[1])] for k, v in res.items()})
+        return res
+
     try:
-        tree = ast.parse(src, filename=filename)
-        if any(isinstance(n, ast.ImportFrom) and any(a.name == "*" for a in n.names) for n in ast.walk(tree)):
-            return {}
-        top_st = symtable.symtable(src, filename, "exec")
+        tree = _cached_ast.parse(src, filename=fn_str)
+        if any(isinstance(n, ast.ImportFrom) and any(a.name == "*" for a in n.names) for n in _cached_ast.walk(tree)):
+            return _store_undef_cache({})
+        top_st = symtable.symtable(src, fn_str, "exec")
     except Exception:
         return {}
 
@@ -107,10 +141,10 @@ def _unresolved_globals_with_scope_lines(src: str, filename: str = "<module>") -
 
     _walk_st(top_st, set())
     if not unresolved_scopes:
-        return {}
+        return _store_undef_cache({})
 
     scope_nodes: list[tuple[str, int, int, ast.AST]] = []
-    for n in ast.walk(tree):
+    for n in _cached_ast.walk(tree):
         if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
             decs = getattr(n, "decorator_list", None) or []
             start_l = min([int(getattr(n, "lineno", 1))] + [int(getattr(d, "lineno", 1)) for d in decs])
@@ -127,7 +161,7 @@ def _unresolved_globals_with_scope_lines(src: str, filename: str = "<module>") -
             for _, _, _, snode in matched:
                 loads = [
                     int(getattr(sub, "lineno", 0) or 0)
-                    for sub in ast.walk(snode)
+                    for sub in _cached_ast.walk(snode)
                     if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Load) and sub.id == sname
                 ]
                 if loads:
@@ -136,7 +170,7 @@ def _unresolved_globals_with_scope_lines(src: str, filename: str = "<module>") -
         if not best_lno:
             all_loads = [
                 int(getattr(sub, "lineno", 0) or 0)
-                for sub in ast.walk(tree)
+                for sub in _cached_ast.walk(tree)
                 if isinstance(sub, ast.Name)
                 and isinstance(sub.ctx, ast.Load)
                 and sub.id == sname
@@ -145,12 +179,12 @@ def _unresolved_globals_with_scope_lines(src: str, filename: str = "<module>") -
             if not all_loads:
                 all_loads = [
                     int(getattr(sub, "lineno", 0) or 0)
-                    for sub in ast.walk(tree)
+                    for sub in _cached_ast.walk(tree)
                     if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Load) and sub.id == sname
                 ]
             best_lno = min(all_loads) if all_loads else sc_lno
         resolved[sname] = (sc_name, best_lno)
-    return resolved
+    return _store_undef_cache(resolved)
 
 
 _STDLIB_SYMBOL_MODULES: dict[str, str] = {

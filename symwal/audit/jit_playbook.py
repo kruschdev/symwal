@@ -2,11 +2,13 @@ from __future__ import annotations
 
 import ast
 import contextlib
+import hashlib
 import json
 import re
 import tempfile
 from collections import defaultdict
 from pathlib import Path
+from typing import Any
 
 from symwal.audit.baseline import _find_unedited_sibling_variants
 from symwal.audit.symtable_checks import (
@@ -14,7 +16,194 @@ from symwal.audit.symtable_checks import (
     _unresolved_globals_with_scope_lines,
 )
 from symwal.config import SKIP_DIRS, workspace_hash
-from symwal.graph.spans import _find_large_docstring_ranges
+from symwal.graph.ast_cache import (
+    _JIT_FILE_CACHE_MAX,
+    _JIT_FILE_SUMMARY_CACHE,
+    _CachedAstProxy,
+    _lru_put,
+    _repo_jit_cache_get,
+    _repo_jit_cache_put,
+)
+from symwal.graph.spans import _get_cached_docstring_ranges
+
+_cached_ast = _CachedAstProxy()
+
+
+def _get_cached_file_jit_summary(raw_bytes: bytes, rel: str) -> dict[str, Any] | None:
+    digest = hashlib.blake2b(raw_bytes, digest_size=16).digest()
+    mem_key = (digest, rel)
+    hit = _JIT_FILE_SUMMARY_CACHE.get(mem_key)
+    if hit is not None:
+        _JIT_FILE_SUMMARY_CACHE.move_to_end(mem_key)
+        return hit
+    rel_hash = hashlib.blake2b(rel.encode("utf-8"), digest_size=6).hexdigest()
+    disk_key = f"jitf:v1:{digest.hex()}:{rel_hash}"
+    disk_hit = _repo_jit_cache_get(disk_key)
+    if isinstance(disk_hit, dict):
+        _lru_put(_JIT_FILE_SUMMARY_CACHE, mem_key, disk_hit, max_size=_JIT_FILE_CACHE_MAX)
+        return disk_hit
+
+    src = raw_bytes.decode("utf-8", errors="replace")
+    try:
+        tree = _cached_ast.parse(src, filename=rel)
+    except Exception:
+        return None
+
+    doc_ranges = _get_cached_docstring_ranges(src, min_doc_lines=4, digest=digest, parsed_tree=tree)
+    has_fastapi_doc = any(hk == 1 for _, _, hk in doc_ranges)
+    has_docstrings = bool(has_fastapi_doc or ('"""' in src or "'''" in src))
+
+    top_symbols: list[list[Any]] = []
+    if len(src.splitlines()) >= 350 and hasattr(tree, "body"):
+        emitted_count = 0
+        for top_s in tree.body:
+            if isinstance(top_s, (ast.FunctionDef, ast.AsyncFunctionDef)) and not top_s.name.startswith("_"):
+                s_l = int(getattr(top_s, "lineno", 1) or 1)
+                e_l = int(getattr(top_s, "end_lineno", s_l) or s_l)
+                b_s = int(getattr(top_s.body[0], "lineno", s_l) or s_l) if top_s.body else s_l
+                if (
+                    top_s.body
+                    and isinstance(top_s.body[0], ast.Expr)
+                    and isinstance(getattr(top_s.body[0], "value", None), ast.Constant)
+                    and isinstance(top_s.body[0].value.value, str)
+                    and len(top_s.body) >= 2
+                ):
+                    b_s = int(getattr(top_s.body[1], "lineno", b_s) or b_s)
+                top_symbols.append(["fn", f"{top_s.name}:{s_l}-{e_l}(body:{b_s}-{e_l})"])
+                emitted_count += 1
+            elif isinstance(top_s, ast.ClassDef) and not top_s.name.startswith("_"):
+                cs_l = int(getattr(top_s, "lineno", 1) or 1)
+                ce_l = int(getattr(top_s, "end_lineno", cs_l) or cs_l)
+                methods: list[list[Any]] = []
+                if (ce_l - cs_l) >= 150:
+                    for m_s in top_s.body:
+                        if not isinstance(m_s, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                            continue
+                        if m_s.name.startswith("_") and m_s.name not in ("__init__", "__call__"):
+                            continue
+                        if any(
+                            (isinstance(d, ast.Name) and d.id == "overload")
+                            or (isinstance(d, ast.Attribute) and d.attr == "overload")
+                            for d in m_s.decorator_list
+                        ):
+                            continue
+                        ms_l = int(getattr(m_s, "lineno", cs_l) or cs_l)
+                        me_l = int(getattr(m_s, "end_lineno", ms_l) or ms_l)
+                        mb_s = int(getattr(m_s.body[0], "lineno", ms_l) or ms_l) if m_s.body else ms_l
+                        if (
+                            m_s.body
+                            and isinstance(m_s.body[0], ast.Expr)
+                            and isinstance(getattr(m_s.body[0], "value", None), ast.Constant)
+                            and isinstance(m_s.body[0].value.value, str)
+                            and len(m_s.body) >= 2
+                        ):
+                            mb_s = int(getattr(m_s.body[1], "lineno", mb_s) or mb_s)
+                        methods.append(
+                            [ms_l, me_l, m_s.name, f"{top_s.name}.{m_s.name}:{ms_l}-{me_l}(body:{mb_s}-{me_l})"]
+                        )
+                top_symbols.append(["cls", f"class {top_s.name}:{cs_l}-{ce_l}", methods])
+                emitted_count += 1 + min(26, len(methods))
+            if emitted_count >= 30:
+                break
+
+    has_hash_attr = False
+    has_choices_ci = False
+    has_broad_except = False
+    file_templates: list[list[Any]] = []
+    file_tuples: list[list[Any]] = []
+    seen_file_tpls: set[str] = set()
+    for node in _cached_ast.walk(tree):
+        if isinstance(node, ast.Attribute) and node.attr == "_hash":
+            has_hash_attr = True
+        elif isinstance(node, ast.arg) and node.arg in ("case_sensitive", "choices"):
+            has_choices_ci = True
+        elif isinstance(node, ast.ExceptHandler) and (
+            node.type is None or (isinstance(node.type, ast.Name) and node.type.id in ("Exception", "BaseException"))
+        ):
+            has_broad_except = True
+        elif (
+            isinstance(node, ast.Call)
+            and hasattr(ast, "unparse")
+            and len(node.args) >= 2
+            and isinstance(node.args[1], ast.Tuple)
+            and len(node.args[1].elts) >= 2
+        ):
+            fn_nm = ast.unparse(node.func)
+            if any(k in fn_nm for k in ("isinstance", "issubclass")):
+                tup_s = ast.unparse(node.args[1])
+                if len(tup_s) <= 140:
+                    lno = int(getattr(node, "lineno", 0) or 0)
+                    file_tuples.append([lno, f"{rel}:{lno}: {fn_nm}(..., {tup_s})"])
+        elif isinstance(node, ast.Raise) and isinstance(node.exc, ast.Call):
+            exc_fn = ast.unparse(node.exc.func) if hasattr(ast, "unparse") else ""
+            if node.exc.args and hasattr(ast, "unparse"):
+                arg0 = " ".join(ast.unparse(node.exc.args[0]).split())
+                if ("'" in arg0 or '"' in arg0) and len(arg0) <= 185:
+                    lno = int(getattr(node, "lineno", 0) or 0)
+                    tpl = f"{rel}:{lno or '?'}: raise {exc_fn}({arg0})"
+                    if tpl not in seen_file_tpls:
+                        seen_file_tpls.add(tpl)
+                        file_templates.append([lno, tpl])
+        elif isinstance(node, ast.Assert) and node.msg is not None and hasattr(ast, "unparse"):
+            amsg = " ".join(ast.unparse(node.msg).split())
+            if len(amsg) <= 185:
+                lno = int(getattr(node, "lineno", 0) or 0)
+                tpl = f"{rel}:{lno or '?'}: assert ..., {amsg}"
+                if tpl not in seen_file_tpls:
+                    seen_file_tpls.add(tpl)
+                    file_templates.append([lno, tpl])
+
+    class_self_refs: list[list[Any]] = []
+    if hasattr(tree, "body"):
+        for top_n in tree.body:
+            if not isinstance(top_n, ast.ClassDef):
+                continue
+            cls_methods = [m_n for m_n in top_n.body if isinstance(m_n, (ast.FunctionDef, ast.AsyncFunctionDef))]
+            if len(cls_methods) < 2:
+                continue
+            method_names = {m_n.name for m_n in cls_methods}
+            m_records: list[list[Any]] = []
+            for m_n in cls_methods:
+                s_l = int(getattr(m_n, "lineno", 0) or 0)
+                e_l = int(getattr(m_n, "end_lineno", s_l) or s_l)
+                refs = sorted(
+                    {
+                        sub.attr
+                        for sub in _cached_ast.walk(m_n)
+                        if isinstance(sub, ast.Attribute)
+                        and sub.attr != m_n.name
+                        and sub.attr in method_names
+                        and isinstance(sub.value, ast.Name)
+                        and sub.value.id in ("self", "cls")
+                    }
+                )
+                m_records.append([m_n.name, s_l, e_l, refs])
+            if any(r[3] for r in m_records):
+                class_self_refs.append([top_n.name, m_records])
+
+    pre_undef_map = _unresolved_globals_with_scope_lines(src, rel)
+    sorted_pre_undef = (
+        [[nm, sc, int(lno)] for nm, (sc, lno) in sorted(pre_undef_map.items(), key=lambda kv: kv[1][1])[:4]]
+        if 1 <= len(pre_undef_map) <= 6
+        else []
+    )
+
+    summary: dict[str, Any] = {
+        "doc_ranges": [[int(a), int(b), int(c)] for a, b, c in doc_ranges],
+        "has_fastapi_doc": has_fastapi_doc,
+        "has_docstrings": has_docstrings,
+        "top_symbols": top_symbols,
+        "has_hash_attr": has_hash_attr,
+        "has_choices_ci": has_choices_ci,
+        "has_broad_except": has_broad_except,
+        "file_templates": file_templates,
+        "file_tuples": file_tuples,
+        "class_self_refs": class_self_refs,
+        "sorted_pre_undef": sorted_pre_undef,
+    }
+    _lru_put(_JIT_FILE_SUMMARY_CACHE, mem_key, summary, max_size=_JIT_FILE_CACHE_MAX)
+    _repo_jit_cache_put(disk_key, "jit_file", summary)
+    return summary
 
 
 def extract_jit_ast_playbook(
@@ -79,9 +268,11 @@ def extract_jit_ast_playbook(
         if not p.is_file():
             continue
         try:
-            src = p.read_text(encoding="utf-8", errors="replace")
-            tree = ast.parse(src)
-        except Exception:
+            raw_bytes = p.read_bytes()
+        except OSError:
+            continue
+        summary = _get_cached_file_jit_summary(raw_bytes, rel)
+        if summary is None:
             continue
 
         # 1. Tutorial -> Test auto-linking (`docs_src/x/tutorial004.py` -> `tests/test_tutorial/test_x/test_tutorial004*.py`)
@@ -98,8 +289,8 @@ def extract_jit_ast_playbook(
                             tutorial_tests.append(t_rel)
                         if len(tutorial_assertions) < 8:
                             try:
-                                t_tree = ast.parse(tm.read_text(encoding="utf-8", errors="replace"))
-                                for tnode in ast.walk(t_tree):
+                                t_tree = _cached_ast.parse(tm.read_text(encoding="utf-8", errors="replace"), filename=t_rel)
+                                for tnode in _cached_ast.walk(t_tree):
                                     if isinstance(tnode, ast.Assert) and hasattr(ast, "unparse") and len(tutorial_assertions) < 8:
                                         a_txt = " ".join(ast.unparse(tnode).split())
                                         if len(a_txt) <= 180:
@@ -131,12 +322,12 @@ def extract_jit_ast_playbook(
                 )
 
         # 2. Exact AST Docstring Forbidden Spans & `Annotated[..., Doc("""...""")]` detection (consolidated once at end per `BUG-SW-139`)
-        doc_ranges = _find_large_docstring_ranges(src, min_doc_lines=4)
+        doc_ranges = [(int(r[0]), int(r[1]), int(r[2])) for r in summary.get("doc_ranges", ())]
         mids = target_mids.get(rel) or []
-        if any(hk == 1 for _, _, hk in doc_ranges):
+        if summary.get("has_fastapi_doc"):
             has_any_fastapi_doc = True
             has_any_docstrings = True
-        elif '"""' in src or "'''" in src:
+        elif summary.get("has_docstrings"):
             has_any_docstrings = True
         for ds, de, hk in doc_ranges:
             if len(forbidden_doc_spans) < 6 and (
@@ -146,55 +337,23 @@ def extract_jit_ast_playbook(
                 forbidden_doc_spans.append(f"{rel}:{ds}-{de} ({kind_lbl}: DO NOT include in old_string; start >= line {de + 1})")
 
         # BUG-SW-171: Emit compact `(body:start-end)` symbol map on large (>350-line) modules so agents never scroll 12x read_file through Doc(...) walls (`fastapi_11194`)
-        if len(src.splitlines()) >= 350 and len(file_symbol_body_spans) < 3:
+        top_symbols = summary.get("top_symbols") or []
+        if top_symbols and len(file_symbol_body_spans) < 3:
             sym_entries: list[str] = []
-            for top_s in tree.body:
-                if isinstance(top_s, (ast.FunctionDef, ast.AsyncFunctionDef)) and not top_s.name.startswith("_"):
-                    s_l = int(getattr(top_s, "lineno", 1) or 1)
-                    e_l = int(getattr(top_s, "end_lineno", s_l) or s_l)
-                    b_s = int(getattr(top_s.body[0], "lineno", s_l) or s_l) if top_s.body else s_l
-                    if (
-                        top_s.body
-                        and isinstance(top_s.body[0], ast.Expr)
-                        and isinstance(getattr(top_s.body[0], "value", None), ast.Constant)
-                        and isinstance(top_s.body[0].value.value, str)
-                        and len(top_s.body) >= 2
-                    ):
-                        b_s = int(getattr(top_s.body[1], "lineno", b_s) or b_s)
-                    sym_entries.append(f"{top_s.name}:{s_l}-{e_l}(body:{b_s}-{e_l})")
-                elif isinstance(top_s, ast.ClassDef) and not top_s.name.startswith("_"):
-                    cs_l = int(getattr(top_s, "lineno", 1) or 1)
-                    ce_l = int(getattr(top_s, "end_lineno", cs_l) or cs_l)
-                    sym_entries.append(f"class {top_s.name}:{cs_l}-{ce_l}")
-                    # BUG-SW-180: Expand public method `(body:start-end)` spans inside large classes (`FastAPI`, `APIRouter`, `Console`)
-                    if (ce_l - cs_l) >= 150:
+            anchor_names = {"__init__", "__call__", "get", "post", "include_router", "mount", "add_api_route", "ask"}
+            for entry in top_symbols:
+                if entry[0] == "fn":
+                    sym_entries.append(str(entry[1]))
+                elif entry[0] == "cls":
+                    sym_entries.append(str(entry[1]))
+                    methods = entry[2] if len(entry) >= 3 else []
+                    if methods:
                         cand_m_entries: list[tuple[int, str]] = []
-                        anchor_names = {"__init__", "__call__", "get", "post", "include_router", "mount", "add_api_route", "ask"}
-                        for m_s in top_s.body:
-                            if not isinstance(m_s, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                                continue
-                            if m_s.name.startswith("_") and m_s.name not in ("__init__", "__call__"):
-                                continue
-                            if any(
-                                (isinstance(d, ast.Name) and d.id == "overload")
-                                or (isinstance(d, ast.Attribute) and d.attr == "overload")
-                                for d in m_s.decorator_list
-                            ):
-                                continue
-                            ms_l = int(getattr(m_s, "lineno", cs_l) or cs_l)
-                            me_l = int(getattr(m_s, "end_lineno", ms_l) or ms_l)
-                            mb_s = int(getattr(m_s.body[0], "lineno", ms_l) or ms_l) if m_s.body else ms_l
-                            if (
-                                m_s.body
-                                and isinstance(m_s.body[0], ast.Expr)
-                                and isinstance(getattr(m_s.body[0], "value", None), ast.Constant)
-                                and isinstance(m_s.body[0].value.value, str)
-                                and len(m_s.body) >= 2
-                            ):
-                                mb_s = int(getattr(m_s.body[1], "lineno", mb_s) or mb_s)
-                            dist_m = min((abs(((ms_l + me_l) // 2) - md) for md in mids), default=ms_l)
-                            prio_m = 0 if (mids and dist_m <= 260) else (1 if m_s.name in anchor_names else 2)
-                            cand_m_entries.append((prio_m * 100000 + dist_m, f"{top_s.name}.{m_s.name}:{ms_l}-{me_l}(body:{mb_s}-{me_l})"))
+                        for ms_l, me_l, m_name, m_lbl in methods:
+                            ms_i, me_i = int(ms_l), int(me_l)
+                            dist_m = min((abs(((ms_i + me_i) // 2) - md) for md in mids), default=ms_i)
+                            prio_m = 0 if (mids and dist_m <= 260) else (1 if m_name in anchor_names else 2)
+                            cand_m_entries.append((prio_m * 100000 + dist_m, str(m_lbl)))
                         cand_m_entries.sort(key=lambda x: x[0])
                         for _rk, m_lbl in cand_m_entries[:26]:
                             sym_entries.append(m_lbl)
@@ -203,49 +362,9 @@ def extract_jit_ast_playbook(
             if sym_entries:
                 file_symbol_body_spans[rel] = sym_entries[:30]
 
-        # 3. Extract verbatim neighbor `raise`/`assert` templates + neighbor `isinstance`/`issubclass` type tuples
-        has_hash_attr = False
-        has_choices_ci = False
-        file_templates: list[tuple[int, str]] = []
-        file_tuples: list[tuple[int, str]] = []
-        seen_file_tpls: set[str] = set()
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Attribute) and node.attr == "_hash":
-                has_hash_attr = True
-            elif isinstance(node, ast.arg) and node.arg in ("case_sensitive", "choices"):
-                has_choices_ci = True
-            elif (
-                isinstance(node, ast.Call)
-                and hasattr(ast, "unparse")
-                and len(node.args) >= 2
-                and isinstance(node.args[1], ast.Tuple)
-                and len(node.args[1].elts) >= 2
-            ):
-                fn_nm = ast.unparse(node.func)
-                if any(k in fn_nm for k in ("isinstance", "issubclass")):
-                    tup_s = ast.unparse(node.args[1])
-                    if len(tup_s) <= 140:
-                        lno = int(getattr(node, "lineno", 0) or 0)
-                        file_tuples.append((lno, f"{rel}:{lno}: {fn_nm}(..., {tup_s})"))
-            elif isinstance(node, ast.Raise) and isinstance(node.exc, ast.Call):
-                exc_fn = ast.unparse(node.exc.func) if hasattr(ast, "unparse") else ""
-                if node.exc.args and hasattr(ast, "unparse"):
-                    arg0 = " ".join(ast.unparse(node.exc.args[0]).split())
-                    if ("'" in arg0 or '"' in arg0) and len(arg0) <= 185:
-                        lno = int(getattr(node, "lineno", 0) or 0)
-                        tpl = f"{rel}:{lno or '?'}: raise {exc_fn}({arg0})"
-                        if tpl not in seen_file_tpls:
-                            seen_file_tpls.add(tpl)
-                            file_templates.append((lno, tpl))
-            elif isinstance(node, ast.Assert) and node.msg is not None and hasattr(ast, "unparse"):
-                amsg = " ".join(ast.unparse(node.msg).split())
-                if len(amsg) <= 185:
-                    lno = int(getattr(node, "lineno", 0) or 0)
-                    tpl = f"{rel}:{lno or '?'}: assert ..., {amsg}"
-                    if tpl not in seen_file_tpls:
-                        seen_file_tpls.add(tpl)
-                        file_templates.append((lno, tpl))
-
+        # 3. Reconstruct verbatim neighbor `raise`/`assert` templates + neighbor `isinstance`/`issubclass` type tuples
+        file_templates = [(int(lno), str(tpl)) for lno, tpl in summary.get("file_templates", ())]
+        file_tuples = [(int(lno), str(te)) for lno, te in summary.get("file_tuples", ())]
         if mids:
             file_templates.sort(key=lambda item: (min(abs(item[0] - m) for m in mids), item[0]))
             file_tuples.sort(key=lambda item: (min(abs(item[0] - m) for m in mids), item[0]))
@@ -259,36 +378,27 @@ def extract_jit_ast_playbook(
             if (not mids or any(abs(lno - m) <= 45 for m in mids)) and tup_entry not in type_tuples:
                 type_tuples.append(tup_entry)
 
-        if has_hash_attr:
+        if summary.get("has_hash_attr"):
             _add_guard(f"{rel} caches self._hash: reset _hash = None inside clone/clear/copy methods.")
-        if has_choices_ci:
+        if summary.get("has_choices_ci"):
             _add_guard(f"{rel} handles choices/case_sensitive: return the matching canonical item from choices when case_sensitive=False.")
-        pre_undef_map = _unresolved_globals_with_scope_lines(src, rel)
-        if 1 <= len(pre_undef_map) <= 6:
-            sorted_pre = sorted(pre_undef_map.items(), key=lambda kv: kv[1][1])[:4]
+        sorted_pre = summary.get("sorted_pre_undef") or []
+        if sorted_pre:
             pre_items = [
-                f"{nm}@L{lno}" + (f"(in {sc})" if sc and sc != "top" else "") + _resolve_undefined_import_hint(repo_root, nm)
-                for nm, (sc, lno) in sorted_pre
+                f"{nm}@L{int(lno)}" + (f"(in {sc})" if sc and sc != "top" else "") + _resolve_undefined_import_hint(repo_root, nm)
+                for nm, sc, lno in sorted_pre
             ]
             pre_summary = "; ".join(pre_items)
             _add_guard(
                 f"{rel} has pre-existing undefined symbol(s) via symtable (potential runtime NameError): {pre_summary}."
             )
-            first_pre_lno = int(sorted_pre[0][1][1])
+            first_pre_lno = int(sorted_pre[0][2])
             if (rel, first_pre_lno) not in silent_sub_targets:
                 silent_sub_targets.append((rel, first_pre_lno))
                 silent_sub_notes.append(f"{rel} -> {pre_summary}")
         # 3b. Dynamic plugin/module swallow scanner (`BUG-SW-108` + `BUG-SW-218`): if `rel` swallows broad `Exception` and lives next to a `modules/`/`plugins/`/`handlers/` subpackage, scan priority sibling modules first even in >240-file packages (`PyBot` 637K lines)!
         rel_parts_jit = Path(rel).parts
-        has_broad_except = any(
-            isinstance(n, ast.ExceptHandler)
-            and (
-                n.type is None
-                or (isinstance(n.type, ast.Name) and n.type.id in ("Exception", "BaseException"))
-            )
-            for n in ast.walk(tree)
-        )
-        if has_broad_except and len(rel_parts_jit) >= 2:
+        if summary.get("has_broad_except") and len(rel_parts_jit) >= 2:
             pkg_base = resolved_root / rel_parts_jit[0]
             safe_pkg = re.sub(r"[^A-Za-z0-9_.-]", "_", rel_parts_jit[0])
             cache_fp = Path(tempfile.gettempdir()) / f"hl_plug_v3_{workspace_hash(resolved_root)}_{safe_pkg}.json"
@@ -344,42 +454,24 @@ def extract_jit_ast_playbook(
 
         # 4. Intra-class `self.<sym>` consumer blast radius (`ARCH-SW-83`): when targeting a class helper/property, surface sibling methods consuming it!
         if mids:
-            for top_n in tree.body:
-                if not isinstance(top_n, ast.ClassDef):
-                    continue
-                cls_methods = [
-                    m_n for m_n in top_n.body if isinstance(m_n, (ast.FunctionDef, ast.AsyncFunctionDef))
-                ]
+            for cls_name, m_records in summary.get("class_self_refs", ()):
                 targeted_fns = [
-                    m_n
-                    for m_n in cls_methods
-                    if any(
-                        (getattr(m_n, "lineno", 0) - 2) <= mid <= (getattr(m_n, "end_lineno", getattr(m_n, "lineno", 0)) + 2)
-                        for mid in mids
-                    )
+                    rec
+                    for rec in m_records
+                    if any((int(rec[1]) - 2) <= mid <= (int(rec[2]) + 2) for mid in mids)
                 ]
-                for t_fn in targeted_fns:
+                for fn_name, _fs, _fe, _frefs in targeted_fns:
                     consumers_here: list[str] = []
-                    for sib_fn in cls_methods:
-                        if sib_fn.name == t_fn.name:
+                    for sib_name, sib_s, sib_e, sib_refs in m_records:
+                        if sib_name == fn_name or fn_name not in sib_refs:
                             continue
-                        uses_self_attr = any(
-                            isinstance(sub, ast.Attribute)
-                            and sub.attr == t_fn.name
-                            and isinstance(sub.value, ast.Name)
-                            and sub.value.id in ("self", "cls")
-                            for sub in ast.walk(sib_fn)
-                        )
-                        if uses_self_attr:
-                            s_l = getattr(sib_fn, "lineno", 0)
-                            e_l = getattr(sib_fn, "end_lineno", s_l)
-                            entry_c = f"{rel}:{s_l}-{e_l} {top_n.name}.{sib_fn.name}"
-                            consumers_here.append(entry_c)
-                            if entry_c not in sibling_consumers and len(sibling_consumers) < 8:
-                                sibling_consumers.append(entry_c)
+                        entry_c = f"{rel}:{int(sib_s)}-{int(sib_e)} {cls_name}.{sib_name}"
+                        consumers_here.append(entry_c)
+                        if entry_c not in sibling_consumers and len(sibling_consumers) < 8:
+                            sibling_consumers.append(entry_c)
                     if consumers_here:
                         _add_guard(
-                            f"Helper {top_n.name}.{t_fn.name} is referenced by {consumers_here[:4]}; keep edits surgical inside the target helper (do NOT rewrite unrelated sibling methods; note inspect.unwrap on a callable class instance checks the instance unless unwrapping .__call__)."
+                            f"Helper {cls_name}.{fn_name} is referenced by {consumers_here[:4]}; keep edits surgical inside the target helper (do NOT rewrite unrelated sibling methods; note inspect.unwrap on a callable class instance checks the instance unless unwrapping .__call__)."
                         )
 
     if has_any_fastapi_doc:

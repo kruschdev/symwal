@@ -20,6 +20,7 @@ _DOCSTRING_CACHE_MAX = 512
 _WHOLE_SIG_CACHE_MAX = 512
 _UNDEF_CACHE_MAX = 512
 _JIT_PLAYBOOK_CACHE_MAX = 256
+_JIT_FILE_CACHE_MAX = 512
 _READ_SPAN_CACHE_MAX = 512
 _SW_AST_CACHE_MAX = 512
 _REPO_JIT_CACHE_SCHEMA_V = 1
@@ -29,6 +30,7 @@ _WHOLE_SIG_CANDIDATES_CACHE: OrderedDict[bytes, list[tuple[int, int, str]]] = Or
 _UNDEF_GLOBALS_CACHE: OrderedDict[tuple[bytes, str], dict[str, tuple[str, int]]] = OrderedDict()
 _UNRESOLVED_GLOBALS_CACHE = _UNDEF_GLOBALS_CACHE
 _JIT_PLAYBOOK_CACHE: OrderedDict[tuple[Any, ...], dict[str, object]] = OrderedDict()
+_JIT_FILE_SUMMARY_CACHE: OrderedDict[tuple[bytes, str], dict[str, Any]] = OrderedDict()
 _READ_SPAN_CACHE: OrderedDict[tuple[bytes, str, int, int, int, int], str] = OrderedDict()
 _AST_PARSE_CACHE: OrderedDict[tuple[bytes, str], _std_ast.AST] = OrderedDict()
 _AST_WALK_CACHE: OrderedDict[int, tuple[_std_ast.AST, tuple[_std_ast.AST, ...]]] = OrderedDict()
@@ -277,18 +279,8 @@ def _install_sw_core_ast_caches(sw_core_mod: Any, ensure_indexed_fn: Any = None)
             if hit is not None:
                 _JIT_PLAYBOOK_CACHE.move_to_end(key)
                 return copy.deepcopy(hit)
-            disk_sig = hashlib.blake2b(
-                json.dumps([list(cache_paths), bool(for_implementer), bool(sweep_mode), stat_sig], separators=(",", ":")).encode("utf-8"),
-                digest_size=16,
-            ).hexdigest()
-            disk_key = f"jit:{disk_sig}"
-            disk_hit = _repo_jit_cache_get(disk_key)
-            if isinstance(disk_hit, dict):
-                _lru_put(_JIT_PLAYBOOK_CACHE, key, copy.deepcopy(disk_hit), max_size=_JIT_PLAYBOOK_CACHE_MAX)
-                return disk_hit
             res = orig_jit(repo_root, call_paths, for_implementer=for_implementer)
             _lru_put(_JIT_PLAYBOOK_CACHE, key, copy.deepcopy(res), max_size=_JIT_PLAYBOOK_CACHE_MAX)
-            _repo_jit_cache_put(disk_key, "jit", res)
             return res
 
         _cached_extract_jit_ast_playbook._symwal_cached = True  # type: ignore[attr-defined]
