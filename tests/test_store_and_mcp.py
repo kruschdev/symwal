@@ -900,6 +900,9 @@ def test_audit_fix_security_containment_and_edge_case_regressions(
     from symwal.text import _hash_file_span, _parse_anchor_spec
 
     store = SymWALStore(tmp_path / "store")
+    isolated_tmp = tmp_path / "symwal_tmp"
+    isolated_tmp.mkdir()
+    monkeypatch.setattr("symwal.db.tempfile.gettempdir", lambda: str(isolated_tmp))
     repo = tmp_path / "real_repo"
     _init_git_repo(repo)
 

@@ -1,9 +1,7 @@
 from __future__ import annotations
 
 import ast
-import contextlib
 import hashlib
-import json
 import os
 import re
 import stat
@@ -16,7 +14,7 @@ from symwal.audit.symtable_checks import (
     _resolve_undefined_import_hint,
     _unresolved_globals_with_scope_lines,
 )
-from symwal.config import SKIP_DIRS, _EXTRA_SKIP_DIRS, workspace_hash
+from symwal.config import _EXTRA_SKIP_DIRS, SKIP_DIRS, workspace_hash
 from symwal.graph.ast_cache import (
     _JIT_FILE_CACHE_MAX,
     _JIT_FILE_SUMMARY_CACHE,
@@ -440,7 +438,7 @@ def extract_jit_ast_playbook(
             cand_records = cand_records[:120]
             fp_hasher = hashlib.blake2b(digest_size=16)
             for _prio, m_rel, _target_str, m_ns, sz in cand_records:
-                fp_hasher.update(f"{m_rel}:{m_ns}:{sz}\n".encode("utf-8"))
+                fp_hasher.update(f"{m_rel}:{m_ns}:{sz}\n".encode())
             plug_key = f"plug:v4:{workspace_hash(resolved_root)}:{safe_pkg}:{fp_hasher.hexdigest()}"
             cached_plugs: list[tuple[str, str, int]] | None = _PLUG_SCAN_CACHE.get(plug_key)
             if cached_plugs is not None:

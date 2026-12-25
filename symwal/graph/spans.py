@@ -8,7 +8,7 @@ import stat
 import time
 from pathlib import Path
 
-from symwal.config import SKIP_DIRS, _is_excluded_subdir
+from symwal.config import _is_excluded_subdir
 from symwal.graph.ast_cache import (
     _DOCSTRING_CACHE_MAX,
     _DOCSTRING_RANGES_CACHE,
