@@ -4,9 +4,10 @@ import ast
 import contextlib
 import hashlib
 import json
+import os
 import re
-import tempfile
-from collections import defaultdict
+import stat
+from collections import OrderedDict, defaultdict
 from pathlib import Path
 from typing import Any
 
@@ -15,7 +16,7 @@ from symwal.audit.symtable_checks import (
     _resolve_undefined_import_hint,
     _unresolved_globals_with_scope_lines,
 )
-from symwal.config import SKIP_DIRS, workspace_hash
+from symwal.config import SKIP_DIRS, _EXTRA_SKIP_DIRS, workspace_hash
 from symwal.graph.ast_cache import (
     _JIT_FILE_CACHE_MAX,
     _JIT_FILE_SUMMARY_CACHE,
@@ -27,6 +28,8 @@ from symwal.graph.ast_cache import (
 from symwal.graph.spans import _get_cached_docstring_ranges
 
 _cached_ast = _CachedAstProxy()
+_PLUG_SCAN_CACHE_MAX = 128
+_PLUG_SCAN_CACHE: OrderedDict[str, list[tuple[str, str, int]]] = OrderedDict()
 
 
 def _get_cached_file_jit_summary(raw_bytes: bytes, rel: str) -> dict[str, Any] | None:
@@ -401,35 +404,65 @@ def extract_jit_ast_playbook(
         if summary.get("has_broad_except") and len(rel_parts_jit) >= 2:
             pkg_base = resolved_root / rel_parts_jit[0]
             safe_pkg = re.sub(r"[^A-Za-z0-9_.-]", "_", rel_parts_jit[0])
-            cache_fp = Path(tempfile.gettempdir()) / f"hl_plug_v3_{workspace_hash(resolved_root)}_{safe_pkg}.json"
-            cached_plugs: list[tuple[str, str, int]] | None = None
-            if cache_fp.is_file():
-                try:
-                    cached_plugs = [(str(x[0]), str(x[1]), int(x[2])) for x in json.loads(cache_fp.read_text(encoding="utf-8"))]
-                except Exception:
-                    cached_plugs = None
+            root_real_str = str(resolved_root)
+            root_prefix = root_real_str + ("" if root_real_str.endswith(os.sep) else os.sep)
+            prio_dirs = {"modules", "plugins", "handlers", "commands", "understanding"}
+            skip_plug_dirs = SKIP_DIRS | _EXTRA_SKIP_DIRS | {"tests", "test"}
+            cand_records: list[tuple[int, str, str, int, int]] = []
+            if pkg_base.is_dir():
+                for cur_dir, dirs, files in os.walk(pkg_base, followlinks=False):
+                    dirs[:] = sorted(d for d in dirs if d not in skip_plug_dirs and not d.startswith("."))
+                    rel_dir = "" if cur_dir == root_real_str else cur_dir[len(root_prefix):].replace(os.sep, "/")
+                    rel_parts_cur = rel_dir.split("/") if rel_dir else []
+                    prio = 0 if any(pt in prio_dirs for pt in rel_parts_cur) else 1
+                    for fn in sorted(files):
+                        if not fn.endswith(".py") or fn == "__init__.py":
+                            continue
+                        fpath_str = os.path.join(cur_dir, fn)
+                        try:
+                            lst = os.lstat(fpath_str)
+                            if stat.S_ISLNK(lst.st_mode):
+                                real_str = os.path.realpath(fpath_str)
+                                if not (real_str == root_real_str or real_str.startswith(root_prefix)):
+                                    continue
+                                st = os.stat(real_str)
+                                target_str = real_str
+                            else:
+                                st = lst
+                                target_str = fpath_str
+                        except OSError:
+                            continue
+                        if not stat.S_ISREG(st.st_mode) or st.st_size > 1_200_000:
+                            continue
+                        m_rel = f"{rel_dir}/{fn}" if rel_dir else fn
+                        cand_records.append((prio, m_rel, target_str, st.st_mtime_ns, st.st_size))
+            cand_records.sort(key=lambda rec: (rec[0], rec[1]))
+            cand_records = cand_records[:120]
+            fp_hasher = hashlib.blake2b(digest_size=16)
+            for _prio, m_rel, _target_str, m_ns, sz in cand_records:
+                fp_hasher.update(f"{m_rel}:{m_ns}:{sz}\n".encode("utf-8"))
+            plug_key = f"plug:v4:{workspace_hash(resolved_root)}:{safe_pkg}:{fp_hasher.hexdigest()}"
+            cached_plugs: list[tuple[str, str, int]] | None = _PLUG_SCAN_CACHE.get(plug_key)
+            if cached_plugs is not None:
+                _PLUG_SCAN_CACHE.move_to_end(plug_key)
+            else:
+                disk_hit = _repo_jit_cache_get(plug_key)
+                if isinstance(disk_hit, list):
+                    cached_plugs = [
+                        (str(x[0]), str(x[1]), int(x[2]))
+                        for x in disk_hit
+                        if isinstance(x, list) and len(x) == 3
+                    ]
+                    _lru_put(_PLUG_SCAN_CACHE, plug_key, cached_plugs, max_size=_PLUG_SCAN_CACHE_MAX)
             if cached_plugs is None:
                 cached_plugs = []
-                cand_sub_mods = [
-                    p_m
-                    for p_m in sorted(pkg_base.rglob("*.py"))
-                    if p_m.name != "__init__.py"
-                    and not any(pt in SKIP_DIRS or pt in ("tests", "test") for pt in p_m.parts)
-                ]
-                prio_dirs = {"modules", "plugins", "handlers", "commands", "understanding"}
-                cand_sub_mods.sort(key=lambda pm: (0 if any(pt in prio_dirs for pt in pm.parts) else 1, pm.as_posix()))
-                for p_m in cand_sub_mods[:120]:
+                for _prio, m_rel, target_str, _m_ns, _sz in cand_records:
                     if len(cached_plugs) >= 4:
                         break
                     try:
-                        p_m_res = p_m.resolve()
-                        if not p_m_res.is_relative_to(resolved_root) or not p_m_res.is_file():
-                            continue
-                        m_rel = p_m_res.relative_to(resolved_root).as_posix()
-                        if p_m_res.stat().st_size > 1_200_000:
-                            continue
-                        m_src = p_m_res.read_text(encoding="utf-8", errors="replace")
-                    except (ValueError, OSError):
+                        with open(target_str, encoding="utf-8", errors="replace") as fh:
+                            m_src = fh.read()
+                    except OSError:
                         continue
                     m_undef = _unresolved_globals_with_scope_lines(m_src, m_rel)
                     if 1 <= len(m_undef) <= 4:
@@ -440,8 +473,8 @@ def extract_jit_ast_playbook(
                             for nm, (sc, lno) in sorted_u
                         ]
                         cached_plugs.append((m_rel, "; ".join(m_items), first_lno_u))
-                with contextlib.suppress(OSError):
-                    cache_fp.write_text(json.dumps(cached_plugs), encoding="utf-8")
+                _lru_put(_PLUG_SCAN_CACHE, plug_key, cached_plugs, max_size=_PLUG_SCAN_CACHE_MAX)
+                _repo_jit_cache_put(plug_key, "plug_scan", [[a, b, int(c)] for a, b, c in cached_plugs])
             for m_rel, m_summary, m_first_lno in cached_plugs:
                 if m_rel not in clean_rels[:6]:
                     plug_msg = (

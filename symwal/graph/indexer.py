@@ -380,24 +380,34 @@ def _ensure_symwal_repo_indexed(
         for r in repo_conn.execute("SELECT filepath, mtime_ns, size FROM files").fetchall()
     }
     root_resolved = repo_root.resolve()
-    disk_files: dict[str, tuple[int, int, Path]] = {}
-    for root_str, dirs, files in os.walk(root_resolved):
-        root_path = Path(root_str)
+    root_str = str(root_resolved)
+    root_prefix = root_str + ("" if root_str.endswith(os.sep) else os.sep)
+    index_exts = (".py", *_JS_EXTS)
+    disk_files: dict[str, tuple[int, int, str]] = {}
+    for cur_dir, dirs, files in os.walk(root_resolved, followlinks=False):
+        root_path = Path(cur_dir)
         dirs[:] = sorted(d for d in dirs if not _is_excluded_subdir(root_path, d))
+        rel_dir = "" if cur_dir == root_str else cur_dir[len(root_prefix):].replace(os.sep, "/")
         for fn in sorted(files):
-            if fn.endswith((".py", *_JS_EXTS)):
-                fpath = Path(root_str) / fn
+            if fn.endswith(index_exts):
+                fpath_str = os.path.join(cur_dir, fn)
                 try:
-                    fpath_resolved = fpath.resolve()
-                    if not fpath_resolved.is_relative_to(root_resolved):
-                        continue
-                    st = fpath_resolved.stat()
-                except (OSError, ValueError):
+                    lst = os.lstat(fpath_str)
+                    if stat.S_ISLNK(lst.st_mode):
+                        real_str = os.path.realpath(fpath_str)
+                        if not (real_str == root_str or real_str.startswith(root_prefix)):
+                            continue
+                        st = os.stat(real_str)
+                        target_str = real_str
+                    else:
+                        st = lst
+                        target_str = fpath_str
+                except OSError:
                     continue
                 if not stat.S_ISREG(st.st_mode) or st.st_size > 1_200_000:
                     continue
-                rel = fpath.relative_to(root_resolved).as_posix()
-                disk_files[rel] = (st.st_mtime_ns, st.st_size, fpath_resolved)
+                rel = f"{rel_dir}/{fn}" if rel_dir else fn
+                disk_files[rel] = (st.st_mtime_ns, st.st_size, target_str)
 
     removed = set(existing) - set(disk_files)
     changed = [
@@ -421,7 +431,8 @@ def _ensure_symwal_repo_indexed(
         new_calls: list[tuple[str, str, int, str]] = []
         new_files: list[tuple[str, int, int]] = []
         for rel in changed:
-            m_ns, sz, fpath = disk_files[rel]
+            m_ns, sz, target_str = disk_files[rel]
+            fpath = Path(target_str)
             if rel.endswith(".py"):
                 sym_rows, call_rows = _parse_file_index_rows(fpath, rel)
             else:

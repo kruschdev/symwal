@@ -4,6 +4,7 @@ import ast
 import hashlib
 import os
 import re
+import stat
 import time
 from pathlib import Path
 
@@ -351,74 +352,105 @@ def fast_literal_grep(
 
     # BUG-SW-155 / BUG-SW-157: 4-tier priority (0=package .py, 1=docs_src/*.py, 2=English/root docs & configs, 3=tests/) + multi-prefix alternation (`docs|docs_src`) & docs_src slot reservation!
     buckets: tuple[list[str], list[str], list[str], list[str]] = ([], [], [], [])
-    files_to_scan: list[Path] = []
-    seen_scan: set[Path] = set()
+    tier_files: tuple[list[tuple[str, str]], list[tuple[str, str]], list[tuple[str, str]], list[tuple[str, str]]] = (
+        [],
+        [],
+        [],
+        [],
+    )
+    seen_scan: set[str] = set()
+    root_real_str = str(root_resolved)
+    root_prefix = root_real_str + ("" if root_real_str.endswith(os.sep) else os.sep)
+    _grep_exts = (
+        ".py", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs",
+        ".go", ".rs", ".java", ".kt", ".c", ".cc", ".cpp", ".h", ".hpp",
+        ".rb", ".php", ".cs", ".swift", ".md", ".yml", ".yaml", ".toml", ".cfg", ".ini",
+    )
+
+    def _tier_for_rel(rel_p: str) -> int:
+        if rel_p.startswith("tests/") or "/tests/" in rel_p:
+            return 3
+        if rel_p.startswith("docs_src/") and rel_p.endswith(".py"):
+            return 1
+        if rel_p.endswith(".py"):
+            return 0
+        return 2
+
     for rp_item, start_dir in start_dirs:
         if start_dir.is_file():
-            if start_dir not in seen_scan:
-                seen_scan.add(start_dir)
-                files_to_scan.append(start_dir)
+            sd_str = str(start_dir)
+            if sd_str not in seen_scan:
+                seen_scan.add(sd_str)
+                try:
+                    rel_f = start_dir.relative_to(root_resolved).as_posix()
+                except ValueError:
+                    continue
+                tier_files[_tier_for_rel(rel_f)].append((rel_f, sd_str))
             continue
-        for root_str, dirs, files in os.walk(start_dir):
+        for root_str, dirs, files in os.walk(start_dir, followlinks=False):
             cur_root = Path(root_str)
-            rel_dir = cur_root.relative_to(root_resolved).as_posix() if cur_root != root_resolved else ""
+            rel_dir = "" if root_str == root_real_str else root_str[len(root_prefix):].replace(os.sep, "/")
             if rel_dir == "docs" and not rp_item.startswith("docs/"):
                 # Skip translated human-language doc trees (`docs/de`, `docs/es`, `docs/fr`, etc.) unless explicitly requested
                 dirs[:] = [d for d in sorted(dirs) if d in {"en", "src"} or len(d) > 7]
             else:
-                dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS and not d.startswith("."))
+                dirs[:] = sorted(d for d in dirs if not _is_excluded_subdir(cur_root, d))
             for fn in sorted(files):
-                if fn.endswith(
-                    (
-                        ".py", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs",
-                        ".go", ".rs", ".java", ".kt", ".c", ".cc", ".cpp", ".h", ".hpp",
-                        ".rb", ".php", ".cs", ".swift", ".md", ".yml", ".yaml", ".toml", ".cfg", ".ini",
-                    )
-                ):
-                    fp_c = cur_root / fn
-                    if fp_c not in seen_scan:
-                        seen_scan.add(fp_c)
-                        files_to_scan.append(fp_c)
-            gh_wf = cur_root / ".github" / "workflows"
-            if cur_root == root_resolved and gh_wf.is_dir():
-                for wf in sorted(gh_wf.glob("*.y*ml")):
-                    if wf not in seen_scan:
-                        seen_scan.add(wf)
-                        files_to_scan.append(wf)
+                if fn.endswith(_grep_exts):
+                    fpath_str = os.path.join(root_str, fn)
+                    if fpath_str not in seen_scan:
+                        seen_scan.add(fpath_str)
+                        rel_f = f"{rel_dir}/{fn}" if rel_dir else fn
+                        tier_files[_tier_for_rel(rel_f)].append((rel_f, fpath_str))
+            if root_str == root_real_str:
+                gh_wf = os.path.join(root_str, ".github", "workflows")
+                if os.path.isdir(gh_wf):
+                    for wf in sorted(Path(gh_wf).glob("*.y*ml")):
+                        wf_str = str(wf)
+                        if wf_str not in seen_scan:
+                            seen_scan.add(wf_str)
+                            tier_files[2].append((f".github/workflows/{wf.name}", wf_str))
 
-    for fpath in files_to_scan:
-        try:
-            fpath_res = fpath.resolve()
-            if not fpath_res.is_relative_to(root_resolved) or not fpath_res.is_file():
+    for tier_idx in (0, 1, 2, 3):
+        if tier_idx == 2 and len(buckets[0]) + len(buckets[1]) >= limit:
+            break
+        if tier_idx == 3 and len(buckets[0]) + len(buckets[1]) + len(buckets[2]) >= limit:
+            break
+        tier_bucket = buckets[tier_idx]
+        if len(tier_bucket) >= limit:
+            continue
+        for rel, fpath_str in tier_files[tier_idx]:
+            if len(tier_bucket) >= limit:
+                break
+            try:
+                lst = os.lstat(fpath_str)
+                if stat.S_ISLNK(lst.st_mode):
+                    real_str = os.path.realpath(fpath_str)
+                    if not (real_str == root_real_str or real_str.startswith(root_prefix)):
+                        continue
+                    st = os.stat(real_str)
+                    open_path = real_str
+                else:
+                    st = lst
+                    open_path = fpath_str
+                if not stat.S_ISREG(st.st_mode) or st.st_size > 1_200_000:
+                    continue
+                with open(open_path, encoding="utf-8", errors="replace") as fh:
+                    text = fh.read()
+            except OSError:
                 continue
-            if fpath_res.stat().st_size > 1_200_000:
+            t_low = text.lower()
+            if not any(lp in t_low for lp in low_pats):
                 continue
-            rel = fpath_res.relative_to(root_resolved).as_posix()
-            text = fpath_res.read_text(encoding="utf-8", errors="replace")
-        except (OSError, ValueError):
-            continue
-        t_low = text.lower()
-        if not any(lp in t_low for lp in low_pats):
-            continue
-        if rel.startswith("tests/") or "/tests/" in rel:
-            tier = 3
-        elif rel.startswith("docs_src/") and rel.endswith(".py"):
-            tier = 1
-        elif rel.endswith(".py"):
-            tier = 0
-        else:
-            tier = 2
-        if len(buckets[tier]) >= limit:
-            continue
-        for lno, raw_ln in enumerate(text.splitlines(), 1):
-            ln_low = raw_ln.lower()
-            if any(lp in ln_low for lp in low_pats):
-                snippet = raw_ln.strip()
-                if len(snippet) > 150:
-                    snippet = snippet[:147] + "..."
-                buckets[tier].append(f"{rel}:{lno}: {snippet}")
-                if len(buckets[tier]) >= limit:
-                    break
+            for lno, raw_ln in enumerate(text.splitlines(), 1):
+                ln_low = raw_ln.lower()
+                if any(lp in ln_low for lp in low_pats):
+                    snippet = raw_ln.strip()
+                    if len(snippet) > 150:
+                        snippet = snippet[:147] + "..."
+                    tier_bucket.append(f"{rel}:{lno}: {snippet}")
+                    if len(tier_bucket) >= limit:
+                        break
 
     if buckets[0] and buckets[1] and len(buckets[0]) + len(buckets[1]) > limit:
         docs_src_slots = min(len(buckets[1]), max(4, limit // 3))

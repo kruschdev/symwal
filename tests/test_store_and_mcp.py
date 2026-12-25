@@ -1640,4 +1640,181 @@ def test_jit_playbook_per_file_cache_reused_across_phase_tuples_and_restarts(tmp
         repo_conn.close()
 
 
+def test_fast_literal_grep_skips_extra_dirs_early_stops_tiers_and_guards_symlinks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import builtins
+
+    from symwal.graph.spans import fast_literal_grep
+
+    repo = tmp_path / "grep_repo"
+    (repo / "pkg").mkdir(parents=True)
+    (repo / "benchmark").mkdir()
+    (repo / "benchmarks").mkdir()
+    (repo / "vendor").mkdir()
+    (repo / "docs_src" / "demo").mkdir(parents=True)
+    (repo / "tests").mkdir()
+
+    (repo / "pkg" / "core.py").write_text("NEEDLE_TOKEN = 'alpha'\nNEEDLE_TOKEN_2 = 'beta'\n", encoding="utf-8")
+    (repo / "benchmark" / "noise.py").write_text("NEEDLE_TOKEN = 'bench'\n", encoding="utf-8")
+    (repo / "benchmarks" / "noise2.py").write_text("NEEDLE_TOKEN = 'benches'\n", encoding="utf-8")
+    (repo / "vendor" / "vendored.py").write_text("NEEDLE_TOKEN = 'vendor'\n", encoding="utf-8")
+    (repo / "docs_src" / "demo" / "ex.py").write_text("NEEDLE_TOKEN = 'docsrc'\n", encoding="utf-8")
+    (repo / "README.md").write_text("NEEDLE_TOKEN in docs\n", encoding="utf-8")
+    (repo / "tests" / "test_core.py").write_text("NEEDLE_TOKEN = 'test'\n", encoding="utf-8")
+
+    outside = tmp_path / "outside_secret.py"
+    outside.write_text("NEEDLE_TOKEN = 'leaked'\n", encoding="utf-8")
+    (repo / "pkg" / "leak.py").symlink_to(outside)
+
+    sym_repo = tmp_path / "grep_repo_link"
+    sym_repo.symlink_to(repo)
+
+    opened_paths: list[str] = []
+    orig_open = builtins.open
+
+    def tracking_open(file, *args, **kwargs):
+        opened_paths.append(str(file))
+        return orig_open(file, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "open", tracking_open)
+
+    # limit=2 fills tier 0 (pkg/core.py) and tier 1 (docs_src slot reservation),
+    # and must NOT read README.md, tests/, excluded dirs, or outside symlink
+    hits = fast_literal_grep(sym_repo, ["NEEDLE_TOKEN"], limit=2)
+    assert len(hits) == 2
+    assert any(h.startswith("pkg/core.py:") for h in hits)
+    assert any(h.startswith("docs_src/demo/ex.py:") for h in hits)
+    assert not any("leak.py" in p for p in opened_paths)
+    assert not any("outside_secret.py" in p for p in opened_paths)
+    assert not any("/benchmark/" in p or "/benchmarks/" in p or "/vendor/" in p for p in opened_paths)
+    assert not any(p.endswith("README.md") for p in opened_paths)
+    assert not any("/tests/" in p for p in opened_paths)
+
+    # With a higher limit, tier priority remains pkg .py > docs_src > docs > tests, still excluding benchmark/vendor/leak
+    all_hits = fast_literal_grep(sym_repo, ["NEEDLE_TOKEN"], limit=10)
+    rels = [h.split(":", 1)[0] for h in all_hits]
+    assert "pkg/core.py" in rels
+    assert "docs_src/demo/ex.py" in rels
+    assert "README.md" in rels
+    assert "tests/test_core.py" in rels
+    assert rels.index("pkg/core.py") < rels.index("docs_src/demo/ex.py") < rels.index("README.md") < rels.index("tests/test_core.py")
+    assert not any(r.startswith(("benchmark/", "benchmarks/", "vendor/")) or r == "pkg/leak.py" for r in rels)
+
+
+def test_ensure_symwal_repo_indexed_rejects_outside_symlink_and_is_warm_noop(tmp_path: Path) -> None:
+    from symwal.graph.indexer import _ensure_symwal_repo_indexed
+
+    store = SymWALStore(tmp_path / "store")
+    repo = tmp_path / "idx_repo"
+    _init_git_repo(repo)
+    (repo / "app.js").write_text("export function runApp(x) { return x + 1; }\n", encoding="utf-8")
+
+    outside = tmp_path / "outside_mod.py"
+    outside.write_text("def leaked_fn():\n    return 42\n", encoding="utf-8")
+    (repo / "pkg" / "outside_link.py").symlink_to(outside)
+
+    repo_conn, _, _ = store._open_repo_db(repo)
+    try:
+        syms_1, _calls_1, reidx_1 = _ensure_symwal_repo_indexed(repo_conn, repo, force=False)
+        assert reidx_1 >= 2
+        assert syms_1 >= 1
+        indexed = {r[0] for r in repo_conn.execute("SELECT filepath FROM files").fetchall()}
+        assert "pkg/billing.py" in indexed
+        assert "app.js" in indexed
+        assert "pkg/outside_link.py" not in indexed
+
+        syms_2, _calls_2, reidx_2 = _ensure_symwal_repo_indexed(repo_conn, repo, force=False)
+        assert reidx_2 == 0
+        assert syms_2 == syms_1
+    finally:
+        repo_conn.close()
+
+
+def test_jit_playbook_plugin_scan_uses_repo_jit_cache_and_invalidates_on_change(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import symtable as _symtable
+    import tempfile
+
+    import symwal.audit.jit_playbook as jit_playbook_mod
+    import symwal.graph.ast_cache as ast_cache
+
+    store = SymWALStore(tmp_path / "store")
+    repo = tmp_path / "plug_repo"
+    (repo / "mypkg" / "plugins").mkdir(parents=True)
+    (repo / "mypkg" / "__init__.py").write_text("", encoding="utf-8")
+    (repo / "mypkg" / "dispatcher.py").write_text(
+        "def dispatch(fn):\n"
+        "    try:\n"
+        "        return fn()\n"
+        "    except Exception:\n"
+        "        return None\n",
+        encoding="utf-8",
+    )
+    plugin_file = repo / "mypkg" / "plugins" / "worker.py"
+    plugin_file.write_text(
+        "def run_worker():\n"
+        "    return missing_helper()\n",
+        encoding="utf-8",
+    )
+
+    tmp_before = set(Path(tempfile.gettempdir()).glob("hl_plug_*"))
+    repo_conn, _, _ = store._open_repo_db(repo)
+    tok = ast_cache._ACTIVE_REPO_CONN.set(repo_conn)
+    try:
+        jit_playbook_mod._PLUG_SCAN_CACHE.clear()
+        ast_cache._JIT_FILE_SUMMARY_CACHE.clear()
+        ast_cache._UNDEF_GLOBALS_CACHE.clear()
+
+        symtable_calls = 0
+        orig_symtable = _symtable.symtable
+
+        def tracked_symtable(*args, **kwargs):
+            nonlocal symtable_calls
+            symtable_calls += 1
+            return orig_symtable(*args, **kwargs)
+
+        monkeypatch.setattr(_symtable, "symtable", tracked_symtable)
+
+        pb1 = jit_playbook_mod.extract_jit_ast_playbook(repo, ["mypkg/dispatcher.py:1-5"])
+        assert "CRITICAL_SILENT_IMPORT_ROOT_CAUSE" in pb1
+        assert "missing_helper" in str(pb1["CRITICAL_SILENT_IMPORT_ROOT_CAUSE"])
+        assert symtable_calls == 2  # dispatcher.py + worker.py (cached on repeat lookup)
+
+        # Zero legacy /tmp/hl_plug_* files created
+        tmp_after = set(Path(tempfile.gettempdir()).glob("hl_plug_*"))
+        assert tmp_after == tmp_before
+
+        # Persisted under repo_jit_cache with plug:v4: prefix and kind='plug_scan'
+        plug_rows = repo_conn.execute(
+            "SELECT cache_key FROM repo_jit_cache WHERE kind = 'plug_scan' AND cache_key LIKE 'plug:v4:%'"
+        ).fetchall()
+        assert len(plug_rows) == 1
+
+        # Simulate restart: clear in-memory caches and verify SQLite hit avoids re-running symtable
+        jit_playbook_mod._PLUG_SCAN_CACHE.clear()
+        ast_cache._JIT_FILE_SUMMARY_CACHE.clear()
+        ast_cache._UNDEF_GLOBALS_CACHE.clear()
+        pb2 = jit_playbook_mod.extract_jit_ast_playbook(repo, ["mypkg/dispatcher.py:1-5"])
+        assert "CRITICAL_SILENT_IMPORT_ROOT_CAUSE" in pb2
+        assert symtable_calls == 2
+
+        # Modify plugin file to resolve undefined symbol -> fingerprint changes -> cache invalidates immediately
+        plugin_file.write_text(
+            "def missing_helper():\n"
+            "    return 1\n"
+            "def run_worker():\n"
+            "    return missing_helper()\n",
+            encoding="utf-8",
+        )
+        pb3 = jit_playbook_mod.extract_jit_ast_playbook(repo, ["mypkg/dispatcher.py:1-5"])
+        assert "CRITICAL_SILENT_IMPORT_ROOT_CAUSE" not in pb3
+        assert symtable_calls == 3
+    finally:
+        ast_cache._ACTIVE_REPO_CONN.reset(tok)
+        repo_conn.close()
+
+
+
 
