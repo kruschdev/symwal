@@ -144,6 +144,7 @@ class StoreRetrievalMixin:
         session_id: str = "default",
         max_peek_chars: int = 3800,
     ) -> dict[str, Any]:
+        t0 = time.perf_counter()
         sw_core = self._sw_core()
         repo_root = self.resolve_repo_root(repo_path)
         repo_conn, ws_hash, repo_db = self._open_repo_db(repo_root)
@@ -402,6 +403,7 @@ class StoreRetrievalMixin:
                 "certified_spans": lineage["certified_spans"],
                 **hud,
                 **bundle,
+                "query_ms": round((time.perf_counter() - t0) * 1000, 1),
             }
 
     def peek_spans(
@@ -412,6 +414,7 @@ class StoreRetrievalMixin:
         model_id: str | None = None,
         session_id: str = "default",
     ) -> dict[str, Any]:
+        t0 = time.perf_counter()
         sw_core = self._sw_core()
         repo_root = self.resolve_repo_root(repo_path)
         repo_conn, ws_hash, _ = self._open_repo_db(repo_root)
@@ -481,4 +484,5 @@ class StoreRetrievalMixin:
             "persistent_model_guardrails": guardrails,
             **({"matched_skill_playbooks": matched_playbooks} if matched_playbooks else {}),
             **jit_pb,
+            "query_ms": round((time.perf_counter() - t0) * 1000, 1),
         }

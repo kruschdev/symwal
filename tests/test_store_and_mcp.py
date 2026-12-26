@@ -1819,5 +1819,53 @@ def test_jit_playbook_plugin_scan_uses_repo_jit_cache_and_invalidates_on_change(
         repo_conn.close()
 
 
+def test_query_bundle_and_peek_spans_report_server_query_ms(tmp_path: Path) -> None:
+    import math
+
+    from symwal.mcp_server import build_tool_handler
+
+    store = SymWALStore(tmp_path / "store")
+    repo = tmp_path / "timing_repo"
+    _init_git_repo(repo)
+
+    bundle = store.query_bundle(
+        repo_path=repo,
+        query="compute_fee",
+        model_id="qwen3-coder:30b",
+        session_id="timing-s1",
+    )
+    assert isinstance(bundle.get("query_ms"), (int, float))
+    assert math.isfinite(bundle["query_ms"]) and bundle["query_ms"] >= 0
+
+    peeks = store.peek_spans(
+        repo_path=repo,
+        targets=["pkg/billing.py:1-15"],
+        model_id="qwen3-coder:30b",
+        session_id="timing-s1",
+    )
+    assert isinstance(peeks.get("query_ms"), (int, float))
+    assert math.isfinite(peeks["query_ms"]) and peeks["query_ms"] >= 0
+
+    handler = build_tool_handler(store)
+    mcp_bundle_res = handler(
+        "symwal_bundle",
+        {"repo_path": str(repo), "query": "routeRequest", "session_id": "timing-s2"},
+    )
+    mcp_bundle_payload = json.loads(mcp_bundle_res["content"][0]["text"])
+    assert isinstance(mcp_bundle_payload["data"].get("query_ms"), (int, float))
+    assert math.isfinite(mcp_bundle_payload["data"]["query_ms"])
+    assert mcp_bundle_payload["data"]["query_ms"] >= 0
+
+    mcp_peek_res = handler(
+        "symwal_peek",
+        {"repo_path": str(repo), "targets": ["pkg/router.js:1-6"], "session_id": "timing-s2"},
+    )
+    mcp_peek_payload = json.loads(mcp_peek_res["content"][0]["text"])
+    assert isinstance(mcp_peek_payload["data"].get("query_ms"), (int, float))
+    assert math.isfinite(mcp_peek_payload["data"]["query_ms"])
+    assert mcp_peek_payload["data"]["query_ms"] >= 0
+
+
+
 
 
