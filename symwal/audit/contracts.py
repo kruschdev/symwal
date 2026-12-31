@@ -199,12 +199,21 @@ def _check_api_and_template_contracts(
                 explicit_kw_ok = (p in impl_kwonly_set) or (p in impl_pos_or_kw_set and p not in occupied)
                 if slot_collision or not (explicit_kw_ok or var_kw_ok):
                     uncovered.add(p)
-            kwonly_occupied = set(impl_pos_slots[: len(ov_prof["all_pos"])])
+            kwonly_occupied = (
+                set(impl_pos_slots)
+                if ov_prof["has_vararg"]
+                else set(impl_pos_slots[: len(ov_prof["all_pos"])])
+            )
             for p in ov_prof["all_kwonly"]:
                 slot_collision = (p in impl_pos_or_kw_set) and (p in kwonly_occupied)
                 explicit_kw_ok = (p in impl_kwonly_set) or (p in impl_pos_or_kw_set and p not in kwonly_occupied)
                 if slot_collision or not (explicit_kw_ok or var_kw_ok):
                     uncovered.add(p)
+            if ov_prof["has_kwarg"]:
+                ov_named_kw = ov_pos_or_kw_set | ov_prof["all_kwonly"]
+                for p in kwonly_occupied:
+                    if p in impl_pos_or_kw_set and p not in ov_named_kw:
+                        uncovered.add(p)
         return ov_union, impl_explicit, uncovered
 
     for qn, (c_ovs, c_impl) in c_ov.items():

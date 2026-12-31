@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import os
+import signal
 import stat
 import subprocess
 import sys
@@ -2316,3 +2317,224 @@ def test_r05_l3_4_jit_playbook_colon_and_surrogate_filenames(tmp_path: Path) -> 
     pb_surr = fake_mod.extract_jit_ast_playbook(ws, [f"{surr_key}:1-2"])
     guards_surr = pb_surr.get("jit_ast_guards") or []
     assert any("MISSING_SURR_SYM" in g for g in guards_surr), pb_surr
+
+
+# ---------------------------------------------------------------------------
+# Dual-Audit R06 Lens 3 P1 regression tests (L3-1 .. L3-2)
+# ---------------------------------------------------------------------------
+
+
+def test_r06_l3_1_restore_worktree_snapshot_survives_sigint_during_init_and_replays_custom_handler(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import linecache
+
+    ws = tmp_path / "repo_r06_l3_1"
+    (ws / "pkg").mkdir(parents=True)
+    _init_git_repo(ws)
+
+    (ws / "pkg" / "__init__.py").write_text("", encoding="utf-8")
+    for idx in (1, 2, 3):
+        (ws / "pkg" / f"f{idx}.py").write_text(f"VAL = {idx}\n", encoding="utf-8")
+    _commit_all(ws)
+
+    for idx in (1, 2, 3):
+        (ws / "pkg" / f"f{idx}.py").write_text(f"VAL = {idx * 100}\n", encoding="utf-8")
+
+    # Part 1: Inject SIGINT during `signal.getsignal` / handler installation via `sys.settrace`
+    ok, root_resolved, saved_entries, deleted_touched, swapped_state = (
+        baseline_mod._snapshot_and_swap_to_baseline(
+            ws, "_swegemma_baseline", ["pkg/f1.py", "pkg/f2.py", "pkg/f3.py"], []
+        )
+    )
+    assert ok is True
+    for idx in (1, 2, 3):
+        assert (ws / "pkg" / f"f{idx}.py").read_text(encoding="utf-8") == f"VAL = {idx}\n"
+
+    orig_handler = signal.getsignal(signal.SIGINT)
+    fired = False
+
+    def _trace_init(frame, event, _arg):
+        nonlocal fired
+        if (
+            not fired
+            and event == "line"
+            and frame.f_code.co_name == "_restore_worktree_snapshot"
+        ):
+            src_line = linecache.getline(frame.f_code.co_filename, frame.f_lineno).strip()
+            if "signal.getsignal(signal.SIGINT)" in src_line:
+                fired = True
+                signal.raise_signal(signal.SIGINT)
+        return _trace_init
+
+    signal.signal(signal.SIGINT, signal.default_int_handler)
+    old_trace = sys.gettrace()
+    try:
+        sys.settrace(_trace_init)
+        try:
+            with pytest.raises(KeyboardInterrupt):
+                baseline_mod._restore_worktree_snapshot(
+                    root_resolved, saved_entries, deleted_touched, swapped_state
+                )
+        finally:
+            sys.settrace(old_trace)
+        assert fired is True
+        assert signal.getsignal(signal.SIGINT) is signal.default_int_handler
+        for idx in (1, 2, 3):
+            assert (ws / "pkg" / f"f{idx}.py").read_text(encoding="utf-8") == f"VAL = {idx * 100}\n"
+
+        # Part 2: Custom callable SIGINT handler that records calls and returns normally
+        ok2, root_resolved2, saved_entries2, deleted_touched2, swapped_state2 = (
+            baseline_mod._snapshot_and_swap_to_baseline(
+                ws, "_swegemma_baseline", ["pkg/f1.py", "pkg/f2.py", "pkg/f3.py"], []
+            )
+        )
+        assert ok2 is True
+        for idx in (1, 2, 3):
+            assert (ws / "pkg" / f"f{idx}.py").read_text(encoding="utf-8") == f"VAL = {idx}\n"
+
+        custom_calls: list[tuple[int, object]] = []
+
+        def _custom_sigint(signum: int, frame: object) -> None:
+            custom_calls.append((signum, frame))
+
+        signal.signal(signal.SIGINT, _custom_sigint)
+        orig_atomic_write = baseline_mod._atomic_write_bytes
+        injected = False
+
+        def _write_with_mid_sigint(path: Path, data: bytes, mode: int | None = None) -> None:
+            nonlocal injected
+            if not injected:
+                injected = True
+                signal.raise_signal(signal.SIGINT)
+            orig_atomic_write(path, data, mode=mode)
+
+        monkeypatch.setattr(baseline_mod, "_atomic_write_bytes", _write_with_mid_sigint)
+        # Must NOT raise a spurious KeyboardInterrupt; custom handler runs once and returns normally
+        baseline_mod._restore_worktree_snapshot(
+            root_resolved2, saved_entries2, deleted_touched2, swapped_state2
+        )
+        assert injected is True
+        assert len(custom_calls) == 1
+        assert custom_calls[0][0] == signal.SIGINT
+        assert signal.getsignal(signal.SIGINT) is _custom_sigint
+        for idx in (1, 2, 3):
+            assert (ws / "pkg" / f"f{idx}.py").read_text(encoding="utf-8") == f"VAL = {idx * 100}\n"
+    finally:
+        signal.signal(signal.SIGINT, orig_handler)
+
+
+def test_r06_l3_2_overload_vararg_and_varkwarg_slot_collisions() -> None:
+    # 1. `@overload def f(*args: int, scale: int = 1)`
+    base_vararg = (
+        "from typing import overload\n"
+        "@overload\n"
+        "def f(*args: int, scale: int = 1) -> int: ...\n"
+        "def f(*args, **kwargs):\n"
+        "    return 1\n"
+    )
+    # `(*args, **kwargs)` -> `(scale=1, *args)` collides when `f(1, scale=2)` is called -> flagged
+    cur_scale_slot = base_vararg.replace("def f(*args, **kwargs):", "def f(scale=1, *args):")
+    d_scale_slot = contracts_mod._check_api_and_template_contracts(
+        base_vararg, cur_scale_slot, "ov_vararg1.py"
+    )
+    assert any("@overload" in d and "scale" in d for d in d_scale_slot), d_scale_slot
+
+    # `(*args, **kwargs)` -> `(x=0, scale=1, *args)` also collides on `scale` -> flagged
+    cur_x_scale = base_vararg.replace("def f(*args, **kwargs):", "def f(x=0, scale=1, *args):")
+    d_x_scale = contracts_mod._check_api_and_template_contracts(
+        base_vararg, cur_x_scale, "ov_vararg2.py"
+    )
+    assert any("@overload" in d and "scale" in d for d in d_x_scale), d_x_scale
+
+    # `(*args, **kwargs)` -> `(*args, scale=1)` keeps `scale` keyword-only -> clean
+    cur_kwonly_ok = base_vararg.replace("def f(*args, **kwargs):", "def f(*args, scale=1):")
+    assert (
+        contracts_mod._check_api_and_template_contracts(
+            base_vararg, cur_kwonly_ok, "ov_vararg_ok1.py"
+        )
+        == []
+    )
+
+    # `(*args, **kwargs)` -> `(scale=1, /, *args, **kwargs)` accepts `scale` via `**kwargs` -> clean
+    cur_posonly_ok = base_vararg.replace(
+        "def f(*args, **kwargs):", "def f(scale=1, /, *args, **kwargs):"
+    )
+    assert (
+        contracts_mod._check_api_and_template_contracts(
+            base_vararg, cur_posonly_ok, "ov_vararg_ok2.py"
+        )
+        == []
+    )
+
+    # 2. `@overload def f(a: int, /, **kwargs: int)`
+    base_varkw = (
+        "from typing import overload\n"
+        "@overload\n"
+        "def f(a: int, /, **kwargs: int) -> int: ...\n"
+        "def f(a, /, **kwargs):\n"
+        "    return 1\n"
+    )
+    # `(a, /, **kwargs)` -> `(a, **kwargs)` collides on `f(1, a=2)` -> flagged
+    cur_varkw_bad = base_varkw.replace("def f(a, /, **kwargs):", "def f(a, **kwargs):")
+    d_varkw_bad = contracts_mod._check_api_and_template_contracts(
+        base_varkw, cur_varkw_bad, "ov_varkw_bad.py"
+    )
+    assert any("@overload" in d and "'a'" in d for d in d_varkw_bad), d_varkw_bad
+
+    # `(a, /, *args, **kwargs)` -> `(a, /, **kwargs)` keeps `a` positional-only -> clean
+    base_varkw_po = (
+        "from typing import overload\n"
+        "@overload\n"
+        "def f(a: int, /, **kwargs: int) -> int: ...\n"
+        "def f(a, /, *args, **kwargs):\n"
+        "    return 1\n"
+    )
+    cur_varkw_po = base_varkw_po.replace("def f(a, /, *args, **kwargs):", "def f(a, /, **kwargs):")
+    assert (
+        contracts_mod._check_api_and_template_contracts(
+            base_varkw_po, cur_varkw_po, "ov_varkw_ok1.py"
+        )
+        == []
+    )
+
+    # `(a, /, **kwargs)` -> `(*args, a=None, **kwargs)` has no positional slot collision -> clean
+    cur_varkw_star = base_varkw.replace("def f(a, /, **kwargs):", "def f(*args, a=None, **kwargs):")
+    assert (
+        contracts_mod._check_api_and_template_contracts(
+            base_varkw, cur_varkw_star, "ov_varkw_ok2.py"
+        )
+        == []
+    )
+
+    # `@overload def f(a: int, **kwargs)` + `def f(*args, a, **kwargs)` -> `def f(a, **kwargs)` (`a` is named kw in overload) -> clean
+    base_named_kw = (
+        "from typing import overload\n"
+        "@overload\n"
+        "def f(a: int, **kwargs: int) -> int: ...\n"
+        "def f(*args, a, **kwargs):\n"
+        "    return 1\n"
+    )
+    cur_named_kw = base_named_kw.replace("def f(*args, a, **kwargs):", "def f(a, **kwargs):")
+    assert (
+        contracts_mod._check_api_and_template_contracts(
+            base_named_kw, cur_named_kw, "ov_varkw_ok3.py"
+        )
+        == []
+    )
+
+    # `@overload def f(**kwargs)` + `def f(*, a=None, **kwargs)` -> `def f(a=None, **kwargs)` (0 positional args in overload) -> clean
+    base_kw_only_ov = (
+        "from typing import overload\n"
+        "@overload\n"
+        "def f(**kwargs: int) -> int: ...\n"
+        "def f(*, a=None, **kwargs):\n"
+        "    return 1\n"
+    )
+    cur_kw_only_ov = base_kw_only_ov.replace("def f(*, a=None, **kwargs):", "def f(a=None, **kwargs):")
+    assert (
+        contracts_mod._check_api_and_template_contracts(
+            base_kw_only_ov, cur_kw_only_ov, "ov_varkw_ok4.py"
+        )
+        == []
+    )

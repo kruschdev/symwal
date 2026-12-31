@@ -787,19 +787,20 @@ def _restore_worktree_snapshot(
 ) -> None:
     """Restore each swapped file independently while avoiding clobbering detectable concurrent external edits.
 
-    Defers `KeyboardInterrupt` until every swapped path has been restored/attempted, retrying an
-    interrupted entry once before re-raising the interrupt.
+    Defers `SIGINT` / `KeyboardInterrupt` until every swapped path has been restored/attempted,
+    retrying an interrupted entry once before replaying the original interrupt or handler.
     Raises `OSError` if any swapped path failed to restore after attempting all remaining paths.
     """
     restore_errors: list[tuple[str, OSError]] = []
     pending_interrupt: KeyboardInterrupt | None = None
-    deferred_sigint = False
+    deferred_sigint_args: tuple[int, object] | None = None
     prev_sigint = None
     installed_sigint = False
 
-    def _defer_sigint(_signum: int, _frame: object) -> None:
-        nonlocal deferred_sigint
-        deferred_sigint = True
+    def _defer_sigint(signum: int, frame: object) -> None:
+        nonlocal deferred_sigint_args
+        if deferred_sigint_args is None:
+            deferred_sigint_args = (signum, frame)
 
     def _restore_one(rel: str, swap_kind: str, expected_val: bytes | str | None) -> None:
         p = _safe_contained_worktree_path(root_resolved, rel)
@@ -835,49 +836,75 @@ def _restore_worktree_snapshot(
             assert isinstance(payload, bytes)
             _atomic_write_bytes(p, payload, mode=mode)
 
-    if threading.current_thread() is threading.main_thread():
-        try:
-            prev_sigint = signal.getsignal(signal.SIGINT)
-            if prev_sigint not in (None, signal.SIG_IGN):
-                signal.signal(signal.SIGINT, _defer_sigint)
-                installed_sigint = True
-        except (OSError, ValueError):
-            installed_sigint = False
-
-    items = list(swapped_state.items())
+    items: list[tuple[str, tuple[str, bytes | str | None]]] | None = None
     idx = 0
     last_interrupted_idx = -1
     entry_retries = 0
+    setup_retries = 0
+    try_install_sigint = threading.current_thread() is threading.main_thread()
+    done = False
     try:
-        while idx < len(items):
+        while not done:
+            in_restore_entry = False
             try:
+                if try_install_sigint and not installed_sigint:
+                    try:
+                        current_sigint = signal.getsignal(signal.SIGINT)
+                        if current_sigint is _defer_sigint:
+                            installed_sigint = True
+                        elif current_sigint in (None, signal.SIG_IGN):
+                            try_install_sigint = False
+                        else:
+                            prev_sigint = current_sigint
+                            signal.signal(signal.SIGINT, _defer_sigint)
+                            installed_sigint = True
+                    except (OSError, ValueError):
+                        installed_sigint = False
+                        try_install_sigint = False
+                if items is None:
+                    items = list(swapped_state.items())
                 while idx < len(items):
                     rel, (swap_kind, expected_val) = items[idx]
+                    in_restore_entry = True
                     try:
                         _restore_one(rel, swap_kind, expected_val)
                     except OSError as exc:
                         restore_errors.append((rel, exc))
                     idx += 1
                     entry_retries = 0
+                    in_restore_entry = False
+                done = True
             except KeyboardInterrupt as ki:
                 if pending_interrupt is None:
                     pending_interrupt = ki
-                if idx == last_interrupted_idx:
-                    entry_retries += 1
+                if in_restore_entry:
+                    if idx == last_interrupted_idx:
+                        entry_retries += 1
+                    else:
+                        last_interrupted_idx = idx
+                        entry_retries = 1
+                    if entry_retries >= 2:
+                        idx += 1
+                        entry_retries = 0
                 else:
-                    last_interrupted_idx = idx
-                    entry_retries = 1
-                if entry_retries >= 2:
-                    idx += 1
-                    entry_retries = 0
+                    setup_retries += 1
+                    if setup_retries >= 2:
+                        try_install_sigint = False
     finally:
-        if installed_sigint and prev_sigint is not None:
+        if prev_sigint is not None and (
+            installed_sigint or signal.getsignal(signal.SIGINT) is _defer_sigint
+        ):
             signal.signal(signal.SIGINT, prev_sigint)
 
+    if deferred_sigint_args is not None:
+        if callable(prev_sigint):
+            prev_sigint(deferred_sigint_args[0], deferred_sigint_args[1])
+        elif prev_sigint == signal.SIG_DFL:
+            signal.raise_signal(signal.SIGINT)
+        else:
+            raise KeyboardInterrupt()
     if pending_interrupt is not None:
         raise pending_interrupt
-    if deferred_sigint:
-        raise KeyboardInterrupt()
     if restore_errors:
         details = "; ".join(f"{rel}: {exc}" for rel, exc in restore_errors)
         raise OSError(f"Failed to restore baseline worktree snapshot: {details}") from restore_errors[0][1]
