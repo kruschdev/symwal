@@ -49,7 +49,8 @@ def _split_target_span(root_resolved: Path, raw_target: str) -> tuple[str, str]:
         return "", ""
     m = re.match(r"^(.*):(\d+(?:-\d+)?)$", pk_s)
     if m:
-        return m.group(1).strip(), m.group(2)
+        head_p = m.group(1)
+        return (head_p if is_canonical_sqlite_safe_path(head_p) else head_p.strip()), m.group(2)
     if ":" in pk_s:
         cand_rel = pk_s.lstrip("/")
         cand_rel_ws = cand_rel.removeprefix("workspace/") if cand_rel.startswith("workspace/") else cand_rel
@@ -74,8 +75,8 @@ def _split_target_span(root_resolved: Path, raw_target: str) -> tuple[str, str]:
 def _current_file_peek_sig(root_resolved: Path, rel_path: str, cache: dict[str, str | None]) -> str | None:
     if rel_path in cache:
         return cache[rel_path]
-    cand_rel = str(rel_path or "").strip()
-    if not cand_rel or "\x00" in cand_rel or Path(cand_rel).is_absolute():
+    cand_rel = str(rel_path or "")
+    if not cand_rel or not cand_rel.strip() or "\x00" in cand_rel or Path(cand_rel).is_absolute():
         cache[rel_path] = None
         return None
     try:

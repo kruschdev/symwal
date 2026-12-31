@@ -399,13 +399,14 @@ class StoreAuditAdapterMixin:
                         "schema_v9",
                         "schema_v10",
                         "schema_v11",
+                        "schema_v12",
                         "index_format_v",
                         "repo_root",
                     }
                     per_model_rows = repo_conn.execute(
                         """
                         SELECT key, value FROM temp.meta
-                        WHERE key NOT IN ('fts5_enabled', 'schema_v7', 'schema_v8', 'schema_v9', 'schema_v10', 'schema_v11', 'index_format_v', 'repo_root')
+                        WHERE key NOT IN ('fts5_enabled', 'schema_v7', 'schema_v8', 'schema_v9', 'schema_v10', 'schema_v11', 'schema_v12', 'index_format_v', 'repo_root')
                           AND key NOT LIKE 'last_good_py:%'
                         """
                     ).fetchall()

@@ -24,6 +24,7 @@ except ImportError:  # pragma: no cover - non-POSIX fallback
 from symwal.config import (
     _baseline_ref,
     _run_git,
+    _run_git_bytes,
     workspace_hash,
 )
 from symwal.graph.spans import _find_large_docstring_ranges  # noqa: F401
@@ -177,7 +178,8 @@ class StoreEditorMixin:
             rel_p, rng = m_ts.group(1), m_ts.group(2)
         else:
             rel_p, _, rng = ts_s.rpartition(":")
-        rel_p = rel_p.strip().lstrip("/")
+        if not is_canonical_sqlite_safe_path(rel_p):
+            rel_p = rel_p.strip().lstrip("/")
         if (
             rel_p.startswith("workspace/")
             and not is_canonical_sqlite_safe_path(rel_p)
@@ -315,28 +317,32 @@ class StoreEditorMixin:
             found_b = False
             is_git_repo = False
             if rel_p.endswith(".py"):
-                ok_top, top_out = _run_git(["rev-parse", "--show-toplevel"], root_resolved)
-                if ok_top and top_out.strip():
-                    git_root = Path(top_out.strip()).resolve()
-                    if f_abs.is_relative_to(git_root):
-                        is_git_repo = True
-                        git_rel = f_abs.relative_to(git_root).as_posix()
-                        base_ref = _baseline_ref(git_root)
-                        safe_base_ref = base_ref if base_ref and not base_ref.startswith("-") else "HEAD"
-                        git_errs: list[str] = []
-                        found_b, base_bytes_b, confirmed_absent = sw_core._git_show_baseline(
-                            git_root, safe_base_ref, git_rel, git_errs, text=False
+                ok_top, top_bytes = _run_git_bytes(["rev-parse", "--show-toplevel"], root_resolved)
+                top_clean = os.fsdecode(top_bytes.rstrip(b"\r\n"))
+                if ok_top and top_clean:
+                    git_root = Path(top_clean).resolve()
+                    if not f_abs.is_relative_to(git_root):
+                        raise RuntimeError(
+                            f"Failed to verify git baseline for {rel_p} before write: resolved path outside git toplevel"
                         )
-                        if not found_b and not confirmed_absent:
-                            raise RuntimeError(
-                                f"Failed to verify git baseline for {rel_p} before write: {'; '.join(git_errs) or 'git lookup failed'}"
-                            )
-                        if found_b:
-                            base_sha = sw_core._blob_sha256(base_bytes_b)
-                            base_byte_size = len(base_bytes_b)
-                elif (root_resolved / ".git").exists():
+                    is_git_repo = True
+                    git_rel = f_abs.relative_to(git_root).as_posix()
+                    base_ref = _baseline_ref(git_root)
+                    safe_base_ref = base_ref if base_ref and not base_ref.startswith("-") else "HEAD"
+                    git_errs: list[str] = []
+                    found_b, base_bytes_b, confirmed_absent = sw_core._git_show_baseline(
+                        git_root, safe_base_ref, git_rel, git_errs, text=False
+                    )
+                    if not found_b and not confirmed_absent:
+                        raise RuntimeError(
+                            f"Failed to verify git baseline for {rel_p} before write: {'; '.join(git_errs) or 'git lookup failed'}"
+                        )
+                    if found_b:
+                        base_sha = sw_core._blob_sha256(base_bytes_b)
+                        base_byte_size = len(base_bytes_b)
+                elif ok_top or (root_resolved / ".git").exists():
                     raise RuntimeError(
-                        f"Failed to verify git baseline for {rel_p} before write: git rev-parse --show-toplevel failed"
+                        f"Failed to verify git baseline for {rel_p} before write: git rev-parse --show-toplevel returned inconsistent root"
                     )
 
             is_byte_wipe = bool(found_b and base_byte_size >= 4000 and len(best_bytes) < 0.30 * base_byte_size)
@@ -518,7 +524,8 @@ class StoreEditorMixin:
                             raise ValueError(f"Malformed line range in target_span: {target_span}")
                 else:
                     rel, span = ts_s, ""
-                rel = rel.strip().lstrip("/")
+                if not is_canonical_sqlite_safe_path(rel):
+                    rel = rel.strip().lstrip("/")
                 if (
                     rel.startswith("workspace/")
                     and not is_canonical_sqlite_safe_path(rel)
@@ -618,7 +625,7 @@ class StoreEditorMixin:
                                 SELECT id, session_scope
                                 FROM repo_sweep_tickets
                                 WHERE status = 'ACTIVE'
-                                  AND (session_scope = ? OR session_scope = '' OR session_scope NOT LIKE 'sweep:%')
+                                  AND (session_scope = ? OR session_scope = '' OR session_scope NOT GLOB 'sweep:*')
                                 ORDER BY id DESC LIMIT 1
                                 """,
                                 (session_id,),
@@ -632,7 +639,7 @@ class StoreEditorMixin:
                                     UPDATE repo_sweep_tickets
                                     SET status = 'RESOLVED', superseded_reason = ?, git_diff_stat = ?
                                     WHERE id = ? AND status = 'ACTIVE'
-                                      AND (session_scope = ? OR session_scope = '' OR session_scope NOT LIKE 'sweep:%')
+                                      AND (session_scope = ? OR session_scope = '' OR session_scope NOT GLOB 'sweep:*')
                                     """,
                                     (res_reason, diff_stat, cand_shared, session_id),
                                 )

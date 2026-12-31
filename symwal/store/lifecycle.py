@@ -80,17 +80,18 @@ class StoreLifecycleMixin:
         conn = sqlite3.connect(str(db_path), timeout=15.0)
         try:
             _configure_wal_pragmas(conn)
-            already_v11 = False
+            already_v12 = False
             try:
                 v8_row = conn.execute("SELECT value FROM meta WHERE key = 'schema_v8'").fetchone()
                 v9_row = conn.execute("SELECT value FROM meta WHERE key = 'schema_v9'").fetchone()
                 v10_row = conn.execute("SELECT value FROM meta WHERE key = 'schema_v10'").fetchone()
                 v11_row = conn.execute("SELECT value FROM meta WHERE key = 'schema_v11'").fetchone()
+                v12_row = conn.execute("SELECT value FROM meta WHERE key = 'schema_v12'").fetchone()
                 root_row = conn.execute("SELECT value FROM meta WHERE key = 'repo_root'").fetchone()
                 repo_peek_cols = {
                     str(r[1]) for r in conn.execute("PRAGMA table_info(repo_seen_peeks)").fetchall()
                 }
-                already_v11 = bool(
+                already_v12 = bool(
                     v8_row
                     and v8_row[0] == "1"
                     and v9_row
@@ -99,13 +100,15 @@ class StoreLifecycleMixin:
                     and v10_row[0] == "1"
                     and v11_row
                     and v11_row[0] == "1"
+                    and v12_row
+                    and v12_row[0] == "1"
                     and root_row
                     and root_row[0] == str(repo_root)
                     and "file_sig" in repo_peek_cols
                 )
             except sqlite3.OperationalError:
-                already_v11 = False
-            if not already_v11:
+                already_v12 = False
+            if not already_v12:
                 conn.executescript(
                     """
                     CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
@@ -209,7 +212,7 @@ class StoreLifecycleMixin:
                         (ws_hash,),
                     )
                     conn.execute(
-                        "UPDATE repo_sweep_tickets SET session_scope = '' WHERE session_scope != '' AND session_scope NOT LIKE 'sweep:%'"
+                        "UPDATE repo_sweep_tickets SET session_scope = '' WHERE session_scope != '' AND session_scope NOT GLOB 'sweep:*'"
                     )
                     active_rows = conn.execute(
                         "SELECT id, ws_hash, created_at FROM repo_sweep_tickets WHERE status = 'ACTIVE' ORDER BY created_at DESC, id DESC"
@@ -253,6 +256,7 @@ class StoreLifecycleMixin:
                     conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('schema_v9', '1')")
                     conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('schema_v10', '1')")
                     conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('schema_v11', '1')")
+                    conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('schema_v12', '1')")
                     conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('repo_root', ?)", (str(repo_root),))
                     conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('updated_at', ?)", (str(time.time()),))
                     conn.commit()

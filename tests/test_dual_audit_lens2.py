@@ -2876,3 +2876,203 @@ def test_r05_l2_4_pybot_db_holds_migration_lock_across_legacy_wal_transaction(tm
     assert peer.memory.get("topic") == "survives_migration"
     assert not legacy_path.exists()
     assert not Path(f"{legacy_path}-wal").exists()
+
+
+# ---------------------------------------------------------------------------
+# R06 Lens 2 regressions: whitespace paths, case-sensitive sweep GLOB/v12,
+#                         and git toplevel trailing whitespace CB-13 enforcement
+# ---------------------------------------------------------------------------
+
+
+def test_r06_l2_1_workspace_alias_leading_space_never_overwrites_sibling(tmp_path: Path) -> None:
+    from symwal.store.retrieval import _current_file_peek_sig, _split_target_span
+
+    store = SymWALStore(tmp_path / "r06_l2_1_store")
+    repo = tmp_path / "r06_l2_1_repo"
+    _init_repo(repo)
+
+    lead_foo = repo / " foo.py"
+    plain_foo = repo / "foo.py"
+    lead_foo.write_text("LEAD = 1\n", encoding="utf-8")
+    plain_foo.write_text("PLAIN = 1\n", encoding="utf-8")
+
+    # Editing /workspace/ foo.py:1-1 must modify ONLY " foo.py" and leave "foo.py" untouched
+    res = store.replace_span(
+        repo_path=repo,
+        target_span="/workspace/ foo.py:1-1",
+        new_code="LEAD = 2",
+        model_id="gemma4:e4b",
+        session_id="r06-l2-1",
+    )
+    assert res["filepath"] == " foo.py"
+    assert lead_foo.read_text(encoding="utf-8") == "LEAD = 2\n"
+    assert plain_foo.read_text(encoding="utf-8") == "PLAIN = 1\n"
+
+    # certify on /workspace/ foo.py:1-1 hashes " foo.py" (not "foo.py")
+    cert = store.manage_ticket(
+        repo_path=repo,
+        action="certify",
+        model_id="gemma4:e4b",
+        session_id="sweep:r06-l2-1",
+        target_span="/workspace/ foo.py:1-1",
+        note="leading space file",
+    )
+    expected_lead_hash = hashlib.sha256(b"LEAD = 2").hexdigest()[:16]
+    plain_hash = hashlib.sha256(b"PLAIN = 1").hexdigest()[:16]
+    assert cert["certified"] == " foo.py:1-1"
+    assert cert["span_hash"] == expected_lead_hash
+    assert cert["span_hash"] != plain_hash
+
+    # _current_file_peek_sig distinguishes " foo.py" from "foo.py" and rejects whitespace-only keys
+    root_res = repo.resolve()
+    sig_lead = _current_file_peek_sig(root_res, " foo.py", {})
+    sig_plain = _current_file_peek_sig(root_res, "foo.py", {})
+    assert sig_lead is not None
+    assert sig_plain is not None
+    assert sig_lead != sig_plain
+    assert _current_file_peek_sig(root_res, "   ", {}) is None
+
+    # Canonical key ending with trailing space is preserved by _split_target_span, replace_span, and certify
+    trail_dir = repo / "__symwal_surr__"
+    trail_dir.mkdir(exist_ok=True)
+    trail_file = trail_dir / "trail "
+    notrail_file = trail_dir / "trail"
+    trail_file.write_text("TRAIL = 1\n", encoding="utf-8")
+    notrail_file.write_text("NOTRAIL = 1\n", encoding="utf-8")
+    canon_trail = "__symwal_surr__/__symwal_surr__/trail "
+    assert _split_target_span(root_res, f"{canon_trail}:1-1") == (canon_trail, "1-1")
+
+    res_trail = store.replace_span(
+        repo_path=repo,
+        target_span=f"{canon_trail}:1-1",
+        new_code="TRAIL = 2",
+        model_id="gemma4:e4b",
+        session_id="r06-l2-1",
+    )
+    assert res_trail["filepath"] == canon_trail
+    assert trail_file.read_text(encoding="utf-8") == "TRAIL = 2\n"
+    assert notrail_file.read_text(encoding="utf-8") == "NOTRAIL = 1\n"
+
+    cert_trail = store.manage_ticket(
+        repo_path=repo,
+        action="certify",
+        model_id="gemma4:e4b",
+        session_id="r06-l2-1",
+        target_span=f"{canon_trail}:1-1",
+    )
+    assert cert_trail["certified"] == f"{canon_trail}:1-1"
+    assert cert_trail["span_hash"] == hashlib.sha256(b"TRAIL = 2").hexdigest()[:16]
+
+
+def test_r06_l2_2_mixed_case_sweep_scope_migrates_and_resolves(tmp_path: Path) -> None:
+    store = SymWALStore(tmp_path / "r06_l2_2_store")
+    repo = tmp_path / "r06_l2_2_repo"
+    _init_repo(repo)
+
+    # 1. Seed a schema_v11 DB (without schema_v12) containing ACTIVE session_scope='Sweep:old'
+    r_conn, ws_hash, _ = store._open_repo_db(repo)
+    try:
+        r_conn.execute(
+            """
+            INSERT INTO repo_sweep_tickets(
+                ws_hash, repo_root, owner_model, status, supersedes_id, spec_text,
+                superseded_reason, git_diff_stat, session_scope, created_at
+            ) VALUES (?, ?, 'gemma4:e4b', 'ACTIVE', NULL, 'root_cause: Mixed-case v11 scope', '', '', 'Sweep:old', 100.0)
+            """,
+            (ws_hash, str(repo)),
+        )
+        r_conn.execute("DELETE FROM meta WHERE key = 'schema_v12'")
+        r_conn.commit()
+    finally:
+        r_conn.close()
+
+    # Opening DB triggers schema_v12 migration and normalizes mixed-case 'Sweep:old' -> ''
+    r_conn, _, _ = store._open_repo_db(repo)
+    try:
+        v12_row = r_conn.execute("SELECT value FROM meta WHERE key = 'schema_v12'").fetchone()
+        migrated_scope = r_conn.execute(
+            "SELECT session_scope, status FROM repo_sweep_tickets ORDER BY id DESC LIMIT 1"
+        ).fetchone()
+    finally:
+        r_conn.close()
+    assert v12_row == ("1",)
+    assert migrated_scope == ("", "ACTIVE")
+
+    # 2. Directly test resolve with mixed-case 'Sweep:old' (already on schema_v12 so migration is skipped)
+    r_conn, _, _ = store._open_repo_db(repo)
+    try:
+        r_conn.execute("UPDATE repo_sweep_tickets SET session_scope = 'Sweep:old' WHERE status = 'ACTIVE'")
+        r_conn.commit()
+    finally:
+        r_conn.close()
+
+    res_mixed = store.manage_ticket(
+        repo_path=repo,
+        action="resolve",
+        model_id="gemma4:e4b",
+        session_id="sweep:1",
+        reason="Close mixed-case legacy scope",
+    )
+    assert res_mixed["resolved_ticket_id"] is not None
+    assert res_mixed["active_ticket"] is None
+
+    # 3. Verify resolve under sweep:1 does NOT close an active lowercase 'sweep:other' ticket
+    r_conn, _, _ = store._open_repo_db(repo)
+    try:
+        r_conn.execute(
+            """
+            INSERT INTO repo_sweep_tickets(
+                ws_hash, repo_root, owner_model, status, supersedes_id, spec_text,
+                superseded_reason, git_diff_stat, session_scope, created_at
+            ) VALUES (?, ?, 'gemma4:e4b', 'ACTIVE', NULL, 'root_cause: Other sweep', '', '', 'sweep:other', 200.0)
+            """,
+            (ws_hash, str(repo)),
+        )
+        r_conn.commit()
+    finally:
+        r_conn.close()
+
+    res_other = store.manage_ticket(
+        repo_path=repo,
+        action="resolve",
+        model_id="gemma4:e4b",
+        session_id="sweep:1",
+        reason="Should not close sweep:other",
+    )
+    assert res_other["resolved_ticket_id"] is None
+    r_conn, _, _ = store._open_repo_db(repo)
+    try:
+        other_row = r_conn.execute(
+            "SELECT session_scope, status FROM repo_sweep_tickets WHERE session_scope = 'sweep:other'"
+        ).fetchone()
+    finally:
+        r_conn.close()
+    assert other_row == ("sweep:other", "ACTIVE")
+
+
+def test_r06_l2_3_git_root_trailing_space_enforces_cb13_byte_wipe(tmp_path: Path) -> None:
+    store = SymWALStore(tmp_path / "r06_l2_3_store")
+    ws = tmp_path / "repo "
+    _init_repo(ws)
+
+    wide_py = ws / "pkg" / "wide.py"
+    orig_src = f'blob = "{"z" * 5000}"\n'
+    assert len(orig_src.encode("utf-8")) == 5010
+    wide_py.write_text(orig_src, encoding="utf-8")
+    subprocess.run(["git", "add", "pkg/wide.py"], cwd=ws, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "add wide.py"], cwd=ws, check=True)
+
+    # Shrink working copy below 4000 bytes (3505 bytes) so only git HEAD baseline (5010 bytes) catches the byte wipe
+    shrunk_src = f'blob = "{"z" * 3495}"\n'
+    assert len(shrunk_src.encode("utf-8")) == 3505
+    wide_py.write_text(shrunk_src, encoding="utf-8")
+
+    with pytest.raises(ValueError, match="WipedModuleError"):
+        store.replace_span(
+            repo_path=str(ws / "pkg"),
+            target_span="wide.py:1-1",
+            new_code="x = 1",
+            model_id="gemma4:e4b",
+            session_id="r06-l2-3",
+        )
+    assert wide_py.read_text(encoding="utf-8") == shrunk_src
