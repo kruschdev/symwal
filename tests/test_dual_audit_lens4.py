@@ -1047,21 +1047,640 @@ def test_jit_playbook_registration_order_and_sqlite_tx_closed_before_subprocs(
     init_out = json.loads(proc.stdout)
     assert init_out["ok"] is True
 
-    # Verify SQLite conn.in_transaction is False whenever import-probe or pytest subprocesses run
+    # Verify SQLite conn.in_transaction is False whenever git, import-probe, or pytest subprocesses run
     hl = _load_symwal()
     (ws / "pkg" / "app.py").write_text("def compute(x: int) -> int:\n    return x + 1\n# ok\n", encoding="utf-8")
     conn, _ = hl.open_db(ws)
     real_run = subprocess.run
-    observed_tx_states: list[bool] = []
+    observed_py_tx_states: list[bool] = []
+    observed_git_tx_states: list[bool] = []
 
     def _spy_run(cmd, *a, **kw):
-        if isinstance(cmd, list) and cmd and cmd[0] == sys.executable:
-            observed_tx_states.append(conn.in_transaction)
+        if isinstance(cmd, list) and cmd:
+            if cmd[0] == sys.executable:
+                observed_py_tx_states.append(conn.in_transaction)
+            elif cmd[0] == "git":
+                observed_git_tx_states.append(conn.in_transaction)
         return real_run(cmd, *a, **kw)
 
     monkeypatch.setattr(subprocess, "run", _spy_run)
     with contextlib.closing(conn):
         rep = hl.run_compound_audit(conn, ws, pytest_targets=["tests/test_app.py"])
     assert rep["ok"] is True
-    assert observed_tx_states, "expected python/pytest subprocess calls"
-    assert all(st is False for st in observed_tx_states), f"open SQLite tx during subprocess: {observed_tx_states}"
+    assert observed_py_tx_states, "expected python/pytest subprocess calls"
+    assert observed_git_tx_states, "expected git subprocess calls"
+    assert all(st is False for st in observed_py_tx_states), f"open SQLite tx during python subprocess: {observed_py_tx_states}"
+    assert all(st is False for st in observed_git_tx_states), f"open SQLite tx during git subprocess: {observed_git_tx_states}"
+
+
+# ===========================================================================
+# Dual-Audit R02 Lens 4 P0/P1 Regression Tests
+# ===========================================================================
+
+
+def test_r02_pass64_ast_dump_recursion_error_guarded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    hl = _load_symwal()
+    ws = _setup_workspace(
+        tmp_path,
+        monkeypatch,
+        "repo_r02_ast_dump_rec",
+        {
+            "pkg/__init__.py": "",
+            "pkg/app.py": (
+                "import inspect\n"
+                "import typing\n"
+                "GUARD = 1\n"
+                "def check(v, flag):\n"
+                "    if flag:\n"
+                "        return v == GUARD\n"
+                "    else:\n"
+                "        return False\n"
+                "def validate(v: str):\n"
+                "    return v\n"
+                "def is_call(obj):\n"
+                "    if inspect.isclass(obj):\n"
+                "        return False\n"
+                "    return inspect.iscoroutinefunction(obj)\n"
+            ),
+        },
+    )
+    (ws / "pkg" / "app.py").write_text(
+        "import inspect\n"
+        "import typing\n"
+        "GUARD = 1\n"
+        "def check(v, flag):\n"
+        "    if flag:\n"
+        "        return v == 2 or v == 3\n"
+        "    else:\n"
+        "        return v == 3\n"
+        "def validate(v: str):\n"
+        "    if '\\n' in v:\n"
+        "        raise ValueError('bad')\n"
+        "    return v\n"
+        "def is_call(obj):\n"
+        "    if inspect.isclass(obj):\n"
+        "        return False\n"
+        "    fn = getattr(obj, '__call__', None)\n"
+        "    return inspect.iscoroutinefunction(fn)\n"
+        "def check_alias(x):\n"
+        "    return isinstance(x, typing.TypeAliasType)\n",
+        encoding="utf-8",
+    )
+
+    def _boom_dump(*_a, **_kw):
+        raise RecursionError("simulated deep AST dump")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(ast, "dump", _boom_dump)
+        conn, _ = hl.open_db(ws)
+        with contextlib.closing(conn):
+            rep = hl.run_compound_audit(conn, ws)
+
+    assert rep["ok"] is True, rep
+    diags = rep.get("ast_diagnostics") or []
+    assert any("RecursionError during ast.dump" in d.get("error", "") for d in diags), diags
+    diag_checks = {d.get("check") for d in diags}
+    assert {"pass64_fn_diff", "cr_validator", "identical_ifelse", "typing_backport", "isclass_guard"} <= diag_checks, diag_checks
+
+
+def test_r02_adk_exec_scratch_cleanup_preserves_tracked_siblings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    hl = _load_symwal()
+    ws = _setup_workspace(
+        tmp_path,
+        monkeypatch,
+        "repo_r02_adk_tracked",
+        {
+            "pkg/__init__.py": "",
+            "pkg/app.py": "X = 1\n",
+            ".adk_exec_keep/tracked.py": "TRACKED = True\n",
+        },
+    )
+    (ws / "pkg" / "app.py").write_text("X = 2\n", encoding="utf-8")
+    # Untracked scratch sibling inside a `.adk_exec_*` dir that ALSO contains a tracked file
+    (ws / ".adk_exec_keep" / "sub").mkdir(parents=True)
+    (ws / ".adk_exec_keep" / "sub" / "runner.py").write_text("print(1)\n", encoding="utf-8")
+    # Purely untracked `.adk_exec_*` dir with nested scratch file
+    (ws / ".adk_exec_ephemeral" / "nested").mkdir(parents=True)
+    (ws / ".adk_exec_ephemeral" / "nested" / "tmp.py").write_text("print(2)\n", encoding="utf-8")
+
+    conn, _ = hl.open_db(ws)
+    with contextlib.closing(conn):
+        rep = hl.run_compound_audit(conn, ws, clean_scratch=True)
+
+    assert rep["ok"] is True, rep
+    assert (ws / ".adk_exec_keep" / "tracked.py").read_text(encoding="utf-8") == "TRACKED = True\n"
+    assert not (ws / ".adk_exec_keep" / "sub" / "runner.py").exists()
+    assert not (ws / ".adk_exec_keep" / "sub").exists()
+    assert (ws / ".adk_exec_keep").is_dir()
+    assert not (ws / ".adk_exec_ephemeral").exists()
+
+
+def test_r02_strict_recovery_guard_in_replace_span_and_audit_branches(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    hl = _load_symwal()
+    ws = _setup_workspace(
+        tmp_path,
+        monkeypatch,
+        "repo_r02_recovery_strict",
+        {
+            "pkg/__init__.py": "",
+            "pkg/app.py": "KEEP = 0\nX = 1\nY = 2\nZ = 3\nW = 4\nTAIL = 5\n",
+        },
+    )
+    dirty_adj = "KEEP = 200\nX = (\nY = 2\nZ = 3\nW = 4\nTAIL = 5\n"
+    (ws / "pkg" / "app.py").write_text(dirty_adj, encoding="utf-8")
+
+    # 1. replace_span near AND far from `X = (` MUST refuse recovery rather than clobbering `KEEP = 200`!
+    for spec, repl in (
+        ("pkg/app.py:2-2", "X = ("),
+        ("pkg/app.py:1-2", "KEEP = 200\nX = ("),
+        ("pkg/app.py:6-6", "TAIL = 99"),
+    ):
+        hl.main(["--", "replace_span", spec, repl])
+        res = json.loads(capsys.readouterr().out)
+        assert res["ok"] is False
+        assert "RECOVERY_REFUSED" in res["error"], (spec, res)
+        assert (ws / "pkg" / "app.py").read_text(encoding="utf-8") == dirty_adj
+
+    # 2. Audit BUG-SW-182b (2nd identical broken diff) MUST refuse recovery when `KEEP = 200` differs from baseline!
+    hl.main(["--", "audit"])
+    _ = capsys.readouterr().out
+    hl.main(["--", "audit"])
+    aud_same = json.loads(capsys.readouterr().out)
+    assert aud_same["ok"] is False
+    assert "RECOVERY_REFUSED" in aud_same["syntax_errors"].get("pkg/app.py", ""), aud_same
+    assert (ws / "pkg" / "app.py").read_text(encoding="utf-8") == dirty_adj
+
+    # 3. Audit BUG-SW-210 (2nd consecutive SyntaxError with changed diff) MUST also refuse recovery!
+    dirty_adj_2 = "KEEP = 200\nX = [\nY = 2\nZ = 3\nW = 4\nTAIL = 5\n"
+    (ws / "pkg" / "app.py").write_text(dirty_adj_2, encoding="utf-8")
+    hl.main(["--", "audit"])
+    aud_diff2 = json.loads(capsys.readouterr().out)
+    assert aud_diff2["ok"] is False
+    assert "RECOVERY_REFUSED" in aud_diff2["syntax_errors"].get("pkg/app.py", ""), aud_diff2
+    assert (ws / "pkg" / "app.py").read_text(encoding="utf-8") == dirty_adj_2
+
+
+def test_r02_import_baseline_swap_symlink_mode_and_incomplete_baseline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    hl = _load_symwal()
+    ws = _setup_workspace(
+        tmp_path,
+        monkeypatch,
+        "repo_r02_imp_swap",
+        {
+            "pkg/__init__.py": "",
+            "pkg/target.py": "HELPER = 1\n",
+            "pkg/cfg.json": '{"ok": true}\n',
+            "pkg/app.py": (
+                "import json\n"
+                "from pathlib import Path\n"
+                "from pkg.target import HELPER\n"
+                "DATA = json.loads((Path(__file__).parent / 'cfg.json').read_text())\n"
+                "raise RuntimeError('preexisting_framework_guard')\n"
+            ),
+        },
+    )
+    # Create a tracked executable script and a tracked symlink, commit & move baseline tag
+    exec_p = ws / "pkg" / "tool.py"
+    exec_p.write_text("RUN = 1\n", encoding="utf-8")
+    os.chmod(exec_p, 0o755)
+    link_p = ws / "pkg" / "alias.py"
+    link_p.symlink_to("target.py")
+    subprocess.run(["git", "add", "-A"], cwd=ws, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "add exec and symlink"], cwd=ws, check=True)
+    subprocess.run(["git", "tag", "-f", "_swegemma_baseline"], cwd=ws, check=True)
+
+    # 1. Pre-existing RuntimeError at baseline + modified executable + symlink preserved across import swap!
+    (ws / "pkg" / "app.py").write_text(
+        "import json\n"
+        "from pathlib import Path\n"
+        "from pkg.target import HELPER\n"
+        "DATA = json.loads((Path(__file__).parent / 'cfg.json').read_text())\n"
+        "EXTRA = 2\n"
+        "raise RuntimeError('preexisting_framework_guard')\n",
+        encoding="utf-8",
+    )
+    exec_p.write_text("RUN = 2\n", encoding="utf-8")
+    os.chmod(exec_p, 0o755)
+    link_p.unlink()
+    link_p.symlink_to("tool.py")
+
+    conn, _ = hl.open_db(ws)
+    with contextlib.closing(conn):
+        rep_ok = hl.run_compound_audit(conn, ws)
+    assert rep_ok["ok"] is True, rep_ok
+    assert link_p.is_symlink() and os.readlink(link_p) == "tool.py"
+    assert (exec_p.stat().st_mode & 0o777) == 0o755
+    assert exec_p.read_text(encoding="utf-8") == "RUN = 2\n"
+
+    # 2. If non-Python tracked file `pkg/cfg.json` is ALSO modified, baseline is incomplete -> import error NOT suppressed!
+    (ws / "pkg" / "cfg.json").write_text('{"ok": false}\n', encoding="utf-8")
+    conn2, _ = hl.open_db(ws)
+    with contextlib.closing(conn2):
+        rep_nonpy = hl.run_compound_audit(conn2, ws)
+    assert rep_nonpy["ok"] is False
+    assert "pkg/app.py" in rep_nonpy["syntax_errors"]
+
+    # 3. Restore cfg.json, delete tracked `pkg/target.py` -> baseline is incomplete -> import error NOT suppressed!
+    (ws / "pkg" / "cfg.json").write_text('{"ok": true}\n', encoding="utf-8")
+    (ws / "pkg" / "target.py").unlink()
+    conn3, _ = hl.open_db(ws)
+    with contextlib.closing(conn3):
+        rep_del = hl.run_compound_audit(conn3, ws)
+    assert rep_del["ok"] is False
+    assert "pkg/app.py" in rep_del["syntax_errors"]
+
+
+def test_r02_sqlite_safe_text_and_surrogate_escaped_posix_filename(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    hl = _load_symwal()
+    # Unit checks for _sqlite_safe_text
+    assert hl._sqlite_safe_text("pkg/café.py") == "pkg/café.py"
+    surr_a = os.fsdecode(b"pkg/bad_\xff.py")
+    surr_b = os.fsdecode(b"pkg/bad_\xfe.py")
+    safe_a = hl._sqlite_safe_text(surr_a)
+    safe_b = hl._sqlite_safe_text(surr_b)
+    assert safe_a != safe_b
+    safe_a.encode("utf-8")  # strictly UTF-8 encodable for SQLite
+    assert safe_a == hl._sqlite_safe_text(surr_a)  # deterministic
+
+    # End-to-end audit with a non-UTF-8 POSIX filename
+    ws = _setup_workspace(
+        tmp_path,
+        monkeypatch,
+        "repo_r02_surr_path",
+        {"pkg/__init__.py": "", "pkg/clean.py": "OK = 1\n"},
+    )
+    raw_surr_path = ws / "pkg" / os.fsdecode(b"mod_\xff.py")
+    try:
+        raw_surr_path.write_bytes(b"VAL = 1\n")
+    except OSError:
+        pytest.skip("Filesystem does not permit non-UTF-8 filenames")
+    subprocess.run(["git", "add", "-A"], cwd=ws, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "add non-utf8 file"], cwd=ws, check=True)
+    subprocess.run(["git", "tag", "-f", "_swegemma_baseline"], cwd=ws, check=True)
+
+    # Stub ensure_indexed so this test focuses purely on Lens 4 SQLite/JSON surrogate safety
+    monkeypatch.setattr(hl, "ensure_indexed", lambda *_a, **_kw: (0, 0))
+
+    # 1. Valid edit writes last_good_py & attempts row cleanly
+    raw_surr_path.write_bytes(b"VAL = 2\n")
+    conn, _ = hl.open_db(ws)
+    with contextlib.closing(conn):
+        rep_ok = hl.run_compound_audit(conn, ws)
+        assert rep_ok["ok"] is True, rep_ok
+        json.dumps(rep_ok).encode("utf-8")
+        # 2. Broken syntax writes syn_streak:* and diagnostic keys cleanly without UnicodeEncodeError
+        raw_surr_path.write_bytes(b"def broken(:\n")
+        rep_bad = hl.run_compound_audit(conn, ws)
+        assert rep_bad["ok"] is False
+        json.dumps(rep_bad).encode("utf-8")
+        surr_rel = "pkg/" + os.fsdecode(b"mod_\xff.py")
+        assert hl._sqlite_safe_text(surr_rel) in rep_bad["syntax_errors"]
+
+
+def test_r02_git_errors_vs_absence_and_compiled_encoded_bytes_in_editors(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    hl = _load_symwal()
+    latin1_bytes = b"# -*- coding: latin-1 -*-\nLABEL = 'caf\xe9'\nVAL = 1\n"
+    ws = _setup_workspace(
+        tmp_path,
+        monkeypatch,
+        "repo_r02_git_and_enc",
+        {"pkg/__init__.py": "", "pkg/latin.py": latin1_bytes, "pkg/app.py": "A = 1\n"},
+    )
+
+    # 1. Removing `# -*- coding: latin-1 -*-` via replace_span / edit_file / write_file MUST fail BEFORE disk write!
+    for cmd in (
+        ["--", "replace_span", "pkg/latin.py:1-1", "# no coding cookie"],
+        ["--", "edit_file", "pkg/latin.py", "# -*- coding: latin-1 -*-", "# no coding cookie"],
+        ["--", "write_file", "pkg/latin.py", "LABEL = 'café'\nVAL = 1\n"],
+    ):
+        hl.main(cmd)
+        err_out = json.loads(capsys.readouterr().out)
+        assert err_out["ok"] is False, (cmd, err_out)
+        assert "SyntaxError" in err_out["error"], (cmd, err_out)
+        assert (ws / "pkg" / "latin.py").read_bytes() == latin1_bytes
+
+    # 2. Timeout / execution error on `git cat-file -e` or `git show` MUST record git_errors & block READY_TO_SUBMIT!
+    (ws / "pkg" / "app.py").write_text("A = 2\n", encoding="utf-8")
+    (ws / "pkg" / "staged_new.py").write_text("B = 1\n", encoding="utf-8")
+    subprocess.run(["git", "add", "pkg/staged_new.py"], cwd=ws, check=True)
+
+    real_git_run = hl._git_run
+
+    def _fail_git_reads(args, cwd, *, text=True, timeout=15.0):
+        if args and args[0] in ("cat-file", "show"):
+            return hl._GitResult(
+                returncode=-1,
+                stdout="" if text else b"",
+                stderr="git timed out" if text else b"git timed out",
+                timed_out=True,
+                failed=True,
+            )
+        return real_git_run(args, cwd, text=text, timeout=timeout)
+
+    monkeypatch.setattr(hl, "_git_run", _fail_git_reads)
+    conn, _ = hl.open_db(ws)
+    with contextlib.closing(conn):
+        rep_err = hl.run_compound_audit(conn, ws)
+    assert rep_err["ok"] is False
+    assert rep_err["verdict"] == "ACTION_REQUIRED"
+    assert rep_err.get("git_errors"), rep_err
+    assert any("cat-file" in e for e in rep_err["git_errors"])
+    assert any("git show" in e for e in rep_err["git_errors"])
+
+
+def test_r02_renames_parametrized_nodes_inconclusive_cb10_and_mixed_django(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    hl = _load_symwal()
+
+    # 1. Non-protected staged rename records orig_rel as deleted (baseline incomplete) & new dest as new source
+    ws_ren = _setup_workspace(
+        tmp_path,
+        monkeypatch,
+        "repo_r02_renames",
+        {
+            "pkg/__init__.py": "",
+            "pkg/old.py": "V = 1\n",
+            "tests/test_old.py": "from pkg.old import V\ndef test_v():\n    assert V == 1\n",
+        },
+    )
+    subprocess.run(["git", "mv", "pkg/old.py", "pkg/new.py"], cwd=ws_ren, check=True)
+    conn_r, _ = hl.open_db(ws_ren)
+    with contextlib.closing(conn_r):
+        rep_ren = hl.run_compound_audit(conn_r, ws_ren, pytest_targets=["tests/test_old.py"])
+    assert "pkg/new.py" in rep_ren["new_source_files_preserved"]
+    assert rep_ren["ok"] is False
+    assert not rep_ren["pytest_result"].get("zero_regressions_vs_baseline")
+
+    # 2. Committed rename of a protected test file above `_swegemma_baseline` catches source endpoint!
+    subprocess.run(["git", "reset", "--hard", "_swegemma_baseline"], cwd=ws_ren, check=True)
+    subprocess.run(["git", "mv", "tests/test_old.py", "pkg/sneaky.py"], cwd=ws_ren, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "committed protected rename"], cwd=ws_ren, check=True)
+    conn_r2, _ = hl.open_db(ws_ren)
+    with contextlib.closing(conn_r2):
+        rep_cren = hl.run_compound_audit(conn_r2, ws_ren)
+    assert rep_cren["ok"] is False
+    assert "tests/test_old.py" in rep_cren["protected_test_or_config_edits_MUST_REVERT"]
+
+    # 3. Parametrized node IDs with spaces and ` - ` are NOT truncated, AND inconclusive baseline != confirmed regression
+    ws_p = _setup_workspace(
+        tmp_path,
+        monkeypatch,
+        "repo_r02_param_inconc",
+        {
+            "pkg/__init__.py": "",
+            "pkg/calc.py": "VAL = 1\n",
+            "tests/test_p.py": (
+                "import pytest\n"
+                "from pkg.calc import VAL\n"
+                "@pytest.mark.parametrize('lbl', ['a b - c'])\n"
+                "def test_param(lbl):\n"
+                "    assert VAL == 1 and lbl == 'a b - c'\n"
+            ),
+        },
+    )
+    (ws_p / "pkg" / "calc.py").write_text("VAL = 99\n", encoding="utf-8")
+
+    # 3a. Inconclusive baseline run: sets baseline_inconclusive=True, confirmed_baseline_regression=False, never claims zero_regressions
+    with monkeypatch.context() as mp:
+        mp.setattr(hl, "_find_baseline_regression_nodes_detailed", lambda *_a, **_kw: ([], True))
+        conn_p, _ = hl.open_db(ws_p)
+        with contextlib.closing(conn_p):
+            rep_inc = hl.run_compound_audit(conn_p, ws_p, pytest_targets=["tests/test_p.py"])
+        pt_inc = rep_inc["pytest_result"]
+        assert pt_inc["passed"] is False
+        assert pt_inc["failing_nodes"] == ["tests/test_p.py::test_param[a b - c]"]
+        assert pt_inc.get("baseline_inconclusive") is True
+        assert pt_inc.get("confirmed_baseline_regression") is False
+        assert not pt_inc.get("zero_regressions_vs_baseline")
+        assert not pt_inc.get("ignored_preexisting_baseline_failure")
+
+        # CB-10: Late wallclock (>=228s) STILL unlocks when confirmed_baseline_regression is False (inconclusive)
+        conn_p2, _ = hl.open_db(ws_p)
+        with contextlib.closing(conn_p2):
+            conn_p2.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('task_started_at', ?)", (str(time.time() - 240.0),))
+            conn_p2.commit()
+        hl.main(["--", "audit", "tests/test_p.py"])
+        late_inc = json.loads(capsys.readouterr().out)
+        assert late_inc["ok"] is True
+        assert late_inc.get("late_wallclock_clean_ast_gate") is True
+
+    # 3b. Branch 2 (no parsed fail_nodes) confirmed regression via _did_pytest_pass_at_baseline_detailed == 'passed' MUST block CB-10!
+    real_sub_p = subprocess.run
+
+    def _fail_without_node_lines(cmd, *a, **kw):
+        if isinstance(cmd, list) and "-m" in cmd and "pytest" in cmd:
+            return subprocess.CompletedProcess(cmd, 1, "1 failed in 0.01s\n", "")
+        return real_sub_p(cmd, *a, **kw)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(subprocess, "run", _fail_without_node_lines)
+        mp.setattr(hl, "_did_pytest_pass_at_baseline_detailed", lambda *_a, **_kw: "passed")
+        hl.main(["--", "audit", "tests/test_p.py"])
+        late_br2 = json.loads(capsys.readouterr().out)
+    assert late_br2["ok"] is False
+    assert late_br2["pytest_result"]["confirmed_baseline_regression"] is True
+    assert not late_br2.get("late_wallclock_clean_ast_gate")
+
+    # 4. Mixed Django + plain pytest: pre-existing plain pytest failure MUST NOT mask Django failure,
+    #    and missing pytest fallback MUST NOT discard plain targets!
+    ws_dj = _setup_workspace(
+        tmp_path,
+        monkeypatch,
+        "repo_r02_django_mix_acc",
+        {
+            "pkg/__init__.py": "",
+            "pkg/app.py": "V = 1\n",
+            "tests/runtests.py": "import os, sys\nsys.exit(int(os.environ.get('SYMWAL_TEST_DJ_RC', '1')))\n",
+            "tests/app1/tests.py": "def test_dj():\n    assert False\n",
+            "tests/test_plain.py": (
+                "import unittest\n"
+                "class T(unittest.TestCase):\n"
+                "    def test_preexisting(self):\n"
+                "        self.assertEqual(1, 2)\n"
+            ),
+        },
+    )
+    (ws_dj / "pkg" / "app.py").write_text("V = 2\n", encoding="utf-8")
+    conn_dj, _ = hl.open_db(ws_dj)
+    with contextlib.closing(conn_dj):
+        # Run twice so plain pre-existing failure hits seen_same_diff_nonreg (would set unrelated_preexisting_err on plain)
+        hl.run_compound_audit(conn_dj, ws_dj, pytest_targets=["tests/app1/tests.py", "tests/test_plain.py"], clean_scratch=False)
+        rep_dj = hl.run_compound_audit(conn_dj, ws_dj, pytest_targets=["tests/app1/tests.py", "tests/test_plain.py"], clean_scratch=False)
+    assert rep_dj["ok"] is False
+    pt_dj = rep_dj["pytest_result"]
+    assert pt_dj["passed"] is False
+    assert pt_dj["runner_outcomes"]["django"]["passed"] is False
+    assert not pt_dj.get("ignored_preexisting_baseline_failure")
+
+    # Now make Django pass (rc=0) and simulate missing pytest -> plain unittest fallback MUST still run & fail!
+    real_sub_run = subprocess.run
+
+    def _no_pytest_run(cmd, *a, **kw):
+        if isinstance(cmd, list) and "-m" in cmd and "pytest" in cmd:
+            return subprocess.CompletedProcess(cmd, 1, "", "No module named pytest\n")
+        return real_sub_run(cmd, *a, **kw)
+
+    with monkeypatch.context() as mp:
+        mp.setenv("SYMWAL_TEST_DJ_RC", "0")
+        mp.setattr(subprocess, "run", _no_pytest_run)
+        conn_dj2, _ = hl.open_db(ws_dj)
+        with contextlib.closing(conn_dj2):
+            rep_dj_fb = hl.run_compound_audit(conn_dj2, ws_dj, pytest_targets=["tests/app1/tests.py", "tests/test_plain.py"], clean_scratch=False)
+    assert rep_dj_fb["ok"] is False
+    assert rep_dj_fb["pytest_result"]["runner_outcomes"]["django"]["passed"] is True
+    assert rep_dj_fb["pytest_result"]["runner_outcomes"]["pytest"]["passed"] is False
+
+
+def test_r02_ack_snapshot_lastrowid_verify_raw_payload_and_ast_target_module(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    hl = _load_symwal()
+    ws = _setup_workspace(
+        tmp_path,
+        monkeypatch,
+        "repo_r02_cli_and_ast",
+        {
+            "pkg/__init__.py": "",
+            "pkg/a.py": "VALUE = 1\nKEEP = 2\n",
+            "pkg/b.py": "VALUE = 10\n",
+            "pkg/z.py": (
+                "from pkg.b import VALUE\n"
+                "from .b import VALUE as B_VAL\n"
+                "import pkg.b as a\n"
+                "RES = VALUE + B_VAL + a.VALUE\n"
+            ),
+            "pkg/exp.py": 'HTML = "<html>old</html>"\n',
+            "pkg/kv.py": "query=old\n",
+            "tests/test_exp.py": (
+                "from pkg.exp import HTML\n"
+                "def test_ack_snapshot():\n"
+                "    assert HTML == '<html>old</html>'\n"
+                "def test_slow():\n"
+                "    assert True\n"
+            ),
+        },
+    )
+
+    # 1. Target-module AST matching: deleting VALUE in pkg/a.py MUST NOT match `from pkg.b import VALUE` / `.b` / `import pkg.b as a`!
+    assert hl._find_ast_referenced_deleted_exports(ws, "pkg/a.py", ["VALUE"]) == []
+    # Adding a genuine relative or aliased import of pkg.a DOES match!
+    (ws / "pkg" / "z.py").write_text("from . import a as mod_a\nRES = mod_a.VALUE\n", encoding="utf-8")
+    assert hl._find_ast_referenced_deleted_exports(ws, "pkg/a.py", ["VALUE"]) == ["VALUE"]
+    (ws / "pkg" / "z.py").write_text("from .a import VALUE\nRES = VALUE\n", encoding="utf-8")
+    assert hl._find_ast_referenced_deleted_exports(ws, "pkg/a.py", ["VALUE"]) == ["VALUE"]
+    # Restore pkg/z.py clean
+    subprocess.run(["git", "checkout", "--", "pkg/z.py"], cwd=ws, check=True)
+
+    # 2. `-k ack_snapshot` MUST NOT trigger `--ack-snapshot`!
+    (ws / "pkg" / "exp.py").write_text('HTML = "<html>new</html>"\n', encoding="utf-8")
+    hl.main(["--", "audit", "tests/test_exp.py", "-k", "ack_snapshot"])
+    no_ack = json.loads(capsys.readouterr().out)
+    assert no_ack["ok"] is False, no_ack
+    assert not no_ack.get("pytest_result", {}).get("acknowledged_pre_pr_snapshot_drift")
+
+    # 3. `attempt_row_id` (lastrowid) updates ONLY our own row even if a concurrent row is inserted before UPDATE!
+    orig_audit_fn = hl.run_compound_audit
+
+    def _audit_with_concurrent_row(conn, *a, **kw):
+        res = orig_audit_fn(conn, *a, **kw)
+        conn.execute(
+            "INSERT INTO attempts(target, outcome, note, created_at) VALUES (?, ?, ?, ?)",
+            ("other_worker", "ACTION_REQUIRED", "concurrent", time.time()),
+        )
+        conn.commit()
+        return res
+
+    with monkeypatch.context() as mp:
+        mp.setattr(hl, "run_compound_audit", _audit_with_concurrent_row)
+        hl.main(["--", "audit", "tests/test_exp.py", "--ack-snapshot"])
+        acked = json.loads(capsys.readouterr().out)
+    assert acked["ok"] is True
+
+    conn_a, _ = hl.open_db(ws)
+    with contextlib.closing(conn_a):
+        rows = conn_a.execute("SELECT target, outcome FROM attempts ORDER BY id DESC LIMIT 2").fetchall()
+    # Most recent row is concurrent worker (MUST stay ACTION_REQUIRED); our earlier row is READY_TO_SUBMIT!
+    assert rows[0] == ("other_worker", "ACTION_REQUIRED"), rows
+    assert rows[1][1] == "READY_TO_SUBMIT", rows
+
+    # 4. `verify` flag-first `-k slow tests/test_exp.py`, pre-ticket cap preservation on invalid calls, & post_edit_verified invalidation
+    hl.main(["--", "verify", "-k", "slow", "tests/test_exp.py"])
+    v_kf = json.loads(capsys.readouterr().out)
+    assert v_kf["ok"] is True, v_kf
+    assert v_kf["mode"] == "pytest"
+    conn_v, _ = hl.open_db(ws)
+    with contextlib.closing(conn_v):
+        assert conn_v.execute("SELECT value FROM meta WHERE key='post_edit_verified'").fetchone() is not None
+
+    # Rejected verify (empty / invalid syntax / escaped path) MUST clear post_edit_verified!
+    hl.main(["--", "verify", "def broken(:"])
+    v_bad = json.loads(capsys.readouterr().out)
+    assert v_bad["ok"] is False
+    conn_v2, _ = hl.open_db(ws)
+    with contextlib.closing(conn_v2):
+        assert conn_v2.execute("SELECT value FROM meta WHERE key='post_edit_verified'").fetchone() is None
+
+    # Pre-ticket cap check on clean workspace (no edits): invalid verify MUST NOT increment `pre_verify_calls`!
+    ws_cap = _setup_workspace(
+        tmp_path,
+        monkeypatch,
+        "repo_r02_ver_cap",
+        {"pkg/__init__.py": "", "pkg/a.py": "X = 1\n", "tests/test_a.py": "def test_ok():\n    assert True\n"},
+    )
+    hl.main(["--", "verify"])
+    assert json.loads(capsys.readouterr().out)["ok"] is False
+    hl.main(["--", "verify", "def broken(:"])
+    assert json.loads(capsys.readouterr().out)["ok"] is False
+    conn_c, _ = hl.open_db(ws_cap)
+    with contextlib.closing(conn_c):
+        assert conn_c.execute("SELECT value FROM meta WHERE key='pre_verify_calls'").fetchone() is None
+    # Subsequent valid verify still runs (not skipped by cap)!
+    hl.main(["--", "verify", "-k", "ok", "tests/test_a.py"])
+    v_ok_cap = json.loads(capsys.readouterr().out)
+    assert v_ok_cap["ok"] is True and not v_ok_cap.get("skipped")
+
+    # 5. `--action` raw payload preservation for bare `key=` and `--impl` tokens!
+    monkeypatch.chdir(ws)
+    monkeypatch.setenv("TMPDIR", str(tmp_path / "tmp_repo_r02_cli_and_ast"))
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path / "tmp_repo_r02_cli_and_ast"))
+    (ws / "pkg" / "kv.py").write_text("query=1\naction=2\n# --impl\n", encoding="utf-8")
+
+    hl.main(["--action", "edit_file", "pkg/kv.py", "query=1", "action=10"])
+    ef_kv = json.loads(capsys.readouterr().out)
+    assert ef_kv["ok"] is True, ef_kv
+    assert (ws / "pkg" / "kv.py").read_text(encoding="utf-8") == "action=10\naction=2\n# --impl\n"
+
+    # Also test bare `--impl` token as raw payload in edit_file (on a text file)
+    (ws / "pkg" / "flags.txt").write_text("--impl\n", encoding="utf-8")
+    hl.main(["--action", "edit_file", "pkg/flags.txt", "--impl", "peek=done"])
+    ef_fl = json.loads(capsys.readouterr().out)
+    assert ef_fl["ok"] is True, ef_fl
+    assert (ws / "pkg" / "flags.txt").read_text(encoding="utf-8") == "peek=done\n"
+
+    hl.main(["--action", "replace_span", "pkg/kv.py:1-1", "note=99"])
+    sp_kv = json.loads(capsys.readouterr().out)
+    assert sp_kv["ok"] is True, sp_kv
+    assert (ws / "pkg" / "kv.py").read_text(encoding="utf-8") == "note=99\naction=2\n# --impl\n"
+
+    hl.main(["--action", "write_file", "pkg/kv_new.py", "query='x'\nreason='--impl'\n"])
+    wf_kv = json.loads(capsys.readouterr().out)
+    assert wf_kv["ok"] is True, wf_kv
+    assert (ws / "pkg" / "kv_new.py").read_text(encoding="utf-8") == "query='x'\nreason='--impl'\n"
+
+    hl.main(["--action", "verify", "query=1; action=2; assert query + action == 3"])
+    ver_kv = json.loads(capsys.readouterr().out)
+    assert ver_kv["ok"] is True, ver_kv
+    assert ver_kv["mode"] == "python_c"
