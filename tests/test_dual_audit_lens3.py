@@ -1943,3 +1943,196 @@ def test_r03_baseline_symlink_interrupt_mixed_outcomes_and_missing_pytest(
         pt_cache,
         clean_scratch=False,
     ) == ([], True)
+
+
+# ---------------------------------------------------------------------------
+# Dual-Audit R04 Lens 3 P1 regression tests (L3-1 .. L3-4)
+# ---------------------------------------------------------------------------
+
+
+def test_r04_l3_1_restore_worktree_snapshot_interrupt_restores_all_entries(
+    tmp_path: Path, monkeypatch
+) -> None:
+    ws = tmp_path / "repo_r04_l3_1"
+    (ws / "pkg").mkdir(parents=True)
+    _init_git_repo(ws)
+
+    (ws / "pkg" / "__init__.py").write_text("", encoding="utf-8")
+    (ws / "pkg" / "target.py").write_text("VAL = 1\n", encoding="utf-8")
+    (ws / "pkg" / "link_mod.py").write_text("BASE_LINK = 1\n", encoding="utf-8")
+    (ws / "pkg" / "reg_mod.py").write_text("REG = 1\n", encoding="utf-8")
+    _commit_all(ws)
+
+    # Uncommitted symlink + edited regular file
+    link_p = ws / "pkg" / "link_mod.py"
+    link_p.unlink()
+    link_p.symlink_to("target.py")
+    reg_p = ws / "pkg" / "reg_mod.py"
+    reg_p.write_text("REG = 999\n", encoding="utf-8")
+
+    ok, root_resolved, saved_entries, deleted_touched, swapped_state = (
+        baseline_mod._snapshot_and_swap_to_baseline(
+            ws, "_swegemma_baseline", ["pkg/link_mod.py", "pkg/reg_mod.py"], []
+        )
+    )
+    assert ok is True
+    assert not link_p.is_symlink()
+    assert reg_p.read_text(encoding="utf-8") == "REG = 1\n"
+
+    # Inject KeyboardInterrupt on the FIRST os.symlink call inside _restore_worktree_snapshot
+    orig_symlink = os.symlink
+    calls = 0
+
+    def _interrupt_first_symlink(src, dst, *args, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise KeyboardInterrupt("simulated ctrl-c during symlink restore")
+        return orig_symlink(src, dst, *args, **kwargs)
+
+    monkeypatch.setattr(os, "symlink", _interrupt_first_symlink)
+    with pytest.raises(KeyboardInterrupt):
+        baseline_mod._restore_worktree_snapshot(
+            root_resolved, saved_entries, deleted_touched, swapped_state
+        )
+
+    assert calls == 2
+    assert link_p.is_symlink()
+    assert os.readlink(link_p) == "target.py"
+    assert reg_p.read_text(encoding="utf-8") == "REG = 999\n"
+    assert not list((ws / "pkg").glob(".symwal_lnk_*"))
+
+
+def test_r04_l3_2_format_call_sites_subclass_ctor_and_override(tmp_path: Path) -> None:
+    ws = tmp_path / "repo_r04_l3_2"
+    (ws / "pkg").mkdir(parents=True)
+
+    base_tpl = (
+        "class A:\n"
+        '    TPL = "a {x}"\n\n'
+        "class B(A):\n"
+        "    pass\n\n"
+        "class Sub(A):\n"
+        '    TPL = "sub {x}"\n'
+        "    def render_sub(self):\n"
+        "        return self.TPL.format(x=1)\n\n"
+        "class C:\n"
+        '    TPL = "c {x}"\n'
+    )
+    cur_override_only = (
+        base_tpl.replace('TPL = "a {x}"', 'TPL = "a {x} {extra}"')
+        + "\ndef ok_callers():\n"
+        "    _ = Sub.TPL.format(x=1)\n"
+        "    _ = Sub().TPL.format(x=1)\n"
+        "    _ = C.TPL.format(x=1)\n"
+        "    return A.TPL.format(x=1, extra=2)\n"
+    )
+    (ws / "pkg" / "m.py").write_text(cur_override_only, encoding="utf-8")
+    assert (
+        contracts_mod._check_api_and_template_contracts(
+            base_tpl, cur_override_only, "pkg/m.py", repo_root=ws
+        )
+        == []
+    )
+
+    # Subclass B.TPL.format(x=1) inherits A.TPL -> catches missing `extra`
+    cur_sub_cls = cur_override_only + "\ndef bad_b():\n    return B.TPL.format(x=1)\n"
+    (ws / "pkg" / "m.py").write_text(cur_sub_cls, encoding="utf-8")
+    d_b = contracts_mod._check_api_and_template_contracts(
+        base_tpl, cur_sub_cls, "pkg/m.py", repo_root=ws
+    )
+    assert any("extra" in d and "KeyError" in d for d in d_b), d_b
+
+    # Constructor A().TPL.format(x=1), B().TPL.format(x=1), and mod.A().TPL.format(x=1) -> catch missing `extra`
+    for snippet in (
+        "def bad_ctor_a():\n    return A().TPL.format(x=1)\n",
+        "def bad_ctor_b():\n    return B().TPL.format(x=1)\n",
+        "def bad_ctor_mod(mod):\n    return mod.A().TPL.format(x=1)\n",
+    ):
+        cur_ctor = cur_override_only + "\n" + snippet
+        (ws / "pkg" / "m.py").write_text(cur_ctor, encoding="utf-8")
+        d_c = contracts_mod._check_api_and_template_contracts(
+            base_tpl, cur_ctor, "pkg/m.py", repo_root=ws
+        )
+        assert any("extra" in d and "KeyError" in d for d in d_c), (snippet, d_c)
+
+
+def test_r04_l3_3_format_semicolon_fspec_with_dropped_unrelated_braces() -> None:
+    # Removing an unrelated `{{report}}` must NOT reject valid `{when:%Y;%m}`
+    assert (
+        contracts_mod._check_api_and_template_contracts(
+            'FMT = "{{report}} {when:%Y;%m}"\n',
+            'FMT = "{when:%Y;%m}"\n',
+            "pkg/dt.py",
+        )
+        == []
+    )
+    # Removing wrapping `{{...}}` around `{dt:...}` while adding `; %H:%M` must return []
+    assert (
+        contracts_mod._check_api_and_template_contracts(
+            'DATE_FMT = "{{{dt:%Y-%m-%d}}}"\n',
+            'DATE_FMT = "{dt:%Y-%m-%d; %H:%M}"\n',
+            "pkg/dt.py",
+        )
+        == []
+    )
+    # Plain datetime format spec addition still returns []
+    assert (
+        contracts_mod._check_api_and_template_contracts(
+            'TPL = "{when:%Y}"\n',
+            'TPL = "{when:%Y;%m}"\n',
+            "pkg/dt.py",
+        )
+        == []
+    )
+    # Stripped CSS literal block `{{color: red;}}` -> `{color: red;}` is STILL flagged
+    d_css = contracts_mod._check_api_and_template_contracts(
+        'CSS = "body {{color: red;}} {title}"\n',
+        'CSS = "body {color: red;} {title}"\n',
+        "pkg/css.py",
+    )
+    assert any("unescaped" in d for d in d_css), d_css
+
+
+def test_r04_l3_4_overload_positional_and_keyword_calling_convention() -> None:
+    # 1. `(*args, **kwargs) -> (*, x=None)` drops positional calling convention for `ov(x: int)` -> flagged
+    base_kwonly = (
+        "from typing import overload\n"
+        "@overload\n"
+        "def f(x: int) -> int: ...\n"
+        "def f(*args, **kwargs):\n"
+        "    return 1\n"
+    )
+    cur_kwonly = base_kwonly.replace("def f(*args, **kwargs):", "def f(*, x=None):")
+    d_kwonly = contracts_mod._check_api_and_template_contracts(base_kwonly, cur_kwonly, "ov_kw.py")
+    assert any("@overload" in d and "x" in d for d in d_kwonly), d_kwonly
+
+    # 2. `(value=None, /, *args, **kw) -> (value=None, /, **kw)` still accepts both `f(1)` and `f(x=1)` -> []
+    base_posonly_opt = (
+        "from typing import overload\n"
+        "@overload\n"
+        "def f(x: int) -> int: ...\n"
+        "def f(value=None, /, *args, **kw):\n"
+        "    return 1\n"
+    )
+    cur_posonly_opt = base_posonly_opt.replace(
+        "def f(value=None, /, *args, **kw):", "def f(value=None, /, **kw):"
+    )
+    assert (
+        contracts_mod._check_api_and_template_contracts(
+            base_posonly_opt, cur_posonly_opt, "ov_po.py"
+        )
+        == []
+    )
+
+    # 3. `ov(x: int, /)` + `(*args, **kwargs) -> (**kwargs)` drops positional calling convention -> flagged
+    base_po_ov = (
+        "from typing import overload\n"
+        "@overload\n"
+        "def f(x: int, /) -> int: ...\n"
+        "def f(*args, **kwargs):\n"
+        "    return 1\n"
+    )
+    cur_po_ov = base_po_ov.replace("def f(*args, **kwargs):", "def f(**kwargs):")
+    d_po_ov = contracts_mod._check_api_and_template_contracts(base_po_ov, cur_po_ov, "ov_po2.py")
+    assert any("@overload" in d and "x" in d for d in d_po_ov), d_po_ov

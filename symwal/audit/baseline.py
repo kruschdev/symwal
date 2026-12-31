@@ -785,45 +785,61 @@ def _restore_worktree_snapshot(
 ) -> None:
     """Restore each swapped file independently while avoiding clobbering detectable concurrent external edits.
 
+    Defers `KeyboardInterrupt` until every swapped path has been restored/attempted, retrying an
+    interrupted entry once before re-raising the interrupt.
     Raises `OSError` if any swapped path failed to restore after attempting all remaining paths.
     """
     restore_errors: list[tuple[str, OSError]] = []
+    pending_interrupt: KeyboardInterrupt | None = None
+
+    def _restore_one(rel: str, swap_kind: str, expected_val: bytes | str | None) -> None:
+        p = _safe_contained_worktree_path(root_resolved, rel)
+        if p is None:
+            return
+        # Detect concurrent external edits made while baseline pytest ran
+        if swap_kind == "absent":
+            if p.exists() or p.is_symlink():
+                return
+        elif swap_kind == "bytes":
+            if expected_val is not None:
+                if p.is_symlink():
+                    return
+                if p.exists() and p.read_bytes() != expected_val:
+                    return
+        elif swap_kind == "symlink" and expected_val is not None:
+            if not p.is_symlink() and p.exists():
+                return
+            if p.is_symlink() and os.readlink(p) != expected_val:
+                return
+        if rel in deleted_touched:
+            if p.is_symlink() or p.exists():
+                p.unlink(missing_ok=True)
+            return
+        entry = saved_entries.get(rel)
+        if entry is None:
+            return
+        kind, payload, mode = entry
+        p.parent.mkdir(parents=True, exist_ok=True)
+        if kind == "symlink":
+            _atomic_replace_symlink(p, str(payload))
+        elif kind == "file":
+            assert isinstance(payload, bytes)
+            _atomic_write_bytes(p, payload, mode=mode)
+
     for rel, (swap_kind, expected_val) in swapped_state.items():
-        try:
-            p = _safe_contained_worktree_path(root_resolved, rel)
-            if p is None:
-                continue
-            # Detect concurrent external edits made while baseline pytest ran
-            if swap_kind == "absent":
-                if p.exists() or p.is_symlink():
-                    continue
-            elif swap_kind == "bytes":
-                if expected_val is not None:
-                    if p.is_symlink():
-                        continue
-                    if p.exists() and p.read_bytes() != expected_val:
-                        continue
-            elif swap_kind == "symlink" and expected_val is not None:
-                if not p.is_symlink() and p.exists():
-                    continue
-                if p.is_symlink() and os.readlink(p) != expected_val:
-                    continue
-            if rel in deleted_touched:
-                if p.is_symlink() or p.exists():
-                    p.unlink(missing_ok=True)
-                continue
-            entry = saved_entries.get(rel)
-            if entry is None:
-                continue
-            kind, payload, mode = entry
-            p.parent.mkdir(parents=True, exist_ok=True)
-            if kind == "symlink":
-                _atomic_replace_symlink(p, str(payload))
-            elif kind == "file":
-                assert isinstance(payload, bytes)
-                _atomic_write_bytes(p, payload, mode=mode)
-        except OSError as exc:
-            restore_errors.append((rel, exc))
+        for _attempt in range(2):
+            try:
+                _restore_one(rel, swap_kind, expected_val)
+                break
+            except OSError as exc:
+                restore_errors.append((rel, exc))
+                break
+            except KeyboardInterrupt as ki:
+                if pending_interrupt is None:
+                    pending_interrupt = ki
+
+    if pending_interrupt is not None:
+        raise pending_interrupt
     if restore_errors:
         details = "; ".join(f"{rel}: {exc}" for rel, exc in restore_errors)
         raise OSError(f"Failed to restore baseline worktree snapshot: {details}") from restore_errors[0][1]

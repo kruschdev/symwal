@@ -169,26 +169,30 @@ def _check_api_and_template_contracts(
         is_m: bool,
     ) -> tuple[set[str], set[str], set[str]]:
         ov_union: set[str] = set()
-        ov_posonly: set[str] = set()
-        ov_pos_or_kw: set[str] = set()
-        ov_kwonly: set[str] = set()
+        ov_profs: list[dict[str, Any]] = []
         for ov_fn in ovs:
             ov_prof = _param_profile(ov_fn, is_m)
-            ov_posonly.update(ov_prof["posonly"])
-            ov_pos_or_kw.update(ov_prof["pos_or_kw"])
-            ov_kwonly.update(ov_prof["all_kwonly"])
+            ov_profs.append(ov_prof)
             ov_union |= set(ov_prof["all_pos"]) | ov_prof["all_kwonly"]
         if impl is None:
             return ov_union, set(), set()
-        impl_explicit = _all_explicit_params(impl, is_m)
-        has_vararg = impl.args.vararg is not None
-        has_kwarg = impl.args.kwarg is not None
+        impl_prof = _param_profile(impl, is_m)
+        impl_all_pos = impl_prof["all_pos"]
+        impl_kw_capable = set(impl_prof["pos_or_kw"]) | set(impl_prof["all_kwonly"])
+        impl_explicit = set(impl_all_pos) | set(impl_prof["all_kwonly"])
+        has_vararg = bool(impl_prof["has_vararg"])
+        has_kwarg = bool(impl_prof["has_kwarg"])
+        impl_posonly_req_count = int(impl_prof["req_posonly_count"])
         uncovered: set[str] = set()
-        for p in ov_union - impl_explicit:
-            needs_pos = (p in ov_posonly) or (p in ov_pos_or_kw)
-            needs_kw = (p in ov_pos_or_kw) or (p in ov_kwonly)
-            if (needs_pos and not has_vararg) or (needs_kw and not has_kwarg):
-                uncovered.add(p)
+        for ov_prof in ov_profs:
+            for idx, p in enumerate(ov_prof["all_pos"]):
+                if not (has_vararg or idx < len(impl_all_pos)):
+                    uncovered.add(p)
+            for p in (*ov_prof["pos_or_kw"], *ov_prof["all_kwonly"]):
+                explicit_kw_ok = p in impl_kw_capable
+                var_kw_ok = has_kwarg and (impl_posonly_req_count <= len(ov_prof["posonly"]))
+                if not (explicit_kw_ok or var_kw_ok):
+                    uncovered.add(p)
         return ov_union, impl_explicit, uncovered
 
     for qn, (c_ovs, c_impl) in c_ov.items():
@@ -279,42 +283,62 @@ def _check_api_and_template_contracts(
         return True, ("" if root.isdigit() else root)
 
     def _extract_format_fields(
-        tpl_s: str, depth: int = 0, *, reject_css_semicolon: bool = False
-    ) -> tuple[bool, bool, list[str]]:
+        tpl_s: str,
+        depth: int = 0,
+        *,
+        css_baseline_lit: str = "",
+        baseline_field_pairs: set[tuple[str, str]] | None = None,
+    ) -> tuple[bool, bool, list[str], set[tuple[str, str]], str]:
         if depth > 4:
-            return False, False, []
+            return False, False, [], set(), ""
         has_any_field = False
         named_roots: list[str] = []
+        field_pairs: set[tuple[str, str]] = set()
+        lit_parts: list[str] = []
         try:
             parsed = list(fmt.parse(tpl_s))
         except ValueError:
-            return False, False, []
-        for _, fn, fspec, conv in parsed:
+            return False, False, [], set(), ""
+        for lit, fn, fspec, conv in parsed:
+            if lit:
+                lit_parts.append(lit)
             if fn is not None:
                 has_any_field = True
                 if conv is not None and conv not in ("r", "s", "a"):
-                    return False, False, []
+                    return False, False, [], set(), ""
                 ok_fn, root_nm = _parse_format_field_name(fn)
                 if not ok_fn:
-                    return False, False, []
+                    return False, False, [], set(), ""
                 if root_nm:
                     named_roots.append(root_nm)
+                field_pairs.add((fn, fspec or ""))
                 if fspec:
-                    # Reject unescaped CSS declaration blocks like `{color:red;}` when escaped braces were dropped, while allowing fill char `;` before alignment (`;>10`) and valid specs like `datetime.__format__` (`%Y;%m`)
+                    # Reject unescaped CSS declaration blocks like `{color:red;}` only when escaped braces were dropped and a matching `{{fn:...;...}}` block literally existed in baseline literals
                     if (
-                        reject_css_semicolon
+                        css_baseline_lit
                         and ";" in fspec
                         and not (len(fspec) >= 2 and fspec[0] == ";" and fspec[1] in "<>=^")
+                        and (fn, fspec) not in (baseline_field_pairs or ())
+                        and (
+                            f"{{{fn}:{fspec}}}" in css_baseline_lit
+                            or re.search(rf"\{{{re.escape(fn)}:[^}}]*;[^}}]*\}}", css_baseline_lit)
+                        )
                     ):
-                        return False, False, []
+                        return False, False, [], set(), ""
                     if "{" in fspec or "}" in fspec:
-                        ok_sub, _sub_has, sub_roots = _extract_format_fields(
-                            fspec, depth + 1, reject_css_semicolon=reject_css_semicolon
+                        ok_sub, _sub_has, sub_roots, sub_pairs, sub_lit = _extract_format_fields(
+                            fspec,
+                            depth + 1,
+                            css_baseline_lit=css_baseline_lit,
+                            baseline_field_pairs=baseline_field_pairs,
                         )
                         if not ok_sub:
-                            return False, False, []
+                            return False, False, [], set(), ""
                         named_roots.extend(sub_roots)
-        return True, has_any_field, named_roots
+                        field_pairs.update(sub_pairs)
+                        if sub_lit:
+                            lit_parts.append(sub_lit)
+        return True, has_any_field, named_roots, field_pairs, "".join(lit_parts)
 
     def _collect_format_call_sites(f_txt: str, qn: str, fname: str) -> list[tuple[bool, set[str]]]:
         """Inspect AST `.format(...)` calls on receivers matching qualified name `qn`, returning per-site `(has_splat, kw_names)`."""
@@ -355,56 +379,73 @@ def _check_api_and_template_contracts(
                     elif isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
                         attrs_set.add(st.name)
 
-        cls_all_bases: dict[str, set[str]] = {}
-        for cn in cls_names:
-            seen_b: set[str] = set()
+        def _inherits_without_override(cn: str, target_cls: str, attr_leaf: str) -> bool:
+            if cn == target_cls:
+                return False
+            if attr_leaf in cls_own_attrs.get(cn, ()):
+                return False
+            visited: set[str] = {cn}
             frontier = list(cls_direct_bases.get(cn, ()))
             while frontier:
                 cur_b = frontier.pop()
-                if cur_b in seen_b:
+                if cur_b == target_cls:
+                    return True
+                if cur_b in visited:
                     continue
-                seen_b.add(cur_b)
-                if cur_b in cls_direct_bases:
-                    frontier.extend(cls_direct_bases[cur_b] - seen_b)
-            cls_all_bases[cn] = seen_b
+                visited.add(cur_b)
+                if attr_leaf in cls_own_attrs.get(cur_b, ()):
+                    continue
+                frontier.extend(cls_direct_bases.get(cur_b, ()))
+            return False
+
+        def _expr_target_cls(rv: ast.expr) -> str | None:
+            if isinstance(rv, ast.Name):
+                return rv.id
+            if isinstance(rv, ast.Attribute):
+                return rv.attr
+            if isinstance(rv, ast.Call):
+                if isinstance(rv.func, ast.Name):
+                    return rv.func.id
+                if isinstance(rv.func, ast.Attribute):
+                    return rv.func.attr
+            return None
 
         sites: list[tuple[bool, set[str]]] = []
-        # Stack entries: (node, enclosing_cls, enclosing_bases, enclosing_own_attrs, in_class_body)
-        stack: list[tuple[ast.AST, str | None, set[str], set[str], bool]] = [
-            (f_tree, None, set(), set(), False)
+        # Stack entries: (node, enclosing_cls, enclosing_own_attrs, in_class_body)
+        stack: list[tuple[ast.AST, str | None, set[str], bool]] = [
+            (f_tree, None, set(), False)
         ]
         while stack:
-            nd, enc_cls, enc_bases, enc_attrs, in_cls_body = stack.pop()
+            nd, enc_cls, enc_attrs, in_cls_body = stack.pop()
             if isinstance(nd, ast.ClassDef):
-                c_bases = cls_all_bases.get(nd.name, set())
                 c_attrs = cls_own_attrs.get(nd.name, set())
                 for st in reversed(nd.body):
-                    stack.append((st, nd.name, c_bases, c_attrs, True))
+                    stack.append((st, nd.name, c_attrs, True))
                 for kw in reversed(nd.keywords):
-                    stack.append((kw.value, enc_cls, enc_bases, enc_attrs, in_cls_body))
+                    stack.append((kw.value, enc_cls, enc_attrs, in_cls_body))
                 for b in reversed(nd.bases):
-                    stack.append((b, enc_cls, enc_bases, enc_attrs, in_cls_body))
+                    stack.append((b, enc_cls, enc_attrs, in_cls_body))
                 for dec in reversed(nd.decorator_list):
-                    stack.append((dec, enc_cls, enc_bases, enc_attrs, in_cls_body))
+                    stack.append((dec, enc_cls, enc_attrs, in_cls_body))
                 continue
             if isinstance(nd, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 for st in reversed(nd.body):
-                    stack.append((st, enc_cls, enc_bases, enc_attrs, False))
+                    stack.append((st, enc_cls, enc_attrs, False))
                 for dflt in reversed(nd.args.defaults):
-                    stack.append((dflt, enc_cls, enc_bases, enc_attrs, in_cls_body))
+                    stack.append((dflt, enc_cls, enc_attrs, in_cls_body))
                 for kdflt in reversed(nd.args.kw_defaults):
                     if kdflt is not None:
-                        stack.append((kdflt, enc_cls, enc_bases, enc_attrs, in_cls_body))
+                        stack.append((kdflt, enc_cls, enc_attrs, in_cls_body))
                 for dec in reversed(nd.decorator_list):
-                    stack.append((dec, enc_cls, enc_bases, enc_attrs, in_cls_body))
+                    stack.append((dec, enc_cls, enc_attrs, in_cls_body))
                 continue
             if isinstance(nd, ast.Lambda):
-                stack.append((nd.body, enc_cls, enc_bases, enc_attrs, False))
+                stack.append((nd.body, enc_cls, enc_attrs, False))
                 for dflt in reversed(nd.args.defaults):
-                    stack.append((dflt, enc_cls, enc_bases, enc_attrs, in_cls_body))
+                    stack.append((dflt, enc_cls, enc_attrs, in_cls_body))
                 for kdflt in reversed(nd.args.kw_defaults):
                     if kdflt is not None:
-                        stack.append((kdflt, enc_cls, enc_bases, enc_attrs, in_cls_body))
+                        stack.append((kdflt, enc_cls, enc_attrs, in_cls_body))
                 continue
             if isinstance(nd, ast.Call) and isinstance(nd.func, ast.Attribute) and nd.func.attr == "format":
                 recv = nd.func.value
@@ -412,16 +453,17 @@ def _check_api_and_template_contracts(
                 if owner_cls:
                     if isinstance(recv, ast.Attribute) and recv.attr == leaf:
                         rv = recv.value
-                        if (
-                            (isinstance(rv, ast.Name) and rv.id == owner_cls)
-                            or (isinstance(rv, ast.Attribute) and rv.attr == owner_cls)
-                            or (
-                                isinstance(rv, ast.Name)
-                                and rv.id in ("self", "cls")
-                                and (enc_cls == owner_cls or owner_cls in enc_bases)
-                            )
-                        ):
-                            matched = True
+                        if isinstance(rv, ast.Name) and rv.id in ("self", "cls"):
+                            if enc_cls == owner_cls or (
+                                enc_cls is not None and _inherits_without_override(enc_cls, owner_cls, leaf)
+                            ):
+                                matched = True
+                        else:
+                            cand_cls = _expr_target_cls(rv)
+                            if cand_cls == owner_cls or (
+                                cand_cls is not None and _inherits_without_override(cand_cls, owner_cls, leaf)
+                            ):
+                                matched = True
                     elif isinstance(recv, ast.Name) and recv.id == leaf and in_cls_body and enc_cls == owner_cls:
                         matched = True
                 else:
@@ -441,7 +483,7 @@ def _check_api_and_template_contracts(
                     sites.append((has_splat, kws))
             children = list(ast.iter_child_nodes(nd))
             for ch in reversed(children):
-                stack.append((ch, enc_cls, enc_bases, enc_attrs, in_cls_body))
+                stack.append((ch, enc_cls, enc_attrs, in_cls_body))
         return sites
 
     for qn, (c_val, c_lno) in c_consts.items():
@@ -454,14 +496,16 @@ def _check_api_and_template_contracts(
             diags.append(
                 f"Line {c_lno}: String constant '{qn}' collapsed multi-line text into literal '\\\\n' escape characters (0 real newlines) — write real multi-line text via ['replace_span', ...]!"
             )
-        b_ok_fmt, b_has_fields, b_named = _extract_format_fields(b_val)
+        b_ok_fmt, b_has_fields, b_named, b_field_pairs, b_lit_text = _extract_format_fields(b_val)
         has_clean_tpl = b_ok_fmt and b_has_fields
         if has_clean_tpl:
             dropped_escaped_braces = ("{{" in b_val and c_val.count("{{") < b_val.count("{{")) or (
                 "}}" in b_val and c_val.count("}}") < b_val.count("}}")
             )
-            c_ok_fmt, _c_has_fields, c_named = _extract_format_fields(
-                c_val, reject_css_semicolon=dropped_escaped_braces
+            c_ok_fmt, _c_has_fields, c_named, _c_fp, _c_lit = _extract_format_fields(
+                c_val,
+                css_baseline_lit=b_lit_text if dropped_escaped_braces else "",
+                baseline_field_pairs=b_field_pairs,
             )
             bad_brace = not c_ok_fmt
             if bad_brace:
