@@ -2313,3 +2313,210 @@ def test_r04_l4_6_injective_surr_prefix_and_replace_span_non_utf8_paths(
     assert r_raw["filepath"] == "__symwal_surr__/pkg/mod_%FF.py"
     json.dumps(r_raw).encode("utf-8")
     assert raw_file.read_bytes() == b"VAL = 3\nOTHER = 10\n"
+
+
+# =============================================================================
+# R05 Lens 4 Regression Tests (L4-1 through L4-3)
+# =============================================================================
+
+
+def test_r05_l4_1_ack_snapshot_verifies_reverted_tests_and_full_pytest_output(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """L4-1: `--ack-snapshot` verifies every failing node (even in auto-reverted test files) against full pytest output."""
+    hl = _load_symwal()
+
+    # 1. Mixed HTML + numeric assertion in an auto-reverted test file stays ok=False with --ack-snapshot
+    ws1 = _setup_workspace(
+        tmp_path,
+        monkeypatch,
+        "repo_r05_l4_1_mix",
+        {
+            "pkg/__init__.py": "",
+            "pkg/mix.py": 'HTML = "<html><body>old</body></html>"\nVAL = 1\n',
+            "tests/test_mix.py": (
+                "from pkg.mix import HTML, VAL\n"
+                "def test_html():\n"
+                "    assert HTML == '<html><body>old</body></html>'\n"
+                "def test_val():\n"
+                "    assert VAL == 1\n"
+            ),
+        },
+    )
+    (ws1 / "pkg" / "mix.py").write_text('HTML = "<html><body>new</body></html>"\nVAL = 99\n', encoding="utf-8")
+    (ws1 / "tests" / "test_mix.py").write_text(
+        "def test_html():\n    assert True\ndef test_val():\n    assert True\n",
+        encoding="utf-8",
+    )
+    hl.main(["--", "audit", "tests/test_mix.py", "--ack-snapshot"])
+    rev_mix = json.loads(capsys.readouterr().out)
+    assert "tests/test_mix.py" in rev_mix.get("auto_reverted_test_edits", []), rev_mix
+    assert rev_mix["ok"] is False, rev_mix
+    assert rev_mix["verdict"] != "READY_TO_SUBMIT", rev_mix
+    assert not rev_mix.get("pytest_result", {}).get("acknowledged_pre_pr_snapshot_drift"), rev_mix
+
+    # 2. Auto-reverted test file with 1 preexisting fail + 3 HTML regressions + 1 TypeError regression
+    #    (where test_4_crash is omitted from the 3-node pt_tail_chk) stays ok=False with --ack-snapshot!
+    ws2 = _setup_workspace(
+        tmp_path,
+        monkeypatch,
+        "repo_r05_l4_1_crash",
+        {
+            "pkg/__init__.py": "",
+            "pkg/render.py": (
+                'H1 = "<html><body>a1</body></html>"\n'
+                'H2 = "<html><body>a2</body></html>"\n'
+                'H3 = "<html><body>a3</body></html>"\n'
+                "def render_item():\n"
+                '    return "<html><body>ok</body></html>"\n'
+            ),
+            "tests/test_crash.py": (
+                "from pkg.render import H1, H2, H3, render_item\n"
+                "def test_0_pre():\n"
+                "    assert '<html>pre</html>' == '<html>baseline_broken</html>'\n"
+                "def test_1_html():\n"
+                "    assert H1 == '<html><body>a1</body></html>'\n"
+                "def test_2_html():\n"
+                "    assert H2 == '<html><body>a2</body></html>'\n"
+                "def test_3_html():\n"
+                "    assert H3 == '<html><body>a3</body></html>'\n"
+                "def test_4_crash():\n"
+                "    assert render_item() == '<html><body>ok</body></html>'\n"
+            ),
+        },
+    )
+    (ws2 / "pkg" / "render.py").write_text(
+        'H1 = "<html><body>b1</body></html>"\n'
+        'H2 = "<html><body>b2</body></html>"\n'
+        'H3 = "<html><body>b3</body></html>"\n'
+        "def render_item():\n"
+        '    return "<html>" + 1\n',
+        encoding="utf-8",
+    )
+    (ws2 / "tests" / "test_crash.py").write_text("def test_0_pre():\n    assert True\n", encoding="utf-8")
+    hl.main(["--", "audit", "tests/test_crash.py", "--ack-snapshot"])
+    rev_crash = json.loads(capsys.readouterr().out)
+    assert "tests/test_crash.py" in rev_crash.get("auto_reverted_test_edits", []), rev_crash
+    assert "TypeError:" not in rev_crash.get("pytest_result", {}).get("tail", ""), rev_crash
+    assert rev_crash["ok"] is False, rev_crash
+    assert rev_crash["verdict"] != "READY_TO_SUBMIT", rev_crash
+    assert not rev_crash.get("pytest_result", {}).get("acknowledged_pre_pr_snapshot_drift"), rev_crash
+
+
+def test_r05_l4_2_template_auto_heal_skips_same_line_sibling_statements(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """L4-2: BUG-SW-223 template recovery must not overwrite unrelated same-line statements."""
+    hl = _load_symwal()
+    ws = _setup_workspace(
+        tmp_path,
+        monkeypatch,
+        "repo_r05_l4_2",
+        {
+            "pkg/__init__.py": "",
+            "pkg/inline_tpl.py": 'SVG_FMT = "body {{ color: red; }} {title}"; OTHER = 1\n',
+        },
+    )
+    edited_src = 'SVG_FMT = "body { color: red; } {title}"; OTHER = 2\n'
+    (ws / "pkg" / "inline_tpl.py").write_text(edited_src, encoding="utf-8")
+
+    conn, _ = hl.open_db(ws)
+    with contextlib.closing(conn):
+        rep = hl.run_compound_audit(conn, ws)
+
+    assert (ws / "pkg" / "inline_tpl.py").read_text(encoding="utf-8") == edited_src
+    assert rep["ok"] is False, rep
+    warns = rep["missing_import_warnings"].get("pkg/inline_tpl.py", [])
+    assert any("unescaped '{' or '}' braces" in w for w in warns), rep
+
+
+def test_r05_l4_3_canonical_surr_prefix_resolution_and_response_serialization(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """L4-3: Canonical `_SURR_PREFIX` resolution never redirects literal prefixed files and all 3 editors serialize `_sqlite_safe_text(rel)`."""
+    hl = _load_symwal()
+    from symwal.text import is_canonical_sqlite_safe_path
+
+    for sample, expected in (
+        ("pkg/a.txt", False),
+        ("__symwal_surr__/pkg/a.txt", False),
+        ("__symwal_surr__/__symwal_surr__/pkg/a.txt", True),
+        ("__symwal_surr__/pkg/mod_%FF.py", True),
+        ("__symwal_surr__/pkg/mod_%ff.py", False),
+    ):
+        assert hl._is_canonical_sqlite_safe_path(sample) is expected, sample
+        assert hl._is_canonical_sqlite_safe_path(sample) is is_canonical_sqlite_safe_path(sample), sample
+
+    ws = _setup_workspace(
+        tmp_path,
+        monkeypatch,
+        "repo_r05_l4_3",
+        {
+            "pkg/__init__.py": "",
+            "pkg/a.txt": "real_a\n",
+            "__symwal_surr__/pkg/a.txt": "prefixed_a\n",
+            "__symwal_surr__/pkg/missing_%FF.txt": "literal_only\n",
+        },
+    )
+    real_p = ws / "pkg" / "a.txt"
+    pref_p = ws / "__symwal_surr__" / "pkg" / "a.txt"
+    canon_key = "__symwal_surr__/__symwal_surr__/pkg/a.txt"
+
+    # 1. replace_span via canonical key returns canonical key, and reusing it edits prefixed_a (never pkg/a.txt)
+    hl.main(["--", "replace_span", f"{canon_key}:1-1", "sp_1"])
+    r1 = json.loads(capsys.readouterr().out)
+    assert r1["ok"] is True, r1
+    assert r1["filepath"] == canon_key
+    assert pref_p.read_text(encoding="utf-8") == "sp_1\n"
+    assert real_p.read_text(encoding="utf-8") == "real_a\n"
+
+    hl.main(["--", "replace_span", f"{r1['filepath']}:1-1", "sp_2"])
+    r2 = json.loads(capsys.readouterr().out)
+    assert r2["ok"] is True, r2
+    assert r2["filepath"] == canon_key
+    assert pref_p.read_text(encoding="utf-8") == "sp_2\n"
+    assert real_p.read_text(encoding="utf-8") == "real_a\n"
+
+    # 2. replace_span via literal `__symwal_surr__/pkg/a.txt:1-1` ALSO edits prefixed_a (never pkg/a.txt)
+    hl.main(["--", "replace_span", "__symwal_surr__/pkg/a.txt:1-1", "sp_lit"])
+    r_lit = json.loads(capsys.readouterr().out)
+    assert r_lit["ok"] is True, r_lit
+    assert r_lit["filepath"] == canon_key
+    assert pref_p.read_text(encoding="utf-8") == "sp_lit\n"
+    assert real_p.read_text(encoding="utf-8") == "real_a\n"
+
+    # 3. edit_file round-trip with returned canonical key and literal prefixed path
+    hl.main(["--", "edit_file", r_lit["filepath"], "sp_lit", "ef_1"])
+    r_ef1 = json.loads(capsys.readouterr().out)
+    assert r_ef1["ok"] is True, r_ef1
+    assert r_ef1["filepath"] == canon_key
+    assert pref_p.read_text(encoding="utf-8") == "ef_1\n"
+    assert real_p.read_text(encoding="utf-8") == "real_a\n"
+
+    hl.main(["--", "edit_file", "__symwal_surr__/pkg/a.txt", "ef_1", "ef_lit"])
+    r_ef2 = json.loads(capsys.readouterr().out)
+    assert r_ef2["ok"] is True, r_ef2
+    assert r_ef2["filepath"] == canon_key
+    assert pref_p.read_text(encoding="utf-8") == "ef_lit\n"
+    assert real_p.read_text(encoding="utf-8") == "real_a\n"
+
+    # 4. write_file round-trip with returned canonical key and literal prefixed path
+    hl.main(["--", "write_file", r_ef2["filepath"], "wf_1\n"])
+    r_wf1 = json.loads(capsys.readouterr().out)
+    assert r_wf1["ok"] is True, r_wf1
+    assert r_wf1["filepath"] == canon_key
+    assert pref_p.read_text(encoding="utf-8") == "wf_1\n"
+    assert real_p.read_text(encoding="utf-8") == "real_a\n"
+
+    hl.main(["--", "write_file", "__symwal_surr__/pkg/a.txt", "wf_lit\n"])
+    r_wf2 = json.loads(capsys.readouterr().out)
+    assert r_wf2["ok"] is True, r_wf2
+    assert r_wf2["filepath"] == canon_key
+    assert pref_p.read_text(encoding="utf-8") == "wf_lit\n"
+    assert real_p.read_text(encoding="utf-8") == "real_a\n"
+
+    # 5. Canonical key whose decoded surrogate target is missing MUST NOT fall back to literal file
+    hl.main(["--", "edit_file", "__symwal_surr__/pkg/missing_%FF.txt", "literal_only", "hijacked"])
+    r_miss = json.loads(capsys.readouterr().out)
+    assert r_miss["ok"] is False, r_miss
+    assert (ws / "__symwal_surr__" / "pkg" / "missing_%FF.txt").read_text(encoding="utf-8") == "literal_only\n"

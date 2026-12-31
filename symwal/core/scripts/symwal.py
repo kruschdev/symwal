@@ -365,6 +365,14 @@ def _decode_sqlite_safe_text(s: str) -> str:
         return s
 
 
+def _is_canonical_sqlite_safe_path(s: str) -> bool:
+    """Return True iff `s` is a canonical `_SURR_PREFIX`-encoded key produced by `_sqlite_safe_text`."""
+    if not s.startswith(_SURR_PREFIX):
+        return False
+    dec = _decode_sqlite_safe_text(s)
+    return dec != s and _sqlite_safe_text(dec) == s
+
+
 def _git_path_exists_at_ref(
     repo_root: Path,
     base_ref: str,
@@ -715,20 +723,13 @@ def _validate_mutable_workspace_path(
     raw_in = (rel or "").strip()
     if not raw_in or "\x00" in raw_in:
         return None, "", f"Invalid file path: {_sqlite_safe_text(rel or '')!r}"
-    if raw_in.startswith(_SURR_PREFIX):
+    if _is_canonical_sqlite_safe_path(raw_in):
         decoded_in = _decode_sqlite_safe_text(raw_in)
-        if decoded_in != raw_in:
-            lit_exists = (not _path_has_symlink_component(root_resolved, raw_in)) and (root_resolved / raw_in).exists()
-            if not decoded_in or "\x00" in decoded_in or Path(decoded_in).is_absolute():
-                if not lit_exists:
-                    return None, "", f"Invalid file path: {_sqlite_safe_text(raw_in)!r}"
-            elif _path_has_symlink_component(root_resolved, decoded_in):
-                if not lit_exists:
-                    return None, "", f"Forbidden symlink or escaped path: {_sqlite_safe_text(raw_in)!r}"
-            else:
-                dec_abs = (root_resolved / decoded_in).resolve()
-                if dec_abs.exists() or not lit_exists:
-                    raw_in = decoded_in
+        if not decoded_in or "\x00" in decoded_in or Path(decoded_in).is_absolute():
+            return None, "", f"Invalid file path: {_sqlite_safe_text(raw_in)!r}"
+        if _path_has_symlink_component(root_resolved, decoded_in):
+            return None, "", f"Forbidden symlink or escaped path: {_sqlite_safe_text(raw_in)!r}"
+        raw_in = decoded_in
     if raw_in.startswith("/workspace/"):
         rel_p = raw_in[len("/workspace/") :]
     elif Path(raw_in).is_absolute():
@@ -1819,6 +1820,20 @@ def run_compound_audit(
                                         continue
                                     bs_t, be_t = int(bn_t.lineno), int(getattr(bn_t, "end_lineno", bn_t.lineno) or bn_t.lineno)
                                     cs_t, ce_t = int(cn_t.lineno), int(getattr(cn_t, "end_lineno", cn_t.lineno) or cn_t.lineno)
+                                    has_c_overlap = any(
+                                        st is not cn_t
+                                        and int(getattr(st, "lineno", 0) or 0) <= ce_t
+                                        and int(getattr(st, "end_lineno", getattr(st, "lineno", 0)) or 0) >= cs_t
+                                        for st in c_tr_tp.body
+                                    )
+                                    has_b_overlap = any(
+                                        st is not bn_t
+                                        and int(getattr(st, "lineno", 0) or 0) <= be_t
+                                        and int(getattr(st, "end_lineno", getattr(st, "lineno", 0)) or 0) >= bs_t
+                                        for st in b_tr_tp.body
+                                    )
+                                    if has_c_overlap or has_b_overlap:
+                                        continue
                                     cur_lns_h = _split_physical_lines_keepends(healed_src)
                                     healed_src = "".join(cur_lns_h[: cs_t - 1]) + "".join(b_lns_tp[bs_t - 1 : be_t]) + "".join(cur_lns_h[ce_t:])
                                     healed_any = True
@@ -5669,16 +5684,11 @@ def main(argv: list[str] | None = None) -> int:
             line_delta = len(cand_phys_lines) - len(orig_lines)
             hl_shift_span_memories(conn, repo_root, _sqlite_safe_text(rel_p), s_ln, e_ln, line_delta)
             arb_sp = _pybot_arbitrate_turn_scope(post_action="replace_span", has_undef=bool(undef_sp_warns))
-            try:
-                rel_p.encode("utf-8")
-                resp_sp_fp = rel_p
-            except UnicodeEncodeError:
-                resp_sp_fp = _sqlite_safe_text(rel_p)
             resp_sp: dict[str, object] = {
                 "ok": True,
                 "verdict": "ACTION_REQUIRED_FIX_UNDEFINED_SYMBOL" if undef_sp_warns else "EDIT_APPLIED_MUST_RUN_AUDIT_NEXT",
                 **arb_sp,
-                "filepath": resp_sp_fp,
+                "filepath": _sqlite_safe_text(rel_p),
                 "replaced_lines": f"{s_ln}-{e_ln}",
                 **({"URGENT_UNDEFINED_SYMBOL_WARNING": undef_sp_warns[:4]} if undef_sp_warns else {}),
             }
@@ -5823,7 +5833,7 @@ def main(argv: list[str] | None = None) -> int:
                     {
                         **_wallclock_fuse_banner(),
                         "ok": True,
-                        "filepath": rel_wf,
+                        "filepath": _sqlite_safe_text(rel_wf),
                         "bytes_written": len(written_wf_bytes),
                         **({"git_warning": wf_git_err} if wf_git_err else {}),
                         "git_diff": diff_wf,
@@ -5908,7 +5918,7 @@ def main(argv: list[str] | None = None) -> int:
                     )
                     _safe_commit(conn)
             diff_ef = _git_run(["--literal-pathspecs", "diff", "--", rel_ef], cwd=root_resolved, text=True).stdout[:3000]
-            print(json.dumps({"ok": True, "filepath": rel_ef, "git_diff": diff_ef, "next_step": "Run symwal ['audit'] immediately to verify symtable & pytest."}, indent=2))
+            print(json.dumps({"ok": True, "filepath": _sqlite_safe_text(rel_ef), "git_diff": diff_ef, "next_step": "Run symwal ['audit'] immediately to verify symtable & pytest."}, indent=2))
             return 0
 
         if action == "certify":
@@ -5952,10 +5962,6 @@ def main(argv: list[str] | None = None) -> int:
                 r_name != "pytest" and isinstance(r_info, dict) and not bool(r_info.get("passed", True))
                 for r_name, r_info in runner_outcomes.items()
             )
-            rev_tests_chk = [
-                p_rv for p_rv in (rep.get("auto_reverted_test_edits") or [])
-                if _is_test_filepath(p_rv)
-            ]
             _markup_tokens = ("<html", "<body", "<svg", "<style", "<!DOCTYPE", "\\x1b[")
             _forbidden_exc_tokens = (
                 "TypeError:",
@@ -6003,12 +6009,8 @@ def main(argv: list[str] | None = None) -> int:
                     _cur_sec_buf.append(_pl)
             if _cur_sec_hdr is not None:
                 _pt_sections.append((_cur_sec_hdr, "\n".join(_cur_sec_buf)))
-            rev_tests_set = set(rev_tests_chk)
-
             def _node_qualifies_for_snapshot_ack(node_id: str) -> bool:
                 file_part = node_id.split("::", 1)[0]
-                if file_part in rev_tests_set:
-                    return True
                 node_parts = node_id.split("::")
                 dotted_nm = ".".join(node_parts[1:]) if len(node_parts) > 1 else ""
                 leaf_nm = node_parts[-1] if len(node_parts) > 1 else ""
@@ -6038,11 +6040,10 @@ def main(argv: list[str] | None = None) -> int:
             all_nodes_qualify_snap = (
                 all(_node_qualifies_for_snapshot_ack(fn) for fn in all_fail_nodes)
                 if all_fail_nodes
-                else not (not rev_tests_chk and pt_rep_chk.get("confirmed_baseline_regression"))
+                else not bool(pt_rep_chk.get("confirmed_baseline_regression"))
             )
             has_markup_snapshot_sig = (
-                bool(rev_tests_chk)
-                or any(m_tok in pt_tail_chk for m_tok in _markup_tokens)
+                any(m_tok in pt_tail_chk for m_tok in _markup_tokens)
                 or any(m_tok in full_pt_out for m_tok in _markup_tokens)
             )
             is_clean_assertion_only = (
@@ -6059,6 +6060,7 @@ def main(argv: list[str] | None = None) -> int:
                 and not bool(pt_rep_chk.get("passed"))
                 and ("AssertionError" in pt_tail_chk or "assert " in pt_tail_chk or "FAILED " in pt_tail_chk)
                 and not any(ek in pt_tail_chk for ek in _forbidden_exc_tokens)
+                and not any(ek in full_pt_out for ek in _forbidden_exc_tokens)
             )
             if is_clean_assertion_only and ack_snap_now:
                 rep["ok"] = True
