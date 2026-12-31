@@ -12,7 +12,12 @@ from pathlib import Path
 
 from symwal.config import SKIP_DIRS, _is_excluded_subdir
 from symwal.db import _has_fts5, _rebuild_symbols_fts_if_needed
-from symwal.text import _is_test_filepath, _split_physical_lines, split_identifier_tokens
+from symwal.text import (
+    _is_test_filepath,
+    _split_physical_lines,
+    split_identifier_tokens,
+    sqlite_safe_text,
+)
 
 _INDEX_FORMAT_VERSION = "2"
 
@@ -363,7 +368,8 @@ def ensure_indexed(conn: sqlite3.Connection, repo_root: Path, force: bool = Fals
                 if st.st_size > 1_200_000:
                     continue
                 rel = fpath_res.relative_to(root_resolved).as_posix()
-                disk_files[rel] = (fpath_res, st.st_mtime_ns, st.st_size)
+                db_rel = sqlite_safe_text(rel)
+                disk_files[db_rel] = (fpath_res, st.st_mtime_ns, st.st_size)
             except (OSError, ValueError):
                 continue
 
@@ -782,7 +788,8 @@ def _ensure_symwal_repo_indexed(
                 if not stat.S_ISREG(st.st_mode) or st.st_size > 1_200_000:
                     continue
                 rel = f"{rel_dir}/{fn}" if rel_dir else fn
-                disk_files[rel] = (st.st_mtime_ns, st.st_size, target_str)
+                db_rel = sqlite_safe_text(rel)
+                disk_files[db_rel] = (st.st_mtime_ns, st.st_size, target_str)
 
     removed = set(existing) - set(disk_files)
     changed = [

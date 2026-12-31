@@ -15,6 +15,8 @@ from collections import OrderedDict
 from pathlib import Path
 from typing import Any
 
+from symwal.text import decode_sqlite_safe_text
+
 _AST_PARSE_CACHE_MAX = 512
 _AST_WALK_CACHE_MAX = 512
 _AST_SUBTREE_WALK_CACHE_MAX = 1024
@@ -29,6 +31,7 @@ _REPO_JIT_CACHE_SCHEMA_V = 1
 _BROAD_EXCEPT_FALLBACK_RE = re.compile(
     r"\bexcept\*?\s*(?::|(?:Exception|BaseException)\b|\([^)]*\b(?:Exception|BaseException)\b[^)]*\))"
 )
+_WILDCARD_IMPORT_RE = re.compile(r"\bimport(?:\s|\\\r?\n)*\*")
 
 _DOCSTRING_RANGES_CACHE: OrderedDict[tuple[bytes, int], list[tuple[int, int, int]]] = OrderedDict()
 _WHOLE_SIG_CANDIDATES_CACHE: OrderedDict[bytes, list[tuple[int, int, str]]] = OrderedDict()
@@ -283,15 +286,13 @@ def _install_sw_core_ast_caches(sw_core_mod: Any, ensure_indexed_fn: Any = None)
                 _JIT_PLAYBOOK_CACHE.move_to_end(key)
                 return copy.deepcopy(hit)
             res = orig_jit(repo_root, call_paths, for_implementer=for_implementer)
-            has_broad_except = False
+            skip_cache = False
             if isinstance(res, dict) and (
                 "CRITICAL_SILENT_IMPORT_ROOT_CAUSE" in res or "_silent_submodule_targets" in res
             ):
-                has_broad_except = True
+                skip_cache = True
             else:
                 for rel in unique_py_rels:
-                    if len(Path(rel).parts) < 2:
-                        continue
                     raw_bytes: bytes | None = None
                     file_digest: bytes | None = None
                     with contextlib.suppress(OSError, ValueError):
@@ -299,26 +300,29 @@ def _install_sw_core_ast_caches(sw_core_mod: Any, ensure_indexed_fn: Any = None)
                         if p.is_relative_to(root_resolved) and p.is_file():
                             raw_bytes = p.read_bytes()
                             file_digest = hashlib.blake2b(raw_bytes, digest_size=16).digest()
-                    if file_digest is None:
+                    if raw_bytes is None or file_digest is None:
                         continue
-                    matched_summary = next(
-                        (
-                            v
-                            for (d, r), v in reversed(_JIT_FILE_SUMMARY_CACHE.items())
-                            if d == file_digest and (r == rel or r.endswith(f":{rel}"))
-                        ),
-                        None,
-                    )
-                    if isinstance(matched_summary, dict):
-                        if matched_summary.get("has_broad_except"):
-                            has_broad_except = True
+                    txt = raw_bytes.decode("utf-8", errors="replace")
+                    if _WILDCARD_IMPORT_RE.search(txt):
+                        skip_cache = True
+                        break
+                    if len(Path(rel).parts) >= 2:
+                        matched_summary = next(
+                            (
+                                v
+                                for (d, r), v in reversed(_JIT_FILE_SUMMARY_CACHE.items())
+                                if d == file_digest and (r == rel or r.endswith(f":{rel}"))
+                            ),
+                            None,
+                        )
+                        if isinstance(matched_summary, dict):
+                            if matched_summary.get("has_broad_except"):
+                                skip_cache = True
+                                break
+                        elif _BROAD_EXCEPT_FALLBACK_RE.search(txt):
+                            skip_cache = True
                             break
-                    elif raw_bytes is not None:
-                        txt = raw_bytes.decode("utf-8", errors="replace")
-                        if _BROAD_EXCEPT_FALLBACK_RE.search(txt):
-                            has_broad_except = True
-                            break
-            if not has_broad_except:
+            if not skip_cache:
                 _lru_put(_JIT_PLAYBOOK_CACHE, key, copy.deepcopy(res), max_size=_JIT_PLAYBOOK_CACHE_MAX)
             return res
 
@@ -350,9 +354,13 @@ def _install_sw_core_ast_caches(sw_core_mod: Any, ensure_indexed_fn: Any = None)
                 )
             try:
                 root_resolved = Path(repo_root).resolve()
-                target = (root_resolved / rel_clean).resolve()
+                cand = root_resolved / rel_clean
+                if rel_clean.startswith("surr:") and not cand.exists():
+                    rel_clean = decode_sqlite_safe_text(rel_clean)
+                    cand = root_resolved / rel_clean
+                target = cand.resolve()
                 target.relative_to(root_resolved)
-            except ValueError:
+            except (OSError, ValueError):
                 return ""
             try:
                 if not target.is_file():
@@ -361,7 +369,7 @@ def _install_sw_core_ast_caches(sw_core_mod: Any, ensure_indexed_fn: Any = None)
             except OSError:
                 return orig_read_span(
                     repo_root,
-                    rel_path,
+                    rel_clean,
                     s_ln,
                     e_ln,
                     max_lines=max_lines,
@@ -375,7 +383,7 @@ def _install_sw_core_ast_caches(sw_core_mod: Any, ensure_indexed_fn: Any = None)
             if hit is not None:
                 _READ_SPAN_CACHE.move_to_end(key)
                 return hit
-            rel_hash = hashlib.blake2b(rel_clean.encode("utf-8"), digest_size=6).hexdigest()
+            rel_hash = hashlib.blake2b(os.fsencode(rel_clean), digest_size=6).hexdigest()
             disk_key = f"span:{digest.hex()}:{rel_hash}:{s_i}:{e_i}:{ml_i}:{mc_i}"
             disk_hit = _repo_jit_cache_get(disk_key)
             if isinstance(disk_hit, str):
@@ -384,7 +392,7 @@ def _install_sw_core_ast_caches(sw_core_mod: Any, ensure_indexed_fn: Any = None)
             res = str(
                 orig_read_span(
                     repo_root,
-                    rel_path,
+                    rel_clean,
                     s_i,
                     e_i,
                     max_lines=ml_i,

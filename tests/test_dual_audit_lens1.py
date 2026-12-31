@@ -51,6 +51,8 @@ from symwal.text import (
     _split_physical_lines,
     _strip_gutter_line_numbers,
     _strip_span_key,
+    decode_sqlite_safe_text,
+    sqlite_safe_text,
 )
 
 
@@ -1473,3 +1475,152 @@ def test_r02_09_memory_nudge_quoting_shift_retrieve_budget_and_ticket_lock(
         begin_idx = next(i for i, q in enumerate(sql_trace) if q.strip().upper().startswith("BEGIN IMMEDIATE"))
         hash_read_idx = next(i for i, q in enumerate(sql_trace) if "spec_state_hashes" in q and "SELECT" in q.upper())
         assert begin_idx < hash_read_idx
+
+
+def test_r03_l1a_non_utf8_posix_filenames_indexing_and_read_span(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 1. Round-trip & distinctness of sqlite_safe_text / decode_sqlite_safe_text
+    raw_ff = "pkg/" + os.fsdecode(b"mod_\xff.py")
+    raw_fe = "pkg/" + os.fsdecode(b"mod_\xfe.py")
+    raw_pct = "pkg/" + os.fsdecode(b"mod_100%_\xff.py")
+    enc_ff = sqlite_safe_text(raw_ff)
+    enc_fe = sqlite_safe_text(raw_fe)
+    enc_pct = sqlite_safe_text(raw_pct)
+    assert enc_ff != enc_fe
+    assert enc_ff == "surr:pkg/mod_%FF.py"
+    assert enc_fe == "surr:pkg/mod_%FE.py"
+    assert enc_pct == "surr:pkg/mod_100%25_%FF.py"
+    assert decode_sqlite_safe_text(enc_ff) == raw_ff
+    assert decode_sqlite_safe_text(enc_fe) == raw_fe
+    assert decode_sqlite_safe_text(enc_pct) == raw_pct
+    assert sqlite_safe_text("pkg/plain_utf8_café.py") == "pkg/plain_utf8_café.py"
+    assert decode_sqlite_safe_text("pkg/plain_utf8_café.py") == "pkg/plain_utf8_café.py"
+    # Malformed surr: strings fall back unchanged
+    assert decode_sqlite_safe_text("surr:pkg/bad%ZZ.py") == "surr:pkg/bad%ZZ.py"
+    assert decode_sqlite_safe_text("surr:pkg/trunc%F") == "surr:pkg/trunc%F"
+
+    # 2. Create real non-UTF-8 POSIX filename on disk
+    ws = tmp_path / "ws_r03_l1a"
+    pkg = ws / "pkg"
+    pkg.mkdir(parents=True)
+    bad_name = os.fsdecode(b"mod_\xff.py")
+    bad_path = pkg / bad_name
+    try:
+        bad_path.write_text("def surr_helper():\n    return 42\n", encoding="utf-8")
+    except OSError as exc:
+        pytest.skip(f"OS does not support non-UTF-8 POSIX filenames: {exc}")
+
+    db_rel = sqlite_safe_text("pkg/" + bad_name)
+    assert db_rel == "surr:pkg/mod_%FF.py"
+
+    # 3. ensure_indexed on open_db connection handles non-UTF-8 filename without UnicodeEncodeError
+    iso_tmp_1 = tmp_path / "tmp_r03_l1a_1"
+    iso_tmp_1.mkdir()
+    monkeypatch.setattr("symwal.db.tempfile.gettempdir", lambda: str(iso_tmp_1))
+    conn1, _ = open_db(ws)
+    with contextlib.closing(conn1):
+        n_syms, _ = ensure_indexed(conn1, ws, force=True)
+        assert n_syms >= 1
+        assert conn1.execute("SELECT 1 FROM files WHERE filepath = ?", (db_rel,)).fetchone() is not None
+        assert (
+            conn1.execute(
+                "SELECT 1 FROM symbols WHERE filepath = ? AND qualname = 'surr_helper'",
+                (db_rel,),
+            ).fetchone()
+            is not None
+        )
+        # Incremental re-index succeeds cleanly too
+        ensure_indexed(conn1, ws, force=False)
+
+    # 4. _ensure_symwal_repo_indexed on repo DB connection handles non-UTF-8 filename without UnicodeEncodeError
+    iso_tmp_2 = tmp_path / "tmp_r03_l1a_2"
+    iso_tmp_2.mkdir()
+    monkeypatch.setattr("symwal.db.tempfile.gettempdir", lambda: str(iso_tmp_2))
+    conn2, _ = open_db(ws)
+    with contextlib.closing(conn2):
+        n_syms2, _, n_parsed2 = _ensure_symwal_repo_indexed(conn2, ws, force=True)
+        assert n_syms2 >= 1 and n_parsed2 >= 1
+        assert conn2.execute("SELECT 1 FROM files WHERE filepath = ?", (db_rel,)).fetchone() is not None
+        assert (
+            conn2.execute(
+                "SELECT 1 FROM symbols WHERE filepath = ? AND qualname = 'surr_helper'",
+                (db_rel,),
+            ).fetchone()
+            is not None
+        )
+
+    # 5. read_span (direct & cached wrapper) resolves encoded db_rel safely and enforces containment
+    ast_cache._READ_SPAN_CACHE.clear()
+    span = read_span(ws, db_rel, 1, 2)
+    assert span == "1: def surr_helper():\n2:     return 42"
+    fake_span_mod = types.SimpleNamespace(read_span=read_span)
+    ast_cache._install_sw_core_ast_caches(fake_span_mod)
+    ast_cache._READ_SPAN_CACHE.clear()
+    assert fake_span_mod.read_span(ws, db_rel, 1, 2) == "1: def surr_helper():\n2:     return 42"
+    # Containment guard still blocks traversal through surr: decoding
+    assert read_span(ws, "surr:../../etc/passwd", 1, 2) == ""
+    assert read_span(ws, "surr:/etc/passwd", 1, 2) == ""
+    assert read_span(ws, "surr:pkg/null%00.py", 1, 2) == ""
+
+
+def test_r03_l1b_jit_playbook_cache_skips_wildcard_imports(tmp_path: Path) -> None:
+    from symwal.audit.jit_playbook import extract_jit_ast_playbook
+
+    ws = tmp_path / "ws_r03_l1b"
+    pkg = ws / "pkg"
+    pkg.mkdir(parents=True)
+    (pkg / "__init__.py").write_text("", encoding="utf-8")
+    helper_pkg = pkg / "helper.py"
+    helper_pkg.write_text("DROP_ME = 1\nKEEP_ME = 2\n", encoding="utf-8")
+    (pkg / "use_wild.py").write_text(
+        "from .helper import *\n\ndef f():\n    return DROP_ME\n",
+        encoding="utf-8",
+    )
+    (pkg / "use_wild_nospace.py").write_text(
+        "from .helper import*\n\ndef f():\n    return DROP_ME\n",
+        encoding="utf-8",
+    )
+    helper_root = ws / "helper_root.py"
+    helper_root.write_text("DROP_ME = 1\nKEEP_ME = 2\n", encoding="utf-8")
+    (ws / "use_root_wild.py").write_text(
+        "from helper_root import *\n\ndef f():\n    return DROP_ME\n",
+        encoding="utf-8",
+    )
+
+    fake_mod = types.SimpleNamespace(extract_jit_ast_playbook=extract_jit_ast_playbook)
+    ast_cache._install_sw_core_ast_caches(fake_mod)
+    ast_cache._JIT_PLAYBOOK_CACHE.clear()
+    ast_cache._JIT_FILE_SUMMARY_CACHE.clear()
+
+    # Before edit: all three wildcard-importing files resolve DROP_ME cleanly and must NOT populate _JIT_PLAYBOOK_CACHE
+    pb_wild_before = fake_mod.extract_jit_ast_playbook(ws, ["pkg/use_wild.py"])
+    assert pb_wild_before == {}
+    assert len(ast_cache._JIT_PLAYBOOK_CACHE) == 0
+
+    pb_nospace_before = fake_mod.extract_jit_ast_playbook(ws, ["pkg/use_wild_nospace.py"])
+    assert pb_nospace_before == {}
+    assert len(ast_cache._JIT_PLAYBOOK_CACHE) == 0
+
+    pb_root_before = fake_mod.extract_jit_ast_playbook(ws, ["use_root_wild.py"])
+    assert pb_root_before == {}
+    assert len(ast_cache._JIT_PLAYBOOK_CACHE) == 0
+
+    # Non-wildcard clean file still caches normally
+    (pkg / "plain.py").write_text("def ok():\n    return 1\n", encoding="utf-8")
+    assert fake_mod.extract_jit_ast_playbook(ws, ["pkg/plain.py"]) == {}
+    assert len(ast_cache._JIT_PLAYBOOK_CACHE) == 1
+
+    # Remove DROP_ME from helper modules WITHOUT touching the wildcard-importing files
+    helper_pkg.write_text("KEEP_ME = 2\n", encoding="utf-8")
+    helper_root.write_text("KEEP_ME = 2\n", encoding="utf-8")
+
+    # Wrapped extract_jit_ast_playbook must immediately surface DROP_ME for all three cases
+    pb_wild_after = fake_mod.extract_jit_ast_playbook(ws, ["pkg/use_wild.py"])
+    assert "DROP_ME" in str(pb_wild_after)
+
+    pb_nospace_after = fake_mod.extract_jit_ast_playbook(ws, ["pkg/use_wild_nospace.py"])
+    assert "DROP_ME" in str(pb_nospace_after)
+
+    pb_root_after = fake_mod.extract_jit_ast_playbook(ws, ["use_root_wild.py"])
+    assert "DROP_ME" in str(pb_root_after)

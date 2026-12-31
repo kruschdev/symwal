@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import builtins
 import hashlib
+import os
 import re
 from pathlib import Path
 
@@ -306,3 +307,46 @@ def _is_test_filepath(rel: str) -> bool:
         or fname.endswith("_test.py")
         or fname in {"test.js", "test.mjs", "test.cjs", "test.ts", "conftest.py"}
     )
+
+
+def sqlite_safe_text(s: str) -> str:
+    """Return `s` unchanged if valid UTF-8; otherwise encode raw OS bytes deterministically into reversible ASCII-safe text."""
+    try:
+        s.encode("utf-8")
+        return s
+    except UnicodeEncodeError:
+        raw = os.fsencode(s)
+        parts: list[str] = []
+        for b in raw:
+            if 0x20 <= b <= 0x7E and b != 0x25:
+                parts.append(chr(b))
+            else:
+                parts.append(f"%{b:02X}")
+        return "surr:" + "".join(parts)
+
+
+def decode_sqlite_safe_text(s: str) -> str:
+    """Reverse `sqlite_safe_text` encoding back to OS path text; fall back to `s` if malformed."""
+    if not s.startswith("surr:"):
+        return s
+    body = s[5:]
+    buf = bytearray()
+    i = 0
+    n = len(body)
+    try:
+        while i < n:
+            ch = body[i]
+            if ch == "%":
+                if i + 2 >= n:
+                    return s
+                hex2 = body[i + 1 : i + 3]
+                if not all(c in "0123456789abcdefABCDEF" for c in hex2):
+                    return s
+                buf.append(int(hex2, 16))
+                i += 3
+            else:
+                buf.extend(ch.encode("utf-8"))
+                i += 1
+        return os.fsdecode(bytes(buf))
+    except (ValueError, UnicodeEncodeError):
+        return s

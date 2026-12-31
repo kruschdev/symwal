@@ -27,7 +27,12 @@ from symwal.graph.indexer import (
     _code_start_line,
     _format_args_sig,
 )
-from symwal.text import _is_secondary_sweep_entry, _is_test_filepath, _split_physical_lines
+from symwal.text import (
+    _is_secondary_sweep_entry,
+    _is_test_filepath,
+    _split_physical_lines,
+    decode_sqlite_safe_text,
+)
 
 _cached_ast = _CachedAstProxy()
 _ISO_LOCALE_DIR_RE = re.compile(r"[a-z]{2}(?:-[a-z]{2,4})?", re.IGNORECASE)
@@ -186,6 +191,21 @@ def _find_large_docstring_ranges(raw_text: str, min_doc_lines: int = 12) -> list
     return _get_cached_docstring_ranges(raw_text, min_doc_lines=min_doc_lines)
 
 
+def _resolve_repo_rel(root_resolved: Path, rel_path: str) -> tuple[str, Path] | None:
+    rel_clean = rel_path.strip()
+    try:
+        cand = root_resolved / rel_clean
+        if rel_clean.startswith("surr:") and not cand.exists():
+            rel_clean = decode_sqlite_safe_text(rel_clean)
+            cand = root_resolved / rel_clean
+        target = cand.resolve()
+        if not target.is_relative_to(root_resolved):
+            return None
+        return rel_clean, target
+    except (OSError, ValueError):
+        return None
+
+
 def read_span(
     repo_root: Path,
     rel_path: str,
@@ -195,11 +215,16 @@ def read_span(
     max_line_chars: int = 190,
     fold_docstrings: bool = True,
 ) -> str:
-    rel_clean = rel_path.strip()
     try:
         root_resolved = Path(repo_root).resolve()
-        target = (root_resolved / rel_clean).resolve()
-        if not target.is_relative_to(root_resolved) or not target.is_file():
+    except (OSError, ValueError):
+        return ""
+    resolved = _resolve_repo_rel(root_resolved, rel_path)
+    if resolved is None:
+        return ""
+    rel_clean, target = resolved
+    try:
+        if not target.is_file():
             return ""
         raw_bytes = target.read_bytes()
     except (OSError, ValueError):
@@ -217,7 +242,7 @@ def read_span(
         if hit is not None:
             _READ_SPAN_CACHE.move_to_end(span_cache_key)
             return hit
-        rel_hash = hashlib.blake2b(rel_clean.encode("utf-8"), digest_size=6).hexdigest()
+        rel_hash = hashlib.blake2b(os.fsencode(rel_clean), digest_size=6).hexdigest()
         span_disk_key = f"span:{digest.hex()}:{rel_hash}:{s_i}:{e_i}:{ml_i}:{mc_i}"
         disk_hit = _repo_jit_cache_get(span_disk_key)
         if isinstance(disk_hit, str):
@@ -341,11 +366,15 @@ def fast_literal_grep(
     root_resolved = repo_root.resolve()
     start_dirs: list[tuple[str, Path]] = []
     for rp_item in raw_prefs:
-        sd = (root_resolved / rp_item).resolve() if rp_item else root_resolved
-        if not sd.is_relative_to(root_resolved):
-            continue
+        if rp_item:
+            resolved_pref = _resolve_repo_rel(root_resolved, rp_item)
+            if resolved_pref is None:
+                continue
+            rp_clean, sd = resolved_pref
+        else:
+            rp_clean, sd = "", root_resolved
         if sd.exists():
-            start_dirs.append((rp_item, sd))
+            start_dirs.append((rp_clean, sd))
     if not start_dirs:
         return []
 
@@ -518,8 +547,14 @@ def _polyglot_literal_grep(
     low_pats = [p.lower() for p in expanded_pats[:16]]
     root_resolved = repo_root.resolve()
     pref = path_prefix.strip().strip("/")
-    start_dir = (root_resolved / pref).resolve() if pref else root_resolved
-    if not start_dir.is_relative_to(root_resolved) or not start_dir.exists():
+    if pref:
+        resolved_pref = _resolve_repo_rel(root_resolved, pref)
+        if resolved_pref is None:
+            return []
+        _, start_dir = resolved_pref
+    else:
+        start_dir = root_resolved
+    if not start_dir.exists():
         return []
 
     file_cap = max(1, int(max_files))
