@@ -9,7 +9,7 @@ import time
 from pathlib import Path
 
 from symwal.config import _baseline_ref, _run_git
-from symwal.text import _hash_file_span, _split_physical_lines
+from symwal.text import _hash_file_span, _resolve_repo_path, _split_physical_lines, sqlite_safe_text
 
 
 def write_ticket_superseding(
@@ -165,25 +165,49 @@ def get_ticket_lineage(conn: sqlite3.Connection) -> dict[str, object]:
 
 def certify_span(conn: sqlite3.Connection, repo_root: Path, target_spec: str, note: str = "") -> dict[str, object]:
     """Span `certify` guard: hash a verified source span so subsequent implementer passes are warned if they mutate it."""
-    rel, sep, span = target_spec.strip().partition(":")
-    rel = rel.strip()
-    if not rel:
+    raw = target_spec.strip()
+    if not raw:
         return {"ok": False, "error": "Target path must be non-empty"}
     try:
         root_resolved = Path(repo_root).resolve()
-        p = (root_resolved / rel).resolve()
-        rel = p.relative_to(root_resolved).as_posix()
     except (OSError, ValueError):
-        return {"ok": False, "error": f"Path outside workspace: {rel}"}
+        return {"ok": False, "error": f"Path outside workspace: {raw}"}
+
+    m_sp = re.match(r"^(.*):(L?\d+(?:-L?\d+)?)$", raw)
+    if m_sp:
+        rel_raw, sep, span = m_sp.group(1), ":", m_sp.group(2)
+    else:
+        raw_exists = False
+        if ":" in raw and "\x00" not in raw:
+            with contextlib.suppress(OSError, ValueError):
+                cand = (root_resolved / raw).resolve()
+                raw_exists = cand.is_relative_to(root_resolved) and cand.exists()
+        if ":" in raw and not raw_exists:
+            rel_raw, sep, span = raw.rpartition(":")
+        else:
+            rel_raw, sep, span = raw, "", ""
+
+    rel_raw = rel_raw.strip()
+    if not rel_raw:
+        return {"ok": False, "error": "Target path must be non-empty"}
+    resolved = _resolve_repo_path(root_resolved, rel_raw)
+    if resolved is None:
+        return {"ok": False, "error": f"Path outside workspace: {rel_raw}"}
+    _, p = resolved
     if not p.is_file():
-        return {"ok": False, "error": f"File not found: {rel}"}
+        return {"ok": False, "error": f"File not found: {rel_raw}"}
+    try:
+        real_rel = p.relative_to(root_resolved).as_posix()
+    except ValueError:
+        return {"ok": False, "error": f"Path outside workspace: {rel_raw}"}
+    db_rel = sqlite_safe_text(real_rel)
 
     try:
         total_lines = len(_split_physical_lines(p.read_text(encoding="utf-8", errors="replace")))
     except OSError as exc:
-        return {"ok": False, "error": f"Failed to read {rel}: {exc}"}
+        return {"ok": False, "error": f"Failed to read {db_rel}: {exc}"}
     if total_lines <= 0:
-        return {"ok": False, "error": f"File is empty: {rel}"}
+        return {"ok": False, "error": f"File is empty: {db_rel}"}
 
     if sep:
         span_clean = span.strip()
@@ -195,7 +219,7 @@ def certify_span(conn: sqlite3.Connection, repo_root: Path, target_spec: str, no
         if s_ln > total_lines:
             return {
                 "ok": False,
-                "error": f"Start line {s_ln} out of range (1..{total_lines}) for {rel}",
+                "error": f"Start line {s_ln} out of range (1..{total_lines}) for {db_rel}",
             }
         # Preserve `0-0` -> `1-1` and inverted `15-5` -> `15-15` clamping (`test_audit_fix_security_containment_and_edge_case_regressions`)
         s_ln = max(1, s_ln)
@@ -203,15 +227,15 @@ def certify_span(conn: sqlite3.Connection, repo_root: Path, target_spec: str, no
     else:
         s_ln, e_ln = 1, total_lines
 
-    h = _hash_file_span(root_resolved, rel, s_ln, e_ln)
+    h = _hash_file_span(root_resolved, db_rel, s_ln, e_ln)
     if not h:
-        return {"ok": False, "error": f"Unable to hash span {rel}:{s_ln}-{e_ln}"}
+        return {"ok": False, "error": f"Unable to hash span {db_rel}:{s_ln}-{e_ln}"}
     conn.execute(
         "INSERT OR REPLACE INTO certified_spans(filepath, start_line, end_line, span_hash, note, created_at) VALUES (?, ?, ?, ?, ?, ?)",
-        (rel, s_ln, e_ln, h, note[:140], time.time()),
+        (db_rel, s_ln, e_ln, h, note[:140], time.time()),
     )
     conn.commit()
-    return {"ok": True, "certified": f"{rel}:{s_ln}-{e_ln}", "span_hash": h}
+    return {"ok": True, "certified": f"{db_rel}:{s_ln}-{e_ln}", "span_hash": h}
 
 
 def check_certified_spans(conn: sqlite3.Connection, repo_root: Path) -> list[str]:

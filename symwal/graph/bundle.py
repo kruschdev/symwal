@@ -13,7 +13,13 @@ from symwal.db import _ensure_skill_cards_seeded, _has_fts5
 from symwal.graph.indexer import _format_span_label
 from symwal.graph.ppr import compute_ppr_bridges
 from symwal.graph.spans import fast_literal_grep, read_span
-from symwal.text import _is_secondary_sweep_entry, _is_test_filepath, split_identifier_tokens
+from symwal.text import (
+    _is_secondary_sweep_entry,
+    _is_test_filepath,
+    _strip_span_key,
+    span_key_filepath,
+    split_identifier_tokens,
+)
 
 _PYBOT_NOT_S_STRIP: frozenset[str] = frozenset(
     {"this", "thus", "pass", "class", "args", "kwargs", "cls", "sys", "os", "ws", "is", "as", "us", "status", "alias"}
@@ -684,15 +690,12 @@ def query_compound_bundle(
         if elapsed_qb_s >= 85.0:
             return False
         for sp in seen_peeks:
-            sp_fp, _, sp_rng = sp.partition(":")
-            sp_parts = sp_rng.split("-", 1)
+            m_sp = re.match(r"^(.*):(\d+)-(\d+)$", sp)
             if (
-                sp_fp == fp_chk
-                and len(sp_parts) == 2
-                and sp_parts[0].isdigit()
-                and sp_parts[1].isdigit()
-                and s_chk >= int(sp_parts[0])
-                and e_chk <= int(sp_parts[1])
+                m_sp
+                and m_sp.group(1) == fp_chk
+                and s_chk >= int(m_sp.group(2))
+                and e_chk <= int(m_sp.group(3))
             ):
                 return True
         return False
@@ -741,15 +744,15 @@ def query_compound_bundle(
     )
     if hard_excludes:
         ppr_bridges = [
-            b for b in ppr_bridges if not _is_hard_excluded_path(b.split(":", 1)[0].strip(), hard_excludes)
+            b for b in ppr_bridges if not _is_hard_excluded_path(span_key_filepath(_strip_span_key(b)), hard_excludes)
         ][:ppr_limit]
     if ppr_bridges and peek_windows and max_peek_chars > 1600:
-        p0_fp = ppr_bridges[0].split(":", 1)[0].strip()
+        p0_span = _strip_span_key(ppr_bridges[0])
+        p0_fp = span_key_filepath(p0_span)
         if p0_fp and all(str(w[0]) != p0_fp for w in peek_windows):
-            rng_txt = ppr_bridges[0].split("|", 1)[0].partition(":")[2].strip().split(" ", 1)[0]
-            sp_ppr = rng_txt.split("-", 1)
-            if len(sp_ppr) == 2 and sp_ppr[0].isdigit() and sp_ppr[1].isdigit():
-                p_sl, p_el = int(sp_ppr[0]), int(sp_ppr[1])
+            m_ppr = re.match(r"^.*:(\d+)-(\d+)$", p0_span)
+            if m_ppr:
+                p_sl, p_el = int(m_ppr.group(1)), int(m_ppr.group(2))
                 if not _is_already_peeked(p0_fp, p_sl, p_el):
                     if len(peek_windows) < 3:
                         peek_windows.append([p0_fp, p_sl, p_el])
@@ -775,7 +778,7 @@ def query_compound_bundle(
     prev_tf_row = conn.execute("SELECT value FROM meta WHERE key='init_test_files'").fetchone()
     init_tfs: list[str] = json.loads(prev_tf_row[0]) if prev_tf_row else []
     for _tsc, tent in scored_tst[:6]:
-        tf_rel = tent.split(":", 1)[0].strip()
+        tf_rel = span_key_filepath(_strip_span_key(tent))
         if tf_rel.endswith(".py") and tf_rel not in init_tfs and len(init_tfs) < 6:
             init_tfs.append(tf_rel)
     conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('init_test_files', ?)", (json.dumps(init_tfs),))
@@ -826,9 +829,15 @@ def query_compound_bundle(
         if grep_pats
         else []
     )
+    def _literal_hit_fp_line(lh: str) -> tuple[str, int | None]:
+        m_lh = re.match(r"^(.*?):(\d+):(?: |$)", lh)
+        if m_lh:
+            return m_lh.group(1).strip(), int(m_lh.group(2))
+        return span_key_filepath(lh), None
+
     if hard_excludes and literal_hits:
         literal_hits = [
-            lh for lh in literal_hits if not _is_hard_excluded_path(lh.split(":", 1)[0].strip(), hard_excludes)
+            lh for lh in literal_hits if not _is_hard_excluded_path(_literal_hit_fp_line(lh)[0], hard_excludes)
         ][:lit_limit]
     # BUG-SW-165: Polyglot Turn-1 `auto_peek` fallback when repository has zero `.py` AST matches (e.g. TypeScript/JS/Go/Rust repos)
     added_fallback = False
@@ -837,16 +846,14 @@ def query_compound_bundle(
         for lh in literal_hits:
             if len(auto_peek) >= 3:
                 break
-            parts_lh = lh.split(":", 2)
-            if len(parts_lh) >= 2 and parts_lh[1].isdigit():
-                fp_lh = parts_lh[0].strip()
+            fp_lh, ln_lh = _literal_hit_fp_line(lh)
+            if fp_lh and ln_lh is not None:
                 if (
                     fp_lh.lower().endswith((".md", ".markdown", ".rst", ".txt"))
                     or _is_secondary_sweep_entry(fp_lh)
                     or (_is_test_filepath(fp_lh) and not allow_test_fallback)
                 ):
                     continue
-                ln_lh = int(parts_lh[1])
                 sl_lh, el_lh = max(1, ln_lh - 15), ln_lh + 20
                 if _is_already_peeked(fp_lh, sl_lh, el_lh):
                     continue
@@ -869,11 +876,15 @@ def query_compound_bundle(
     peeked_rels = (
         [f"{w[0]}:{w[1]}-{w[2]}" for w in peek_windows]
         + [f"{x[2]}:{x[3]}-{x[4]}" for x in scored_src[:10]]
-        + [":".join(m.split(":", 2)[:2]) for m in literal_hits[:2]]
+        + [
+            f"{fp_m}:{ln_m}" if ln_m is not None else fp_m
+            for fp_m, ln_m in (_literal_hit_fp_line(m) for m in literal_hits[:2])
+            if fp_m
+        ]
     )
     if hard_excludes:
         peeked_rels = [
-            pr for pr in peeked_rels if not _is_hard_excluded_path(pr.split(":", 1)[0].strip(), hard_excludes)
+            pr for pr in peeked_rels if not _is_hard_excluded_path(span_key_filepath(pr), hard_excludes)
         ]
     global _jit_playbook_extractor
     if _jit_playbook_extractor is None:

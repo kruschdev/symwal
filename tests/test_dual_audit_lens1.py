@@ -42,7 +42,7 @@ from symwal.memory.context import (
     hl_context_revise,
     hl_shift_span_memories,
 )
-from symwal.memory.tickets import certify_span, write_ticket_superseding
+from symwal.memory.tickets import certify_span, check_certified_spans, write_ticket_superseding
 from symwal.text import (
     BUILTIN_NAMES,
     SCRATCH_NAME_RE,
@@ -53,6 +53,7 @@ from symwal.text import (
     _strip_gutter_line_numbers,
     _strip_span_key,
     decode_sqlite_safe_text,
+    is_canonical_sqlite_safe_path,
     span_key_filepath,
     sqlite_safe_text,
 )
@@ -1875,3 +1876,179 @@ def test_r04_l1_4_jit_playbook_cache_scans_beyond_first_12_and_colon_paths(tmp_p
     ast_cache._JIT_PLAYBOOK_CACHE.clear()
     assert fake_mod.extract_jit_ast_playbook(ws, ["a:b.py:1-2"]) == {}
     assert len(ast_cache._JIT_PLAYBOOK_CACHE) == 1
+
+
+def test_r05_l1_1_deleted_surr_no_literal_fallback_and_certify_literal_prefix(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    iso_tmp = tmp_path / "tmp_r05_l1_1"
+    iso_tmp.mkdir()
+    monkeypatch.setattr("symwal.db.tempfile.gettempdir", lambda: str(iso_tmp))
+
+    # 1. Canonical predicate distinguishes canonical keys from non-canonical literal paths
+    raw_surr = os.fsdecode(b"mod_\xff.py")
+    enc_surr = sqlite_safe_text(raw_surr)
+    assert enc_surr == "__symwal_surr__/mod_%FF.py"
+    assert is_canonical_sqlite_safe_path(enc_surr) is True
+    assert is_canonical_sqlite_safe_path("__symwal_surr__/__symwal_surr__/foo.py") is True
+    assert is_canonical_sqlite_safe_path("__symwal_surr__/foo.py") is False
+    assert is_canonical_sqlite_safe_path("__symwal_surr__/pkg/mod.py") is False
+    assert is_canonical_sqlite_safe_path("pkg/mod.py") is False
+
+    # 2. Deleted b"mod_\xff.py" with surviving literal __symwal_surr__/mod_%FF.py NEVER falls back
+    ws_del = tmp_path / "ws_r05_del"
+    ws_del.mkdir()
+    surr_path = ws_del / raw_surr
+    try:
+        surr_path.write_text("def from_bytes():\n    return 1\n", encoding="utf-8")
+    except OSError as exc:
+        pytest.skip(f"OS does not support non-UTF-8 POSIX filenames: {exc}")
+    lit_shadow = ws_del / "__symwal_surr__" / "mod_%FF.py"
+    lit_shadow.parent.mkdir(parents=True, exist_ok=True)
+    # Give identical content so a wrongful fallback would even match the SHA-256 hash!
+    lit_shadow.write_text("def from_bytes():\n    return 1\n", encoding="utf-8")
+
+    conn_del, _ = open_db(ws_del)
+    with contextlib.closing(conn_del):
+        mem = hl_context_remember(
+            conn_del, ws_del, category="span", content="surr_span_marker", anchor_spec=f"{raw_surr}:1-2"
+        )
+        assert mem["ok"] is True
+        assert mem["anchor"] == f"{enc_surr}:1-2"
+        assert mem["span_hash"]
+
+        # Delete the real non-UTF-8 file while literal __symwal_surr__/mod_%FF.py survives
+        surr_path.unlink()
+        ast_cache._READ_SPAN_CACHE.clear()
+        assert read_span(ws_del, enc_surr, 1, 2) == ""
+        fake_mod = types.SimpleNamespace(read_span=read_span)
+        ast_cache._install_sw_core_ast_caches(fake_mod)
+        assert fake_mod.read_span(ws_del, enc_surr, 1, 2) == ""
+        assert _hash_file_span(ws_del, enc_surr, 1, 2) == ""
+
+        ret = hl_context_retrieve(conn_del, ws_del, query="surr_span_marker", limit_tokens=400)
+        by_id = {it["id"]: it for it in ret["items"]}
+        assert by_id[mem["id"]]["drift_status"] == "STALE_DRIFT"
+
+    # 3. Literal __symwal_surr__/foo.py alongside foo.py: certify_span & check_certified_spans stay isolated
+    ws_lit = tmp_path / "ws_r05_lit"
+    ws_lit.mkdir()
+    plain_foo = ws_lit / "foo.py"
+    plain_foo.write_text("PLAIN = 1\nVAL = 2\n", encoding="utf-8")
+    lit_foo = ws_lit / "__symwal_surr__" / "foo.py"
+    lit_foo.parent.mkdir(parents=True, exist_ok=True)
+    lit_foo.write_text("LITERAL = 10\nVAL = 20\n", encoding="utf-8")
+
+    conn_lit, _ = open_db(ws_lit)
+    with contextlib.closing(conn_lit):
+        cert = certify_span(conn_lit, ws_lit, "__symwal_surr__/foo.py:1-2", note="literal_only")
+        assert cert["ok"] is True
+        assert cert["certified"] == "__symwal_surr__/__symwal_surr__/foo.py:1-2"
+        assert cert["span_hash"] == _hash_file_span(ws_lit, "__symwal_surr__/__symwal_surr__/foo.py", 1, 2)
+        assert cert["span_hash"] != _hash_file_span(ws_lit, "foo.py", 1, 2)
+
+        # Mutating plain foo.py must NOT trigger drift on literal __symwal_surr__/foo.py
+        plain_foo.write_text("PLAIN = 999\nVAL = 2\n", encoding="utf-8")
+        assert check_certified_spans(conn_lit, ws_lit) == []
+
+        # Mutating literal __symwal_surr__/foo.py MUST trigger drift
+        lit_foo.write_text("LITERAL = 999\nVAL = 20\n", encoding="utf-8")
+        drifted = check_certified_spans(conn_lit, ws_lit)
+        assert len(drifted) == 1
+        assert "__symwal_surr__/__symwal_surr__/foo.py:1-2" in drifted[0]
+
+        # Colon-containing filename certify_span works & still rejects malformed spans
+        colon_f = ws_lit / "a:b.py"
+        try:
+            colon_f.write_text("C1 = 1\nC2 = 2\n", encoding="utf-8")
+        except OSError:
+            return
+        c_ok = certify_span(conn_lit, ws_lit, "a:b.py:1-2")
+        assert c_ok["ok"] is True and c_ok["certified"] == "a:b.py:1-2"
+        c_bad = certify_span(conn_lit, ws_lit, "a:b.py:bad")
+        assert c_bad["ok"] is False and "Malformed span syntax" in str(c_bad["error"])
+
+
+def test_r05_l1_2_context_nudge_matches_encoded_anchor_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    iso_tmp = tmp_path / "tmp_r05_l1_2"
+    iso_tmp.mkdir()
+    monkeypatch.setattr("symwal.db.tempfile.gettempdir", lambda: str(iso_tmp))
+
+    repo = tmp_path / "repo_r05_nudge"
+    _git_init(repo)
+    (repo / "pkg").mkdir(parents=True)
+    raw_surr_name = os.fsdecode(b"mod_\xff.py")
+    raw_surr_rel = f"pkg/{raw_surr_name}"
+    surr_file = repo / "pkg" / raw_surr_name
+    try:
+        surr_file.write_text("def safe_a():\n    return 1\n", encoding="utf-8")
+    except OSError as exc:
+        pytest.skip(f"OS does not support non-UTF-8 POSIX filenames: {exc}")
+
+    lit_app = repo / "__symwal_surr__" / "app.py"
+    lit_app.parent.mkdir(parents=True, exist_ok=True)
+    lit_app.write_text("def safe_b():\n    return 2\n", encoding="utf-8")
+
+    subprocess.run(["git", "add", "."], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=repo, check=True)
+
+    conn, _ = open_db(repo)
+    with contextlib.closing(conn):
+        inv_surr = hl_context_remember(
+            conn,
+            repo,
+            category="invariant",
+            content="FORBID_TOKEN:DANGEROUS_CALL",
+            anchor_spec=f"{raw_surr_rel}:1-2",
+        )
+        inv_lit = hl_context_remember(
+            conn,
+            repo,
+            category="invariant",
+            content="FORBID_TOKEN:DANGEROUS_CALL",
+            anchor_spec="__symwal_surr__/app.py:1-2",
+        )
+        assert inv_surr["ok"] is True
+        assert inv_surr["anchor"] == "__symwal_surr__/pkg/mod_%FF.py:1-2"
+        assert inv_lit["ok"] is True
+        assert inv_lit["anchor"] == "__symwal_surr__/__symwal_surr__/app.py:1-2"
+
+        # 1. Mutate ONLY non-UTF-8 file with DANGEROUS_CALL -> real git diff caught by nudge
+        surr_file.write_text("def safe_a():\n    return DANGEROUS_CALL()\n", encoding="utf-8")
+        findings_surr = hl_context_nudge(conn, repo)
+        assert any("DANGEROUS_CALL" in msg for msg in findings_surr)
+
+        # Restore non-UTF-8 file, mutate ONLY literal __symwal_surr__/app.py -> caught by nudge
+        surr_file.write_text("def safe_a():\n    return 1\n", encoding="utf-8")
+        lit_app.write_text("def safe_b():\n    return DANGEROUS_CALL()\n", encoding="utf-8")
+        findings_lit = hl_context_nudge(conn, repo)
+        assert any("DANGEROUS_CALL" in msg for msg in findings_lit)
+
+
+def test_r05_l1_3_bundle_deduplicates_colon_filename_peeks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    iso_tmp = tmp_path / "tmp_r05_l1_3"
+    iso_tmp.mkdir()
+    monkeypatch.setattr("symwal.db.tempfile.gettempdir", lambda: str(iso_tmp))
+
+    repo = tmp_path / "repo_r05_colon"
+    (repo / "pkg").mkdir(parents=True)
+    colon_file = repo / "pkg" / "a:b.py"
+    try:
+        colon_file.write_text("def colon_unique_target():\n    return 42\n", encoding="utf-8")
+    except OSError as exc:
+        pytest.skip(f"OS does not support colon filenames: {exc}")
+
+    conn, _ = open_db(repo)
+    with contextlib.closing(conn):
+        ensure_indexed(conn, repo, force=True)
+        b1 = bundle_mod.query_compound_bundle(conn, repo, "colon_unique_target")
+        assert any(k == "pkg/a:b.py:1-2" for k in b1["auto_peek"])
+        assert "already_shown_in_prior_init" not in b1
+
+        b2 = bundle_mod.query_compound_bundle(conn, repo, "colon_unique_target")
+        assert not any(k.startswith("pkg/a:b.py:") for k in b2["auto_peek"])
+        assert "pkg/a:b.py:1-2" in b2.get("already_shown_in_prior_init", [])

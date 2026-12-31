@@ -214,21 +214,19 @@ def _unescape_llm_code_candidates(text: str) -> list[str]:
 
 
 def _resolve_repo_path(root_resolved: Path, rel_path: str) -> tuple[str, Path] | None:
-    """Resolve a repo-relative (possibly `_SURR_PREFIX`-encoded) path safely inside `root_resolved`."""
-    rel_clean = rel_path.strip()
+    """Resolve a repo-relative (possibly canonical `_SURR_PREFIX`-encoded) path safely inside `root_resolved`."""
+    rel_clean = str(rel_path or "").strip()
     if not rel_clean or "\x00" in rel_clean or Path(rel_clean).is_absolute():
         return None
     try:
-        if rel_clean.startswith(_SURR_PREFIX):
+        if is_canonical_sqlite_safe_path(rel_clean):
             decoded = decode_sqlite_safe_text(rel_clean)
-            if decoded != rel_clean:
-                if not decoded or "\x00" in decoded or Path(decoded).is_absolute():
-                    return None
-                dec_target = (root_resolved / decoded).resolve()
-                if not dec_target.is_relative_to(root_resolved):
-                    return None
-                if dec_target.exists():
-                    return decoded, dec_target
+            if not decoded or "\x00" in decoded or Path(decoded).is_absolute():
+                return None
+            dec_target = (root_resolved / decoded).resolve()
+            if not dec_target.is_relative_to(root_resolved):
+                return None
+            return decoded, dec_target
         target = (root_resolved / rel_clean).resolve()
         if not target.is_relative_to(root_resolved):
             return None
@@ -263,50 +261,35 @@ def _parse_anchor_spec(repo_root: Path, anchor_spec: str) -> tuple[str, int, int
     raw = (anchor_spec or "").strip()
     if not raw:
         return ("", 0, 0, "")
-    m = re.match(r"^([^:#]+?)(?:[:#]L?(\d+)(?:-L?(\d+))?)?$", raw)
-    if not m:
-        return ("", 0, 0, "")
-    rel_p = m.group(1).strip().lstrip("/")
+    m = re.match(r"^(.*?)[:#]L?(\d+)(?:-L?(\d+))?$", raw)
+    if m:
+        rel_p = m.group(1).strip().lstrip("/")
+        s_ln = int(m.group(2))
+        e_ln = int(m.group(3)) if m.group(3) else s_ln
+    else:
+        rel_p = raw.lstrip("/")
+        s_ln = 0
+        e_ln = 0
     if not rel_p or "\x00" in rel_p:
         return ("", 0, 0, "")
     try:
         root_resolved = Path(repo_root).resolve()
-        if rel_p.startswith(_SURR_PREFIX):
-            dec_p = decode_sqlite_safe_text(rel_p)
-            if dec_p != rel_p:
-                if not dec_p or "\x00" in dec_p or Path(dec_p).is_absolute():
-                    return ("", 0, 0, "")
-                dec_resolved = (root_resolved / dec_p).resolve()
-                if not dec_resolved.is_relative_to(root_resolved):
-                    return ("", 0, 0, "")
-                if dec_resolved.exists() or not (root_resolved / rel_p).exists():
-                    rel_p = dec_resolved.relative_to(root_resolved).as_posix()
-                else:
-                    lit_resolved = (root_resolved / rel_p).resolve()
-                    if not lit_resolved.is_relative_to(root_resolved):
-                        return ("", 0, 0, "")
-                    rel_p = lit_resolved.relative_to(root_resolved).as_posix()
-            else:
-                resolved = (root_resolved / rel_p).resolve()
-                if not resolved.is_relative_to(root_resolved):
-                    return ("", 0, 0, "")
-                rel_p = resolved.relative_to(root_resolved).as_posix()
-        else:
-            cand = root_resolved / rel_p
-            if rel_p.startswith("workspace/") and not cand.exists():
-                rel_p = rel_p[len("workspace/") :]
-                cand = root_resolved / rel_p
-            resolved = cand.resolve()
-            if not resolved.is_relative_to(root_resolved):
-                return ("", 0, 0, "")
-            rel_p = resolved.relative_to(root_resolved).as_posix()
+        if (
+            rel_p.startswith("workspace/")
+            and not is_canonical_sqlite_safe_path(rel_p)
+            and not (root_resolved / rel_p).exists()
+        ):
+            rel_p = rel_p[len("workspace/") :]
+        resolved = _resolve_repo_path(root_resolved, rel_p)
+        if resolved is None:
+            return ("", 0, 0, "")
+        _, target = resolved
+        real_rel = target.relative_to(root_resolved).as_posix()
     except (OSError, ValueError):
         return ("", 0, 0, "")
-    if not rel_p or rel_p == ".":
+    if not real_rel or real_rel == ".":
         return ("", 0, 0, "")
-    db_rel_p = sqlite_safe_text(rel_p)
-    s_ln = int(m.group(2)) if m.group(2) else 0
-    e_ln = int(m.group(3)) if m.group(3) else s_ln
+    db_rel_p = sqlite_safe_text(real_rel)
     if s_ln > 0 and e_ln < s_ln:
         e_ln = s_ln
     sh = _compute_span_sha256(root_resolved, db_rel_p, s_ln, e_ln) if s_ln > 0 else ""
@@ -412,3 +395,11 @@ def decode_sqlite_safe_text(s: str) -> str:
         return os.fsdecode(bytes(buf))
     except (ValueError, UnicodeEncodeError):
         return s
+
+
+def is_canonical_sqlite_safe_path(s: str) -> bool:
+    """Return True iff `s` is a canonical `_SURR_PREFIX`-encoded key produced by `sqlite_safe_text`."""
+    if not s.startswith(_SURR_PREFIX):
+        return False
+    dec = decode_sqlite_safe_text(s)
+    return dec != s and sqlite_safe_text(dec) == s

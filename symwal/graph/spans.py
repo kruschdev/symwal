@@ -28,11 +28,10 @@ from symwal.graph.indexer import (
     _format_args_sig,
 )
 from symwal.text import (
-    _SURR_PREFIX,
     _is_secondary_sweep_entry,
     _is_test_filepath,
+    _resolve_repo_path,
     _split_physical_lines,
-    decode_sqlite_safe_text,
     sqlite_safe_text,
 )
 
@@ -194,26 +193,7 @@ def _find_large_docstring_ranges(raw_text: str, min_doc_lines: int = 12) -> list
 
 
 def _resolve_repo_rel(root_resolved: Path, rel_path: str) -> tuple[str, Path] | None:
-    rel_clean = rel_path.strip()
-    if not rel_clean or "\x00" in rel_clean or Path(rel_clean).is_absolute():
-        return None
-    try:
-        if rel_clean.startswith(_SURR_PREFIX):
-            decoded = decode_sqlite_safe_text(rel_clean)
-            if decoded != rel_clean:
-                if not decoded or "\x00" in decoded or Path(decoded).is_absolute():
-                    return None
-                dec_target = (root_resolved / decoded).resolve()
-                if not dec_target.is_relative_to(root_resolved):
-                    return None
-                if dec_target.exists():
-                    return decoded, dec_target
-        target = (root_resolved / rel_clean).resolve()
-        if not target.is_relative_to(root_resolved):
-            return None
-        return rel_clean, target
-    except (OSError, ValueError):
-        return None
+    return _resolve_repo_path(root_resolved, rel_path)
 
 
 def read_span(

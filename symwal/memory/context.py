@@ -605,7 +605,16 @@ def hl_context_nudge(
     added_lines = "\n".join(
         ln[1:] for ln in diff_text.splitlines() if ln.startswith("+") and not ln.startswith("+++")
     )
-    diff_hash = hashlib.sha256(diff_text.encode("utf-8")).hexdigest()[:16] if diff_text.strip() else ""
+    diff_hash = (
+        hashlib.sha256(diff_text.encode("utf-8", errors="surrogateescape")).hexdigest()[:16]
+        if diff_text.strip()
+        else ""
+    )
+    modified_set = set(modified_files) | {sqlite_safe_text(f) for f in modified_files}
+    touched_set = set(touched_in_diff) | {sqlite_safe_text(f) for f in touched_in_diff}
+    added_lookup: dict[str, str] = {sqlite_safe_text(k): v for k, v in added_by_file.items()}
+    for k, v in added_by_file.items():
+        added_lookup.setdefault(k, v)
     findings: list[str] = []
 
     def _push_finding(msg: str) -> None:
@@ -629,14 +638,14 @@ def hl_context_nudge(
             )
         if "MUST_TOUCH:" in txt_s and modified_files:
             for req_p in re.findall(r"MUST_TOUCH:([A-Za-z0-9_./-]+)", txt_s):
-                if req_p not in modified_files:
+                if req_p not in modified_set and sqlite_safe_text(req_p) not in modified_set:
                     _push_finding(
                         f"ContextNudgeWarning: Active invariant requires touching '{req_p}', which is absent from modified files {modified_files[:4]}."
                     )
 
         if ap_s:
-            ap_touched = (ap_s in modified_files) or (ap_s in touched_in_diff)
-            scoped_added = added_by_file.get(ap_s, "") if touched_in_diff else (added_lines if ap_touched else "")
+            ap_touched = (ap_s in modified_set) or (ap_s in touched_set)
+            scoped_added = added_lookup.get(ap_s, "") if touched_set else (added_lines if ap_touched else "")
         else:
             ap_touched = bool(diff_text.strip() or modified_files)
             scoped_added = added_lines
