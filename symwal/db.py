@@ -134,133 +134,167 @@ _VALID_MEMORY_CATEGORIES: frozenset[str] = frozenset({"invariant", "decision", "
 
 
 def _has_fts5(conn: sqlite3.Connection) -> bool:
-    row = conn.execute("SELECT value FROM meta WHERE key='fts5_enabled'").fetchone()
+    try:
+        row = conn.execute("SELECT value FROM meta WHERE key='fts5_enabled'").fetchone()
+    except sqlite3.OperationalError:
+        return False
     return bool(row and row[0] == "1")
 
 
+def _rebuild_symbols_fts_if_needed(conn: sqlite3.Connection) -> bool:
+    """If FTS5 is enabled and `symbols` has rows while `symbols_fts` is empty, backfill `symbols_fts`."""
+    if not _has_fts5(conn):
+        return False
+    try:
+        sym_cnt = int(conn.execute("SELECT COUNT(*) FROM symbols").fetchone()[0])
+        if sym_cnt <= 0:
+            return False
+        fts_cnt = int(conn.execute("SELECT COUNT(*) FROM symbols_fts").fetchone()[0])
+        if fts_cnt > 0:
+            return False
+        conn.execute(
+            "INSERT INTO symbols_fts(sym_id, filepath, qualname, tokens, signature) "
+            "SELECT CAST(id AS TEXT), filepath, qualname, tokens, signature FROM symbols"
+        )
+        return True
+    except sqlite3.Error:
+        return False
+
+
 def open_db(repo_root: Path) -> tuple[sqlite3.Connection, Path]:
+    repo_root = Path(repo_root).resolve()
     ws_hash = workspace_hash(repo_root)
     db_path = Path(tempfile.gettempdir()) / f"symwal_{ws_hash}.sqlite"
     conn = sqlite3.connect(str(db_path), timeout=15.0)
     try:
-        conn.execute("PRAGMA journal_mode=WAL")
-    except sqlite3.Error:
+        try:
+            conn.execute("PRAGMA journal_mode=WAL")
+        except sqlite3.Error:
+            with contextlib.suppress(sqlite3.Error):
+                conn.execute("PRAGMA journal_mode=MEMORY")
         with contextlib.suppress(sqlite3.Error):
-            conn.execute("PRAGMA journal_mode=MEMORY")
-    with contextlib.suppress(sqlite3.Error):
-        conn.execute("PRAGMA synchronous=NORMAL")
-        conn.execute("PRAGMA busy_timeout=10000")
-    conn.executescript(
-        """
-        CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
-        CREATE TABLE IF NOT EXISTS files (
-            filepath TEXT PRIMARY KEY,
-            mtime_ns INTEGER NOT NULL,
-            size INTEGER NOT NULL
-        );
-        CREATE TABLE IF NOT EXISTS symbols (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            filepath TEXT NOT NULL,
-            is_test INTEGER NOT NULL,
-            is_overload INTEGER NOT NULL DEFAULT 0,
-            kind TEXT NOT NULL,
-            qualname TEXT NOT NULL,
-            tokens TEXT NOT NULL,
-            start_line INTEGER NOT NULL,
-            code_start_line INTEGER NOT NULL DEFAULT 1,
-            end_line INTEGER NOT NULL,
-            signature TEXT NOT NULL
-        );
-        CREATE INDEX IF NOT EXISTS idx_sym_file ON symbols(filepath);
-        CREATE INDEX IF NOT EXISTS idx_sym_qual ON symbols(qualname);
-        CREATE TABLE IF NOT EXISTS calls (
-            caller_file TEXT NOT NULL,
-            caller_qual TEXT NOT NULL,
-            caller_line INTEGER NOT NULL,
-            callee_name TEXT NOT NULL
-        );
-        CREATE INDEX IF NOT EXISTS idx_calls_file ON calls(caller_file);
-        CREATE INDEX IF NOT EXISTS idx_calls_callee ON calls(callee_name);
-        CREATE TABLE IF NOT EXISTS spec_state (
-            key TEXT PRIMARY KEY,
-            value TEXT NOT NULL,
-            updated_at REAL NOT NULL
-        );
-        CREATE TABLE IF NOT EXISTS tickets (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            status TEXT NOT NULL,
-            supersedes_id INTEGER,
-            spec_text TEXT NOT NULL,
-            superseded_reason TEXT NOT NULL DEFAULT '',
-            git_diff_stat TEXT NOT NULL DEFAULT '',
-            created_at REAL NOT NULL
-        );
-        CREATE INDEX IF NOT EXISTS idx_tickets_status ON tickets(status);
-        CREATE TABLE IF NOT EXISTS certified_spans (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            filepath TEXT NOT NULL,
-            start_line INTEGER NOT NULL,
-            end_line INTEGER NOT NULL,
-            span_hash TEXT NOT NULL,
-            note TEXT NOT NULL DEFAULT '',
-            created_at REAL NOT NULL,
-            UNIQUE(filepath, start_line, end_line)
-        );
-        CREATE TABLE IF NOT EXISTS attempts (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            target TEXT NOT NULL,
-            outcome TEXT NOT NULL,
-            note TEXT NOT NULL,
-            created_at REAL NOT NULL
-        );
-        CREATE TABLE IF NOT EXISTS skill_cards (
-            card_id TEXT PRIMARY KEY,
-            title TEXT NOT NULL,
-            repo_markers TEXT NOT NULL,
-            require_trigger INTEGER NOT NULL DEFAULT 0,
-            triggers TEXT NOT NULL,
-            guidance TEXT NOT NULL
-        );
-        CREATE TABLE IF NOT EXISTS memories (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            category TEXT NOT NULL,
-            status TEXT NOT NULL DEFAULT 'ACTIVE',
-            supersedes_id INTEGER,
-            content TEXT NOT NULL,
-            anchor_path TEXT NOT NULL DEFAULT '',
-            start_line INTEGER NOT NULL DEFAULT 0,
-            end_line INTEGER NOT NULL DEFAULT 0,
-            span_hash TEXT NOT NULL DEFAULT '',
-            reason TEXT NOT NULL DEFAULT '',
-            created_at REAL NOT NULL
-        );
-        CREATE INDEX IF NOT EXISTS idx_memories_status ON memories(status, category);
-        """
-    )
-    sym_cols = {r[1] for r in conn.execute("PRAGMA table_info(symbols)").fetchall()}
-    if "code_start_line" not in sym_cols:
-        conn.execute("ALTER TABLE symbols ADD COLUMN code_start_line INTEGER NOT NULL DEFAULT 1")
-    conn.execute("INSERT OR IGNORE INTO meta(key, value) VALUES ('task_started_at', ?)", (str(time.time()),))
-    try:
-        conn.execute(
-            "CREATE VIRTUAL TABLE IF NOT EXISTS symbols_fts USING fts5(sym_id UNINDEXED, filepath, qualname, tokens, signature)"
+            conn.execute("PRAGMA synchronous=NORMAL")
+            conn.execute("PRAGMA busy_timeout=10000")
+        conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
+            CREATE TABLE IF NOT EXISTS files (
+                filepath TEXT PRIMARY KEY,
+                mtime_ns INTEGER NOT NULL,
+                size INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS symbols (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                filepath TEXT NOT NULL,
+                is_test INTEGER NOT NULL,
+                is_overload INTEGER NOT NULL DEFAULT 0,
+                kind TEXT NOT NULL,
+                qualname TEXT NOT NULL,
+                tokens TEXT NOT NULL,
+                start_line INTEGER NOT NULL,
+                code_start_line INTEGER NOT NULL DEFAULT 1,
+                end_line INTEGER NOT NULL,
+                signature TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_sym_file ON symbols(filepath);
+            CREATE INDEX IF NOT EXISTS idx_sym_qual ON symbols(qualname);
+            CREATE TABLE IF NOT EXISTS calls (
+                caller_file TEXT NOT NULL,
+                caller_qual TEXT NOT NULL,
+                caller_line INTEGER NOT NULL,
+                callee_name TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_calls_file ON calls(caller_file);
+            CREATE INDEX IF NOT EXISTS idx_calls_callee ON calls(callee_name);
+            CREATE TABLE IF NOT EXISTS spec_state (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL,
+                updated_at REAL NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS tickets (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                status TEXT NOT NULL,
+                supersedes_id INTEGER,
+                spec_text TEXT NOT NULL,
+                superseded_reason TEXT NOT NULL DEFAULT '',
+                git_diff_stat TEXT NOT NULL DEFAULT '',
+                created_at REAL NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_tickets_status ON tickets(status);
+            CREATE TABLE IF NOT EXISTS certified_spans (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                filepath TEXT NOT NULL,
+                start_line INTEGER NOT NULL,
+                end_line INTEGER NOT NULL,
+                span_hash TEXT NOT NULL,
+                note TEXT NOT NULL DEFAULT '',
+                created_at REAL NOT NULL,
+                UNIQUE(filepath, start_line, end_line)
+            );
+            CREATE TABLE IF NOT EXISTS attempts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                target TEXT NOT NULL,
+                outcome TEXT NOT NULL,
+                note TEXT NOT NULL,
+                created_at REAL NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS skill_cards (
+                card_id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                repo_markers TEXT NOT NULL,
+                require_trigger INTEGER NOT NULL DEFAULT 0,
+                triggers TEXT NOT NULL,
+                guidance TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS memories (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                category TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'ACTIVE',
+                supersedes_id INTEGER,
+                content TEXT NOT NULL,
+                anchor_path TEXT NOT NULL DEFAULT '',
+                start_line INTEGER NOT NULL DEFAULT 0,
+                end_line INTEGER NOT NULL DEFAULT 0,
+                span_hash TEXT NOT NULL DEFAULT '',
+                reason TEXT NOT NULL DEFAULT '',
+                created_at REAL NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_memories_status ON memories(status, category);
+            """
         )
-        conn.execute(
-            "CREATE VIRTUAL TABLE IF NOT EXISTS skill_cards_fts USING fts5(card_id UNINDEXED, title, triggers, guidance)"
-        )
-        conn.execute(
-            "CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(mem_id UNINDEXED, category, content, anchor_path)"
-        )
-        conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('fts5_enabled', '1')")
-    except sqlite3.OperationalError:
-        conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('fts5_enabled', '0')")
-    _ensure_skill_cards_seeded(conn)
-    conn.commit()
-    return conn, db_path
+        sym_cols = {r[1] for r in conn.execute("PRAGMA table_info(symbols)").fetchall()}
+        if "code_start_line" not in sym_cols:
+            conn.execute("ALTER TABLE symbols ADD COLUMN code_start_line INTEGER NOT NULL DEFAULT 1")
+        conn.execute("INSERT OR IGNORE INTO meta(key, value) VALUES ('task_started_at', ?)", (str(time.time()),))
+        try:
+            conn.execute(
+                "CREATE VIRTUAL TABLE IF NOT EXISTS symbols_fts USING fts5(sym_id UNINDEXED, filepath, qualname, tokens, signature)"
+            )
+            conn.execute(
+                "CREATE VIRTUAL TABLE IF NOT EXISTS skill_cards_fts USING fts5(card_id UNINDEXED, title, triggers, guidance)"
+            )
+            conn.execute(
+                "CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(mem_id UNINDEXED, category, content, anchor_path)"
+            )
+            conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('fts5_enabled', '1')")
+        except sqlite3.OperationalError:
+            conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('fts5_enabled', '0')")
+        _rebuild_symbols_fts_if_needed(conn)
+        _ensure_skill_cards_seeded(conn)
+        conn.commit()
+        return conn, db_path
+    except BaseException:
+        with contextlib.suppress(sqlite3.Error):
+            if conn.in_transaction:
+                conn.rollback()
+        with contextlib.suppress(sqlite3.Error):
+            conn.close()
+        raise
 
 
 def _ensure_skill_cards_seeded(conn: sqlite3.Connection) -> None:
     """Seed SQLite `skill_cards` + `skill_cards_fts` from `references/skill_playbooks.json` (with embedded fallback, `ARCH-SW-188`)."""
+    was_in_tx = conn.in_transaction
     conn.execute(
         """
         CREATE TABLE IF NOT EXISTS skill_cards (
@@ -281,6 +315,8 @@ def _ensure_skill_cards_seeded(conn: sqlite3.Connection) -> None:
             )
     existing_cnt = int(conn.execute("SELECT COUNT(*) FROM skill_cards").fetchone()[0])
     if existing_cnt >= len(_FALLBACK_SKILL_PLAYBOOKS):
+        if not was_in_tx and conn.in_transaction:
+            conn.commit()
         return
     cards: list[dict[str, object]] = list(_FALLBACK_SKILL_PLAYBOOKS)
     bundled_json = Path(__file__).resolve().parent / "core" / "references" / "skill_playbooks.json"
@@ -316,6 +352,8 @@ def _ensure_skill_cards_seeded(conn: sqlite3.Connection) -> None:
                     "INSERT INTO skill_cards_fts(card_id, title, triggers, guidance) VALUES (?, ?, ?, ?)",
                     (cid, title, split_identifier_tokens(triggers), guidance),
                 )
+    if not was_in_tx and conn.in_transaction:
+        conn.commit()
 
 
 def _ensure_extra_skill_cards_seeded(conn: sqlite3.Connection) -> None:
@@ -345,9 +383,23 @@ def _ensure_extra_skill_cards_seeded(conn: sqlite3.Connection) -> None:
 
 def _ensure_memories_table(conn: sqlite3.Connection) -> None:
     """Ensure `memories` (and optional `memories_fts`) exist even when external callers (`SymWALStore`) open custom DB connections."""
-    conn.executescript(
+    exists = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='memories'"
+    ).fetchone()
+    if exists is not None:
+        if _has_fts5(conn):
+            fts_exists = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='memories_fts'"
+            ).fetchone()
+            if fts_exists is None:
+                with contextlib.suppress(sqlite3.Error):
+                    conn.execute(
+                        "CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(mem_id UNINDEXED, category, content, anchor_path)"
+                    )
+        return
+    conn.execute("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT)")
+    conn.execute(
         """
-        CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
         CREATE TABLE IF NOT EXISTS memories (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             category TEXT NOT NULL,
@@ -360,10 +412,10 @@ def _ensure_memories_table(conn: sqlite3.Connection) -> None:
             span_hash TEXT NOT NULL DEFAULT '',
             reason TEXT NOT NULL DEFAULT '',
             created_at REAL NOT NULL
-        );
-        CREATE INDEX IF NOT EXISTS idx_memories_status ON memories(status, category);
+        )
         """
     )
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_memories_status ON memories(status, category)")
     if _has_fts5(conn):
         with contextlib.suppress(sqlite3.Error):
             conn.execute(

@@ -7,6 +7,7 @@ import copy
 import hashlib
 import json
 import os
+import re
 import sqlite3
 import time
 from collections import OrderedDict
@@ -252,35 +253,68 @@ def _install_sw_core_ast_caches(sw_core_mod: Any, ensure_indexed_fn: Any = None)
         ) -> dict[str, object]:
             norm_paths = tuple(str(rp).strip() for rp in rel_paths)
             py_rels: list[str] = []
+            norm_py_entries: list[str] = []
             for rp in norm_paths:
-                rel = rp.partition(":")[0].strip()
+                raw_rel, sep, span = rp.partition(":")
+                rel = raw_rel.strip().lstrip("/")
                 if rel.startswith("docs_src/"):
                     return orig_jit(repo_root, rel_paths, for_implementer=for_implementer)
-                if rel.endswith(".py") and rel not in py_rels:
-                    py_rels.append(rel)
+                if rel.endswith(".py"):
+                    if rel not in py_rels:
+                        py_rels.append(rel)
+                    norm_entry = f"{rel}:{span.strip()}" if (sep and span.strip()) else rel
+                    if norm_entry not in norm_py_entries:
+                        norm_py_entries.append(norm_entry)
             if not py_rels:
                 return orig_jit(repo_root, rel_paths, for_implementer=for_implementer)
             sweep_mode = _SWEEP_NORMALIZE_JIT_PATHS.get()
             unique_py_rels = tuple(sorted(py_rels[:12])) if sweep_mode else tuple(py_rels[:12])
-            root_resolved = repo_root.resolve()
+            sweep_entries = tuple(sorted(norm_py_entries[:12]))
+            root_resolved = Path(repo_root).resolve()
             stat_sig: list[tuple[str, int, int]] = []
             for rel in unique_py_rels:
-                p = (root_resolved / rel).resolve()
                 try:
+                    p = (root_resolved / rel).resolve()
                     p.relative_to(root_resolved)
                     st = p.stat()
                     stat_sig.append((rel, int(st.st_mtime_ns), int(st.st_size)))
                 except (ValueError, OSError):
                     stat_sig.append((rel, -1, -1))
-            cache_paths = unique_py_rels if sweep_mode else norm_paths
-            call_paths = list(unique_py_rels) if sweep_mode else rel_paths
+            cache_paths = sweep_entries if sweep_mode else norm_paths
+            call_paths = list(sweep_entries) if sweep_mode else rel_paths
             key = (str(root_resolved), cache_paths, bool(for_implementer), bool(sweep_mode), tuple(stat_sig))
             hit = _JIT_PLAYBOOK_CACHE.get(key)
             if hit is not None:
                 _JIT_PLAYBOOK_CACHE.move_to_end(key)
                 return copy.deepcopy(hit)
             res = orig_jit(repo_root, call_paths, for_implementer=for_implementer)
-            _lru_put(_JIT_PLAYBOOK_CACHE, key, copy.deepcopy(res), max_size=_JIT_PLAYBOOK_CACHE_MAX)
+            has_broad_except = False
+            if isinstance(res, dict) and (
+                "CRITICAL_SILENT_IMPORT_ROOT_CAUSE" in res or "_silent_submodule_targets" in res
+            ):
+                has_broad_except = True
+            else:
+                for rel in unique_py_rels:
+                    if len(Path(rel).parts) < 2:
+                        continue
+                    matched_summary = next(
+                        (v for (_d, r), v in reversed(_JIT_FILE_SUMMARY_CACHE.items()) if r == rel),
+                        None,
+                    )
+                    if isinstance(matched_summary, dict):
+                        if matched_summary.get("has_broad_except"):
+                            has_broad_except = True
+                            break
+                    else:
+                        with contextlib.suppress(OSError, ValueError):
+                            p = (root_resolved / rel).resolve()
+                            if p.is_relative_to(root_resolved) and p.is_file():
+                                txt = p.read_text(encoding="utf-8", errors="replace")
+                                if re.search(r"\bexcept\s*(?::|(?:Exception|BaseException)\b)", txt):
+                                    has_broad_except = True
+                                    break
+            if not has_broad_except:
+                _lru_put(_JIT_PLAYBOOK_CACHE, key, copy.deepcopy(res), max_size=_JIT_PLAYBOOK_CACHE_MAX)
             return res
 
         _cached_extract_jit_ast_playbook._symwal_cached = True  # type: ignore[attr-defined]

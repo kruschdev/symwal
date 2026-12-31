@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import builtins
 import hashlib
 import re
@@ -16,15 +17,80 @@ BUILTIN_NAMES = set(dir(builtins)) | {
     "__all__",
     "__annotations__",
     "__class__",
-    "TYPE_CHECKING",
 }
 SCRATCH_NAME_RE = re.compile(
-    r"^(\.adk_exec_|repro|reproduce|scratch|tmp|temp|debug|_tmp|verify|check|poc|issue_|bug_|demo_|sample_|test_repro|pinpoint|bisect|stall_|bench_|profile_).*|.*\.(pyc|pyo|bak|orig|rej|swp|coverage|log|out|tmp)$",
+    r"^(?:(?:\.adk_exec_|issue_|bug_|demo_|sample_|stall_|bench_|profile_).*|(?:repro|reproduce|scratch|tmp|temp|debug|_tmp|verify|check|poc|test_repro|pinpoint|bisect)(?:[._\d-].*|$))|.*\.(?:pyc|pyo|bak|orig|rej|swp|coverage|log|out|tmp)$",
     re.IGNORECASE,
 )
 IDENT_SPLIT_RE = re.compile(r"[A-Z]?[a-z0-9]+|[A-Z]+(?=[A-Z][a-z]|\b)")
 
 _SWEEP_SECONDARY_PREFIXES = ("benchmark/", "benchmarks/", "examples/", "fixtures/", "docs/")
+_GUTTER_STMT_RE = re.compile(
+    r"^(?:def |async def |class |return\b|raise\b|if |elif |else:|for |async for |while |with |async with |try:|except\b|finally:|match |case |import |from |@|pass\b|break\b|continue\b|assert\b|del\b|yield\b|global\b|nonlocal\b)"
+)
+
+
+def _split_physical_lines(text: str) -> list[str]:
+    """Split text strictly on CRLF/LF (preserving `\\x0c`/`\\u2028` inside lines so indices match Python AST lineno)."""
+    if not text:
+        return []
+    if text.endswith("\r\n"):
+        text = text[:-2]
+    elif text.endswith("\n"):
+        text = text[:-1]
+    return re.split(r"\r\n|\n", text)
+
+
+def _looks_like_dict_literal_slice(text: str, non_empty: list[str], target_start_line: int, first_num: int) -> bool:
+    """Return True when sequential `N: ...` lines parse as valid dict entries rather than code gutter lines."""
+    bodies = [re.sub(r"^[ \t]*\d{1,5}: ?", "", ln.rstrip("\r\n"), count=1) for ln in non_empty]
+    if any(_GUTTER_STMT_RE.match(b.lstrip()) for b in bodies):
+        return False
+    # Flush-left gutter with indented code block matching target_start_line is genuine code gutter
+    if target_start_line > 0 and first_num == target_start_line and all(
+        re.match(r"^\d{1,5}:[ ]{2,}", ln) for ln in non_empty
+    ):
+        return False
+    for candidate in (f"{{\n{text}\n}}", f"{{\n{text}\n"):
+        try:
+            tree = ast.parse(candidate)
+        except SyntaxError:
+            continue
+        if (
+            len(tree.body) == 1
+            and isinstance(tree.body[0], ast.Expr)
+            and isinstance(tree.body[0].value, ast.Dict)
+        ):
+            return True
+    return False
+
+
+def _looks_like_bitwise_expr_slice(text: str, non_empty: list[str], target_start_line: int, first_num: int) -> bool:
+    """Return True when sequential `N | ...` lines parse as bitwise OR expressions rather than pipe gutter lines."""
+    bodies = [re.sub(r"^[ \t]*\d{1,5}[ \t]*\| ?", "", ln.rstrip("\r\n"), count=1) for ln in non_empty]
+    if any(_GUTTER_STMT_RE.match(b.lstrip()) for b in bodies):
+        return False
+    if target_start_line > 0 and first_num == target_start_line and all(
+        re.match(r"^\d{1,5}[ \t]*\|[ ]{2,}", ln) for ln in non_empty
+    ):
+        return False
+    for candidate in (f"[\n{text}\n]", f"(\n{text}\n)"):
+        try:
+            tree = ast.parse(candidate)
+        except SyntaxError:
+            continue
+        if (
+            len(tree.body) == 1
+            and isinstance(tree.body[0], ast.Expr)
+            and isinstance(tree.body[0].value, (ast.List, ast.Tuple))
+            and tree.body[0].value.elts
+            and all(
+                isinstance(el, ast.BinOp) and isinstance(el.op, ast.BitOr)
+                for el in tree.body[0].value.elts
+            )
+        ):
+            return True
+    return False
 
 
 def split_identifier_tokens(text: str) -> str:
@@ -47,27 +113,38 @@ def _strip_gutter_line_numbers(text: str, target_start_line: int = 0) -> str:
     non_empty = [ln for ln in lines if ln.strip()]
     if not non_empty:
         return text
-    if all(re.match(r"^[ \t]*\d{1,5}[ \t]*\| ?", ln) for ln in non_empty):
-        return "".join(re.sub(r"^[ \t]*\d{1,5}[ \t]*\| ?", "", ln, count=1) for ln in lines)
+    pipe_nums: list[int] = []
+    for ln in non_empty:
+        mp = re.match(r"^[ \t]*(\d{1,5})[ \t]*\|(?:[ \t]|$)", ln.rstrip("\r\n"))
+        if not mp:
+            pipe_nums = []
+            break
+        pipe_nums.append(int(mp.group(1)))
+    if len(pipe_nums) >= 2 and all(pipe_nums[i] == pipe_nums[i - 1] + 1 for i in range(1, len(pipe_nums))):
+        if not _looks_like_bitwise_expr_slice(text, non_empty, target_start_line, pipe_nums[0]):
+            return "".join(re.sub(r"^[ \t]*\d{1,5}[ \t]*\| ?", "", ln, count=1) for ln in lines)
+        return text
+    if len(pipe_nums) == 1 and target_start_line > 0 and pipe_nums[0] == target_start_line:
+        body0 = re.sub(r"^[ \t]*\d{1,5}[ \t]*\| ?", "", non_empty[0].rstrip("\r\n"), count=1).lstrip()
+        if _GUTTER_STMT_RE.match(body0):
+            return "".join(re.sub(r"^[ \t]*\d{1,5}[ \t]*\| ?", "", ln, count=1) for ln in lines)
+        return text
+
     colon_nums: list[int] = []
     for ln in non_empty:
-        m = re.match(r"^[ \t]*(\d{1,5}):(?: |$)", ln)
+        m = re.match(r"^[ \t]*(\d{1,5}):(?: |$)", ln.rstrip("\r\n"))
         if not m:
             colon_nums = []
             break
         colon_nums.append(int(m.group(1)))
     if len(colon_nums) >= 2 and all(colon_nums[i] == colon_nums[i - 1] + 1 for i in range(1, len(colon_nums))):
-        return "".join(re.sub(r"^[ \t]*\d{1,5}: ?", "", ln, count=1) for ln in lines)
-    if (
-        len(colon_nums) == 1
-        and target_start_line > 0
-        and colon_nums[0] == target_start_line
-        and re.match(
-            r"^[ \t]*\d{1,5}:[ \t]+(?:def |async def |class |return\b|raise\b|if |elif |else:|for |while |with |try:|except\b|import |from |@)",
-            non_empty[0],
-        )
-    ):
-        return "".join(re.sub(r"^[ \t]*\d{1,5}: ?", "", ln, count=1) for ln in lines)
+        if not _looks_like_dict_literal_slice(text, non_empty, target_start_line, colon_nums[0]):
+            return "".join(re.sub(r"^[ \t]*\d{1,5}: ?", "", ln, count=1) for ln in lines)
+        return text
+    if len(colon_nums) == 1 and target_start_line > 0 and colon_nums[0] == target_start_line:
+        body0 = re.sub(r"^[ \t]*\d{1,5}: ?", "", non_empty[0].rstrip("\r\n"), count=1).lstrip()
+        if _GUTTER_STMT_RE.match(body0):
+            return "".join(re.sub(r"^[ \t]*\d{1,5}: ?", "", ln, count=1) for ln in lines)
     return text
 
 
@@ -124,18 +201,19 @@ def _unescape_llm_code_candidates(text: str) -> list[str]:
 def _compute_span_sha256(repo_root: Path, rel_path: str, start_line: int, end_line: int) -> str:
     if not rel_path or start_line <= 0:
         return ""
-    p = (repo_root / rel_path).resolve()
     try:
-        if not p.is_relative_to(repo_root.resolve()) or not p.is_file():
+        root_resolved = Path(repo_root).resolve()
+        p = (root_resolved / rel_path).resolve()
+        if not p.is_relative_to(root_resolved) or not p.is_file():
             return ""
-        lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
+        lines = _split_physical_lines(p.read_text(encoding="utf-8", errors="replace"))
         if start_line > len(lines):
             return "OUT_OF_RANGE"
         sl = max(1, start_line)
         el = min(len(lines), max(sl, end_line))
         chunk = "\n".join(lines[sl - 1 : el])
         return hashlib.sha256(chunk.encode("utf-8")).hexdigest()[:16]
-    except Exception:
+    except (OSError, ValueError):
         return ""
 
 
@@ -147,28 +225,45 @@ def _parse_anchor_spec(repo_root: Path, anchor_spec: str) -> tuple[str, int, int
     if not m:
         return ("", 0, 0, "")
     rel_p = m.group(1).strip().lstrip("/")
-    if rel_p.startswith("workspace/"):
-        rel_p = rel_p[len("workspace/") :]
+    if not rel_p:
+        return ("", 0, 0, "")
+    try:
+        root_resolved = Path(repo_root).resolve()
+        cand = root_resolved / rel_p
+        if rel_p.startswith("workspace/") and not cand.exists():
+            rel_p = rel_p[len("workspace/") :]
+            cand = root_resolved / rel_p
+        resolved = cand.resolve()
+        if not resolved.is_relative_to(root_resolved):
+            return ("", 0, 0, "")
+        rel_p = resolved.relative_to(root_resolved).as_posix()
+    except (OSError, ValueError):
+        return ("", 0, 0, "")
+    if not rel_p or rel_p == ".":
+        return ("", 0, 0, "")
     s_ln = int(m.group(2)) if m.group(2) else 0
     e_ln = int(m.group(3)) if m.group(3) else s_ln
     if s_ln > 0 and e_ln < s_ln:
         e_ln = s_ln
-    sh = _compute_span_sha256(repo_root, rel_p, s_ln, e_ln) if s_ln > 0 else ""
+    sh = _compute_span_sha256(root_resolved, rel_p, s_ln, e_ln) if s_ln > 0 else ""
     return (rel_p, s_ln, e_ln, sh)
 
 
 def _hash_file_span(repo_root: Path, rel: str, s_ln: int, e_ln: int) -> str:
-    root_resolved = repo_root.resolve()
-    p = (root_resolved / rel).resolve()
-    if not p.is_relative_to(root_resolved):
+    if not rel:
         return ""
-    if not p.is_file():
+    try:
+        root_resolved = Path(repo_root).resolve()
+        p = (root_resolved / rel).resolve()
+        if not p.is_relative_to(root_resolved) or not p.is_file():
+            return ""
+        lines = _split_physical_lines(p.read_text(encoding="utf-8", errors="replace"))
+        s_idx = max(0, s_ln - 1)
+        e_idx = min(len(lines), e_ln) if e_ln > 0 else len(lines)
+        chunk = "\n".join(lines[s_idx:e_idx])
+        return hashlib.sha256(chunk.encode("utf-8")).hexdigest()[:16]
+    except (OSError, ValueError):
         return ""
-    lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
-    s_idx = max(0, s_ln - 1)
-    e_idx = min(len(lines), e_ln) if e_ln > 0 else len(lines)
-    chunk = "\n".join(lines[s_idx:e_idx])
-    return hashlib.sha256(chunk.encode("utf-8")).hexdigest()[:16]
 
 
 def _is_secondary_sweep_entry(entry: str) -> bool:
@@ -177,7 +272,11 @@ def _is_secondary_sweep_entry(entry: str) -> bool:
 
 
 def _strip_span_key(entry: str) -> str:
-    return str(entry or "").partition(" | ")[0].strip().split(" ", 1)[0]
+    head = str(entry or "").partition(" | ")[0].strip()
+    m = re.match(r"^(.+?:\d+(?:-\d+)?)(?=\s|$)", head)
+    if m:
+        return m.group(1).strip()
+    return head
 
 
 def _is_test_filepath(rel: str) -> bool:

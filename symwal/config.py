@@ -107,17 +107,13 @@ def discover_repo_root() -> Path:
 
 
 def workspace_hash(repo_root: Path) -> str:
-    return hashlib.sha256(str(repo_root).encode("utf-8")).hexdigest()[:12]
+    return hashlib.sha256(str(Path(repo_root).resolve()).encode("utf-8")).hexdigest()[:12]
 
 
 def _baseline_ref(repo_root: Path) -> str:
     """Match swegemma's exact `_swegemma_baseline` grading ref (`BUG-SW-14`), falling back to `HEAD`."""
-    chk = subprocess.run(
-        ["git", "rev-parse", "--verify", "--quiet", "_swegemma_baseline"],
-        cwd=repo_root,
-        capture_output=True,
-    )
-    return "_swegemma_baseline" if chk.returncode == 0 else "HEAD"
+    ok, _ = _run_git(["rev-parse", "--verify", "--quiet", "_swegemma_baseline"], repo_root, timeout=5.0)
+    return "_swegemma_baseline" if ok else "HEAD"
 
 
 def _run_git(args: list[str], cwd: Path, *, timeout: float = 5.0) -> tuple[bool, str]:
@@ -128,6 +124,8 @@ def _run_git(args: list[str], cwd: Path, *, timeout: float = 5.0) -> tuple[bool,
             cwd=cwd,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=False,
             timeout=timeout,
         )
@@ -346,12 +344,22 @@ def normalize_model_id(model_id: str | None = None) -> str:
     return raw
 
 
+def _base_profile_slug(model_key: str) -> str:
+    slug = re.sub(r"[^a-zA-Z0-9._-]+", "_", model_key.replace(":", "_").replace("/", "_")).strip("._-")
+    return slug[:80] or "default_model"
+
+
 def sanitize_model_slug(model_id: str) -> str:
     profiles, _ = get_active_model_profiles_and_aliases()
     canonical = normalize_model_id(model_id)
     if canonical in profiles:
-        slug = re.sub(r"[^a-zA-Z0-9._-]+", "_", canonical.replace(":", "_").replace("/", "_")).strip("._-")
-        return slug[:80] or "default_model"
+        base_slug = _base_profile_slug(canonical)
+        low_base = base_slug.lower()
+        collides = sum(1 for k in profiles if _base_profile_slug(k).lower() == low_base) > 1
+        if collides:
+            suffix = hashlib.blake2b(canonical.encode("utf-8"), digest_size=4).hexdigest()
+            return f"{base_slug[:64]}_{suffix}"
+        return base_slug
     low_slug = (
         re.sub(r"[^a-z0-9._-]+", "_", canonical.lower().replace(":", "_").replace("/", "_")).strip("._-") or "model"
     )

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ast
+import contextlib
 import json
 import os
 import re
@@ -10,7 +11,7 @@ from collections.abc import Iterator
 from pathlib import Path
 
 from symwal.config import SKIP_DIRS, _is_excluded_subdir
-from symwal.db import _has_fts5
+from symwal.db import _has_fts5, _rebuild_symbols_fts_if_needed
 from symwal.text import _is_test_filepath, split_identifier_tokens
 
 _JS_EXTS = (".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx")
@@ -54,8 +55,9 @@ _JS_KEYWORDS = {
 
 
 def _iter_block_defs(stmts: list[ast.stmt]) -> Iterator[ast.stmt]:
-    """Descend into top-level/class-level `if`, `try`, and `with` compatibility blocks (`BUG-SW-01`)."""
+    """Descend into top-level/class-level `if`, `try`, `with`, and `match` compatibility blocks (`BUG-SW-01`)."""
     TryStarCls = getattr(ast, "TryStar", ())
+    MatchCls = getattr(ast, "Match", None)
     for node in stmts:
         if isinstance(node, ast.If):
             yield from _iter_block_defs(node.body)
@@ -68,6 +70,9 @@ def _iter_block_defs(stmts: list[ast.stmt]) -> Iterator[ast.stmt]:
             yield from _iter_block_defs(node.finalbody)
         elif isinstance(node, (ast.With, ast.AsyncWith)):
             yield from _iter_block_defs(node.body)
+        elif MatchCls is not None and isinstance(node, MatchCls):
+            for case in node.cases:
+                yield from _iter_block_defs(case.body)
         else:
             yield node
 
@@ -101,7 +106,12 @@ def _format_args_sig(node: ast.FunctionDef | ast.AsyncFunctionDef) -> str:
 
 def _collect_calls(scope_node: ast.AST, rel: str, qual: str, call_rows: list[tuple[str, str, int, str]]) -> None:
     seen: set[tuple[int, str]] = set()
-    for sub in ast.walk(scope_node):
+    nested_scopes = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)
+    stack: list[ast.AST] = list(reversed(list(ast.iter_child_nodes(scope_node))))
+    while stack:
+        sub = stack.pop()
+        if isinstance(sub, nested_scopes):
+            continue
         if isinstance(sub, ast.Call):
             cname = ""
             if isinstance(sub.func, ast.Name):
@@ -113,6 +123,9 @@ def _collect_calls(scope_node: ast.AST, rel: str, qual: str, call_rows: list[tup
                 if (ln, cname) not in seen:
                     seen.add((ln, cname))
                     call_rows.append((rel, qual, ln, cname))
+        children = list(ast.iter_child_nodes(sub))
+        if children:
+            stack.extend(reversed(children))
 
 
 def _code_start_line(node: ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef) -> int:
@@ -136,29 +149,48 @@ def _format_span_label(filepath: str, s_line: int, code_s_line: int, e_line: int
     return f"{filepath}:{s_line}-{e_line}{body_tag} | {qualname} -> {sig}"
 
 
-def _parse_file_index_rows(
+def _safe_unparse_base(base_node: ast.expr, raw_bytes: bytes, src_cache: list[str | None]) -> str:
+    if hasattr(ast, "unparse"):
+        try:
+            return ast.unparse(base_node)[:80]
+        except RecursionError:
+            pass
+    if src_cache[0] is None:
+        src_cache[0] = raw_bytes.decode("utf-8", errors="replace")
+    with contextlib.suppress(Exception):
+        seg = ast.get_source_segment(src_cache[0], base_node)
+        if seg:
+            return " ".join(seg.split())[:80]
+    return "..."
+
+
+def _parse_file_index_rows_checked(
     fpath: Path, rel: str, *, collect_calls: bool = True
-) -> tuple[list[tuple[str, int, int, str, str, str, int, int, int, str]], list[tuple[str, str, int, str]]]:
+) -> tuple[bool, list[tuple[str, int, int, str, str, str, int, int, int, str]], list[tuple[str, str, int, str]]]:
     sym_rows: list[tuple[str, int, int, str, str, str, int, int, int, str]] = []
     call_rows: list[tuple[str, str, int, str]] = []
     try:
-        src = fpath.read_text(encoding="utf-8", errors="replace")
-        tree = ast.parse(src)
-    except Exception:
-        return sym_rows, call_rows
+        raw_bytes = fpath.read_bytes()
+    except OSError:
+        return False, sym_rows, call_rows
 
-    fname = fpath.name
-    is_test = int(
-        rel.startswith("tests/")
-        or "/tests/" in rel
-        or fname.startswith("test_")
-        or fname.endswith("_test.py")
-    )
+    src_cache: list[str | None] = [None]
+    try:
+        tree = ast.parse(raw_bytes, filename=rel)
+    except (SyntaxError, ValueError, TypeError, RecursionError):
+        try:
+            src_text = raw_bytes.decode("utf-8", errors="replace")
+            src_cache[0] = src_text
+            tree = ast.parse(src_text.lstrip("\ufeff"), filename=rel)
+        except Exception:
+            return True, sym_rows, call_rows
+
+    is_test = int(_is_test_filepath(rel))
     TypeAliasCls = getattr(ast, "TypeAlias", None)
 
     for node in _iter_block_defs(tree.body):
         if isinstance(node, ast.ClassDef):
-            bases = ", ".join(ast.unparse(b) for b in node.bases[:3]) if hasattr(ast, "unparse") else ""
+            bases = ", ".join(_safe_unparse_base(b, raw_bytes, src_cache) for b in node.bases[:3])
             sig = f"class {node.name}({bases})" if bases else f"class {node.name}"
             toks = split_identifier_tokens(f"{rel} {node.name} {bases}")
             sym_rows.append(
@@ -220,26 +252,74 @@ def _parse_file_index_rows(
                 ttoks = split_identifier_tokens(f"{rel} {tname}")
                 sym_rows.append((rel, 0, 0, "type", tname, ttoks, node.lineno, node.lineno, getattr(node, "end_lineno", node.lineno), f"type {tname}"))
 
+    return True, sym_rows, call_rows
+
+
+def _parse_file_index_rows(
+    fpath: Path, rel: str, *, collect_calls: bool = True
+) -> tuple[list[tuple[str, int, int, str, str, str, int, int, int, str]], list[tuple[str, str, int, str]]]:
+    _ok, sym_rows, call_rows = _parse_file_index_rows_checked(fpath, rel, collect_calls=collect_calls)
     return sym_rows, call_rows
+
+
+def _invalidate_stale_seen_peeks(conn: sqlite3.Connection, dirty_files: set[str]) -> None:
+    """Remove cached auto-peek entries for changed/removed files so updated source is never hidden."""
+    if not dirty_files:
+        return
+    with contextlib.suppress(sqlite3.Error, ValueError, TypeError):
+        seen_row = conn.execute("SELECT value FROM meta WHERE key='seen_auto_peeks'").fetchone()
+        if seen_row and seen_row[0]:
+            raw_seen = json.loads(seen_row[0])
+            if isinstance(raw_seen, list):
+                kept_peeks = [k for k in raw_seen if str(k).split(":", 1)[0] not in dirty_files]
+                if len(kept_peeks) != len(raw_seen):
+                    conn.execute(
+                        "INSERT OR REPLACE INTO meta(key, value) VALUES ('seen_auto_peeks', ?)",
+                        (json.dumps(kept_peeks),),
+                    )
+    for tbl in ("seen_peeks", "repo_seen_peeks"):
+        with contextlib.suppress(sqlite3.Error):
+            has_tbl = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (tbl,)
+            ).fetchone()
+            if not has_tbl:
+                continue
+            cols = {str(r[1]) for r in conn.execute(f"PRAGMA table_info({tbl})").fetchall()}
+            if "filepath" in cols:
+                for rel in dirty_files:
+                    conn.execute(f"DELETE FROM {tbl} WHERE filepath = ?", (rel,))
+            elif "span_key" in cols:
+                for rel in dirty_files:
+                    conn.execute(
+                        f"DELETE FROM {tbl} WHERE span_key = ? OR substr(span_key, 1, length(?) + 1) = ? || ':'",
+                        (rel, rel, rel),
+                    )
 
 
 def ensure_indexed(conn: sqlite3.Connection, repo_root: Path, force: bool = False) -> tuple[int, int]:
     """Incrementally index new/modified `.py` files by `(mtime_ns, size)` and maintain FTS5 (`ARCH-SW-05`)."""
     fts_on = _has_fts5(conn)
     schema_ver = conn.execute("SELECT value FROM meta WHERE key='schema_v7'").fetchone()
-    if force or not schema_ver:
-        conn.execute("DELETE FROM files")
-        conn.execute("DELETE FROM symbols")
-        conn.execute("DELETE FROM calls")
-        if fts_on:
-            conn.execute("DELETE FROM symbols_fts")
-        conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('schema_v7', '1')")
+    needs_reset = bool(force or not schema_ver)
 
-    existing = {
-        r[0]: (int(r[1]), int(r[2]))
-        for r in conn.execute("SELECT filepath, mtime_ns, size FROM files").fetchall()
-    }
-    root_resolved = repo_root.resolve()
+    existing = (
+        {}
+        if needs_reset
+        else {
+            r[0]: (int(r[1]), int(r[2]))
+            for r in conn.execute("SELECT filepath, mtime_ns, size FROM files").fetchall()
+        }
+    )
+    prev_deferred: list[str] = []
+    if not needs_reset:
+        with contextlib.suppress(sqlite3.Error, ValueError, TypeError):
+            def_row = conn.execute("SELECT value FROM meta WHERE key='deferred_call_files'").fetchone()
+            if def_row and def_row[0]:
+                loaded_def = json.loads(def_row[0])
+                if isinstance(loaded_def, list):
+                    prev_deferred = [str(x) for x in loaded_def if isinstance(x, str)]
+
+    root_resolved = Path(repo_root).resolve()
     disk_files: dict[str, tuple[Path, int, int]] = {}
     for root_str, dirs, files in os.walk(root_resolved):
         dirs[:] = [d for d in dirs if d not in SKIP_DIRS and not d.startswith(".")]
@@ -259,76 +339,213 @@ def ensure_indexed(conn: sqlite3.Connection, repo_root: Path, force: bool = Fals
             except (OSError, ValueError):
                 continue
 
-    removed = [rel for rel in existing if rel not in disk_files]
+    removed = [] if needs_reset else [rel for rel in existing if rel not in disk_files]
     changed = [
         rel
         for rel, (_fp, mtime_ns, sz) in disk_files.items()
-        if existing.get(rel) != (mtime_ns, sz)
+        if needs_reset or existing.get(rel) != (mtime_ns, sz)
     ]
 
-    dirty = removed + changed
-    if dirty:
-        seen_row = conn.execute("SELECT value FROM meta WHERE key='seen_auto_peeks'").fetchone()
-        if seen_row:
-            dirty_set = set(dirty)
-            kept_peeks = [k for k in json.loads(seen_row[0]) if k.split(":", 1)[0] not in dirty_set]
-            conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('seen_auto_peeks', ?)", (json.dumps(kept_peeks),))
-        for rel in dirty:
-            conn.execute("DELETE FROM files WHERE filepath = ?", (rel,))
-            conn.execute("DELETE FROM symbols WHERE filepath = ?", (rel,))
-            conn.execute("DELETE FROM calls WHERE caller_file = ?", (rel,))
+    is_mega_repo = len(changed) > 120
+    changed_set = set(changed)
+    if not is_mega_repo and prev_deferred:
+        eligible_deferred = [r for r in prev_deferred if r in disk_files and r not in changed_set]
+        deferred_batch = eligible_deferred[:20]
+        remaining_deferred = eligible_deferred[20:]
+    else:
+        deferred_batch = []
+        remaining_deferred = [] if needs_reset else [r for r in prev_deferred if r in disk_files and r not in changed_set]
+
+    # Parse all changed and deferred files BEFORE opening any SQLite write lock
+    new_syms: list[tuple[str, int, int, str, str, str, int, int, int, str]] = []
+    new_calls: list[tuple[str, str, int, str]] = []
+    new_files: list[tuple[str, int, int]] = []
+    parsed_changed: list[str] = []
+    newly_deferred: list[str] = []
+    for rel in changed:
+        fpath, mtime_ns, sz = disk_files[rel]
+        do_calls = (not is_mega_repo) or (sz <= 80_000)
+        ok_read, s_rows, c_rows = _parse_file_index_rows_checked(fpath, rel, collect_calls=do_calls)
+        if not ok_read:
+            continue
+        parsed_changed.append(rel)
+        new_syms.extend(s_rows)
+        new_calls.extend(c_rows)
+        new_files.append((rel, mtime_ns, sz))
+        if not do_calls:
+            newly_deferred.append(rel)
+
+    deferred_calls_rows: list[tuple[str, str, int, str]] = []
+    completed_deferred: list[str] = []
+    for rel in deferred_batch:
+        fpath, _mtime_ns, _sz = disk_files[rel]
+        ok_read, _s_rows, c_rows = _parse_file_index_rows_checked(fpath, rel, collect_calls=True)
+        if ok_read:
+            completed_deferred.append(rel)
+            deferred_calls_rows.extend(c_rows)
+        else:
+            remaining_deferred.append(rel)
+
+    final_deferred = list(dict.fromkeys(remaining_deferred + newly_deferred))
+    deferred_changed = final_deferred != prev_deferred
+    dirty_db = bool(needs_reset or removed or parsed_changed or completed_deferred or deferred_changed)
+
+    was_in_tx = conn.in_transaction
+    sp_name = "symwal_ensure_indexed_sp"
+    try:
+        if was_in_tx:
+            conn.execute(f"SAVEPOINT {sp_name}")
+        if needs_reset:
+            conn.execute("DELETE FROM files")
+            conn.execute("DELETE FROM symbols")
+            conn.execute("DELETE FROM calls")
             if fts_on:
-                conn.execute("DELETE FROM symbols_fts WHERE filepath = ?", (rel,))
+                conn.execute("DELETE FROM symbols_fts")
+            conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('schema_v7', '1')")
+        if removed or parsed_changed:
+            dirty_list = removed + parsed_changed
+            _invalidate_stale_seen_peeks(conn, set(dirty_list))
+            if not needs_reset:
+                for rel in dirty_list:
+                    conn.execute("DELETE FROM files WHERE filepath = ?", (rel,))
+                    conn.execute("DELETE FROM symbols WHERE filepath = ?", (rel,))
+                    conn.execute("DELETE FROM calls WHERE caller_file = ?", (rel,))
+                    if fts_on:
+                        conn.execute("DELETE FROM symbols_fts WHERE filepath = ?", (rel,))
+        elif needs_reset:
+            _invalidate_stale_seen_peeks(conn, set(disk_files.keys()))
 
-        new_syms: list[tuple[str, int, int, str, str, str, int, int, int, str]] = []
-        new_calls: list[tuple[str, str, int, str]] = []
-        new_files: list[tuple[str, int, int]] = []
-        is_mega_repo = len(changed) > 120
-        for rel in changed:
-            fpath, mtime_ns, sz = disk_files[rel]
-            s_rows, c_rows = _parse_file_index_rows(fpath, rel, collect_calls=(not is_mega_repo or sz <= 80_000))
-            new_syms.extend(s_rows)
-            new_calls.extend(c_rows)
-            new_files.append((rel, mtime_ns, sz))
-
-        conn.executemany("INSERT INTO files(filepath, mtime_ns, size) VALUES (?, ?, ?)", new_files)
-        conn.executemany(
-            "INSERT INTO symbols(filepath, is_test, is_overload, kind, qualname, tokens, start_line, code_start_line, end_line, signature) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            new_syms,
-        )
-        conn.executemany(
-            "INSERT INTO calls(caller_file, caller_qual, caller_line, callee_name) VALUES (?, ?, ?, ?)",
-            new_calls,
-        )
-        if fts_on and changed:
-            for ch_idx in range(0, len(changed), 500):
-                ch_slice = changed[ch_idx : ch_idx + 500]
+        if new_files:
+            conn.executemany("INSERT INTO files(filepath, mtime_ns, size) VALUES (?, ?, ?)", new_files)
+        if new_syms:
+            conn.executemany(
+                "INSERT INTO symbols(filepath, is_test, is_overload, kind, qualname, tokens, start_line, code_start_line, end_line, signature) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                new_syms,
+            )
+        if new_calls:
+            conn.executemany(
+                "INSERT INTO calls(caller_file, caller_qual, caller_line, callee_name) VALUES (?, ?, ?, ?)",
+                new_calls,
+            )
+        if completed_deferred:
+            for rel in completed_deferred:
+                conn.execute("DELETE FROM calls WHERE caller_file = ?", (rel,))
+            if deferred_calls_rows:
+                conn.executemany(
+                    "INSERT INTO calls(caller_file, caller_qual, caller_line, callee_name) VALUES (?, ?, ?, ?)",
+                    deferred_calls_rows,
+                )
+        if fts_on and parsed_changed:
+            for ch_idx in range(0, len(parsed_changed), 500):
+                ch_slice = parsed_changed[ch_idx : ch_idx + 500]
                 ph = ",".join("?" for _ in ch_slice)
                 inserted = conn.execute(
                     f"SELECT id, filepath, qualname, tokens, signature FROM symbols WHERE filepath IN ({ph})",
                     ch_slice,
                 ).fetchall()
-                conn.executemany(
-                    "INSERT INTO symbols_fts(sym_id, filepath, qualname, tokens, signature) VALUES (?, ?, ?, ?, ?)",
-                    [(str(r[0]), r[1], r[2], r[3], r[4]) for r in inserted],
-                )
-        conn.commit()
+                if inserted:
+                    conn.executemany(
+                        "INSERT INTO symbols_fts(sym_id, filepath, qualname, tokens, signature) VALUES (?, ?, ?, ?, ?)",
+                        [(str(r[0]), r[1], r[2], r[3], r[4]) for r in inserted],
+                    )
+        if needs_reset or deferred_changed:
+            conn.execute(
+                "INSERT OR REPLACE INTO meta(key, value) VALUES ('deferred_call_files', ?)",
+                (json.dumps(final_deferred),),
+            )
+        rebuilt_fts = _rebuild_symbols_fts_if_needed(conn)
+        if was_in_tx:
+            conn.execute(f"RELEASE SAVEPOINT {sp_name}")
+        elif dirty_db or rebuilt_fts or conn.in_transaction:
+            conn.commit()
+    except BaseException:
+        if was_in_tx:
+            with contextlib.suppress(sqlite3.Error):
+                conn.execute(f"ROLLBACK TO SAVEPOINT {sp_name}")
+                conn.execute(f"RELEASE SAVEPOINT {sp_name}")
+        elif conn.in_transaction:
+            with contextlib.suppress(sqlite3.Error):
+                conn.rollback()
+        raise
 
     n_syms = int(conn.execute("SELECT COUNT(*) FROM symbols").fetchone()[0])
     n_calls = int(conn.execute("SELECT COUNT(*) FROM calls").fetchone()[0])
     return n_syms, n_calls
 
 
-def _parse_js_ts_index_rows(
+def _find_js_body_end_line(lines: list[str], s_ln: int, max_end: int) -> int:
+    """Find the closing line of a JS/TS declaration's balanced `{ ... }` body (string & comment aware)."""
+    in_block_comment = False
+    in_str: str | None = None
+    depth = 0
+    saw_open = False
+    paren_depth = 0
+    for lno in range(s_ln, max_end + 1):
+        line = lines[lno - 1]
+        i = 0
+        n = len(line)
+        while i < n:
+            ch = line[i]
+            nxt = line[i + 1] if i + 1 < n else ""
+            if in_block_comment:
+                if ch == "*" and nxt == "/":
+                    in_block_comment = False
+                    i += 2
+                    continue
+                i += 1
+                continue
+            if in_str is not None:
+                if ch == "\\":
+                    i += 2
+                    continue
+                if ch == in_str:
+                    in_str = None
+                i += 1
+                continue
+            if ch == "/" and nxt == "/":
+                break
+            if ch == "/" and nxt == "*":
+                in_block_comment = True
+                i += 2
+                continue
+            if ch in ("'", '"', "`"):
+                in_str = ch
+                i += 1
+                continue
+            if ch == "(":
+                paren_depth += 1
+            elif ch == ")":
+                paren_depth = max(0, paren_depth - 1)
+            elif ch == "{":
+                depth += 1
+                saw_open = True
+            elif ch == "}" and saw_open:
+                depth -= 1
+                if depth == 0:
+                    return lno
+            elif ch == ";" and not saw_open and paren_depth == 0:
+                return lno
+            i += 1
+        # Reset single/double quoted strings at EOL (template literals may span lines)
+        if in_str in ("'", '"'):
+            in_str = None
+        if not saw_open and paren_depth == 0 and lno == s_ln:
+            stripped = line.rstrip()
+            if "=>" in stripped and not stripped.endswith(("=>", "(", ",", "?", ":", "+", "&&", "||", "{")):
+                return lno
+    return max_end
+
+
+def _parse_js_ts_index_rows_checked(
     fpath: Path, rel: str
-) -> tuple[list[tuple[str, int, int, str, str, str, int, int, int, str]], list[tuple[str, str, int, str]]]:
+) -> tuple[bool, list[tuple[str, int, int, str, str, str, int, int, int, str]], list[tuple[str, str, int, str]]]:
     """Lightweight deterministic declaration + call-edge scanner for JS/TS modules."""
     sym_rows: list[tuple[str, int, int, str, str, str, int, int, int, str]] = []
     call_rows: list[tuple[str, str, int, str]] = []
     try:
         lines = fpath.read_text(encoding="utf-8", errors="replace").splitlines()
     except OSError:
-        return sym_rows, call_rows
+        return False, sym_rows, call_rows
 
     is_test = int(_is_test_filepath(rel))
 
@@ -353,7 +570,8 @@ def _parse_js_ts_index_rows(
     total_lines = max(1, len(lines))
     for i, (s_ln, kind, name, sig) in enumerate(decls):
         next_start = decls[i + 1][0] - 1 if i + 1 < len(decls) else total_lines
-        e_ln = max(s_ln, min(total_lines, next_start, s_ln + 160))
+        max_bound = max(s_ln, min(total_lines, next_start, s_ln + 160))
+        e_ln = _find_js_body_end_line(lines, s_ln, max_bound)
         toks = split_identifier_tokens(f"{rel} {name}")
         sym_rows.append((rel, is_test, 0, kind, name, toks, s_ln, s_ln, e_ln, sig))
         if not is_test:
@@ -368,6 +586,13 @@ def _parse_js_ts_index_rows(
                         seen_calls.add((lno, callee))
                         call_rows.append((rel, name, lno, callee))
 
+    return True, sym_rows, call_rows
+
+
+def _parse_js_ts_index_rows(
+    fpath: Path, rel: str
+) -> tuple[list[tuple[str, int, int, str, str, str, int, int, int, str]], list[tuple[str, str, int, str]]]:
+    _ok, sym_rows, call_rows = _parse_js_ts_index_rows_checked(fpath, rel)
     return sym_rows, call_rows
 
 
@@ -379,7 +604,7 @@ def _ensure_symwal_repo_indexed(
         r[0]: (int(r[1]), int(r[2]))
         for r in repo_conn.execute("SELECT filepath, mtime_ns, size FROM files").fetchall()
     }
-    root_resolved = repo_root.resolve()
+    root_resolved = Path(repo_root).resolve()
     root_str = str(root_resolved)
     root_prefix = root_str + ("" if root_str.endswith(os.sep) else os.sep)
     index_exts = (".py", *_JS_EXTS)
@@ -416,30 +641,49 @@ def _ensure_symwal_repo_indexed(
         if force or existing.get(rel) != (m_ns, sz)
     ]
 
-    has_fts = _has_fts5(repo_conn)
-    if removed or changed:
-        dirty_all = list(removed) + changed
-        for rel in dirty_all:
-            if has_fts:
-                repo_conn.execute("DELETE FROM symbols_fts WHERE filepath = ?", (rel,))
-            repo_conn.execute("DELETE FROM symbols WHERE filepath = ?", (rel,))
-            repo_conn.execute("DELETE FROM calls WHERE caller_file = ?", (rel,))
-            if rel in removed:
-                repo_conn.execute("DELETE FROM files WHERE filepath = ?", (rel,))
+    # Parse all changed files BEFORE opening any SQLite write lock
+    new_syms: list[tuple[str, int, int, str, str, str, int, int, int, str]] = []
+    new_calls: list[tuple[str, str, int, str]] = []
+    new_files: list[tuple[str, int, int]] = []
+    parsed_changed: list[str] = []
+    for rel in changed:
+        m_ns, sz, target_str = disk_files[rel]
+        fpath = Path(target_str)
+        if rel.endswith(".py"):
+            ok_read, sym_rows, call_rows = _parse_file_index_rows_checked(fpath, rel)
+        else:
+            ok_read, sym_rows, call_rows = _parse_js_ts_index_rows_checked(fpath, rel)
+        if not ok_read:
+            continue
+        parsed_changed.append(rel)
+        new_syms.extend(sym_rows)
+        new_calls.extend(call_rows)
+        new_files.append((rel, m_ns, sz))
 
-        new_syms: list[tuple[str, int, int, str, str, str, int, int, int, str]] = []
-        new_calls: list[tuple[str, str, int, str]] = []
-        new_files: list[tuple[str, int, int]] = []
-        for rel in changed:
-            m_ns, sz, target_str = disk_files[rel]
-            fpath = Path(target_str)
-            if rel.endswith(".py"):
-                sym_rows, call_rows = _parse_file_index_rows(fpath, rel)
-            else:
-                sym_rows, call_rows = _parse_js_ts_index_rows(fpath, rel)
-            new_syms.extend(sym_rows)
-            new_calls.extend(call_rows)
-            new_files.append((rel, m_ns, sz))
+    has_fts = _has_fts5(repo_conn)
+    dirty_db = bool(force or removed or parsed_changed)
+    was_in_tx = repo_conn.in_transaction
+    sp_name = "symwal_repo_idx_sp"
+    try:
+        if was_in_tx:
+            repo_conn.execute(f"SAVEPOINT {sp_name}")
+        if force:
+            if has_fts:
+                repo_conn.execute("DELETE FROM symbols_fts")
+            repo_conn.execute("DELETE FROM symbols")
+            repo_conn.execute("DELETE FROM calls")
+            repo_conn.execute("DELETE FROM files")
+            _invalidate_stale_seen_peeks(repo_conn, set(existing) | set(parsed_changed))
+        elif removed or parsed_changed:
+            dirty_all = list(removed) + parsed_changed
+            _invalidate_stale_seen_peeks(repo_conn, set(dirty_all))
+            for rel in dirty_all:
+                if has_fts:
+                    repo_conn.execute("DELETE FROM symbols_fts WHERE filepath = ?", (rel,))
+                repo_conn.execute("DELETE FROM symbols WHERE filepath = ?", (rel,))
+                repo_conn.execute("DELETE FROM calls WHERE caller_file = ?", (rel,))
+                if rel in removed:
+                    repo_conn.execute("DELETE FROM files WHERE filepath = ?", (rel,))
 
         if new_syms:
             repo_conn.executemany(
@@ -459,9 +703,9 @@ def _ensure_symwal_repo_indexed(
                 "INSERT OR REPLACE INTO files(filepath, mtime_ns, size) VALUES (?, ?, ?)",
                 new_files,
             )
-        if has_fts and changed:
-            for i in range(0, len(changed), 500):
-                chunk = changed[i : i + 500]
+        if has_fts and parsed_changed:
+            for i in range(0, len(parsed_changed), 500):
+                chunk = parsed_changed[i : i + 500]
                 ph = ",".join("?" for _ in chunk)
                 inserted = repo_conn.execute(
                     f"SELECT id, filepath, qualname, tokens, signature FROM symbols WHERE filepath IN ({ph})",
@@ -472,8 +716,21 @@ def _ensure_symwal_repo_indexed(
                         "INSERT INTO symbols_fts(sym_id, filepath, qualname, tokens, signature) VALUES (?, ?, ?, ?, ?)",
                         [(str(r[0]), r[1], r[2], r[3], r[4]) for r in inserted],
                     )
-        repo_conn.commit()
+        rebuilt_fts = _rebuild_symbols_fts_if_needed(repo_conn)
+        if was_in_tx:
+            repo_conn.execute(f"RELEASE SAVEPOINT {sp_name}")
+        elif dirty_db or rebuilt_fts or repo_conn.in_transaction:
+            repo_conn.commit()
+    except BaseException:
+        if was_in_tx:
+            with contextlib.suppress(sqlite3.Error):
+                repo_conn.execute(f"ROLLBACK TO SAVEPOINT {sp_name}")
+                repo_conn.execute(f"RELEASE SAVEPOINT {sp_name}")
+        elif repo_conn.in_transaction:
+            with contextlib.suppress(sqlite3.Error):
+                repo_conn.rollback()
+        raise
 
     n_syms = int(repo_conn.execute("SELECT COUNT(*) FROM symbols").fetchone()[0])
     n_calls = int(repo_conn.execute("SELECT COUNT(*) FROM calls").fetchone()[0])
-    return n_syms, n_calls, len(changed)
+    return n_syms, n_calls, len(parsed_changed)

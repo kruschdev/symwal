@@ -23,30 +23,54 @@ def compute_ppr_bridges(
     total_calls_cnt = int(conn.execute("SELECT COUNT(*) FROM calls").fetchone()[0])
     if total_calls_cnt > 10_000:
         # BUG-SW-164: Bound PageRank subgraph on large monorepos (>10k edges) so PPR stays <0.05s!
-        ph_s = ",".join("?" for _ in seed_leaf_names[:8])
+        seed_slice = seed_leaf_names[:8]
+        ph_s = ",".join("?" for _ in seed_slice)
+        # 1. Inbound callers of seed symbols
         seed_files: set[str] = {
             str(r[0])
             for r in conn.execute(
                 f"SELECT DISTINCT caller_file FROM calls WHERE callee_name IN ({ph_s}) AND caller_file NOT LIKE 'docs_src/%' LIMIT 80",
-                seed_leaf_names[:8],
+                seed_slice,
             ).fetchall()
         }
+        # 2. Files defining seed symbols (both top-level and Class.method)
         for (fp_sd,) in conn.execute(
-            f"SELECT DISTINCT filepath FROM symbols WHERE is_test = 0 AND (qualname IN ({ph_s}) OR qualname LIKE ?) LIMIT 40",
-            (*seed_leaf_names[:8], f"%.{seed_leaf_names[0]}"),
+            f"SELECT DISTINCT filepath FROM symbols WHERE is_test = 0 AND filepath NOT LIKE 'docs_src/%' "
+            f"AND (qualname IN ({ph_s}) OR substr(qualname, instr(qualname, '.') + 1) IN ({ph_s})) LIMIT 40",
+            (*seed_slice, *seed_slice),
         ).fetchall():
             seed_files.add(str(fp_sd))
+        # 3. Outbound callees called BY seed symbols (expand their defining files)
+        out_callees: list[str] = [
+            str(r[0])
+            for r in conn.execute(
+                f"SELECT DISTINCT callee_name FROM calls WHERE caller_file NOT LIKE 'docs_src/%' "
+                f"AND (caller_qual IN ({ph_s}) OR substr(caller_qual, instr(caller_qual, '.') + 1) IN ({ph_s})) LIMIT 80",
+                (*seed_slice, *seed_slice),
+            ).fetchall()
+            if r[0]
+        ]
+        if out_callees:
+            ph_oc = ",".join("?" for _ in out_callees)
+            for (fp_out,) in conn.execute(
+                f"SELECT DISTINCT filepath FROM symbols WHERE is_test = 0 AND filepath NOT LIKE 'docs_src/%' "
+                f"AND (qualname IN ({ph_oc}) OR substr(qualname, instr(qualname, '.') + 1) IN ({ph_oc})) LIMIT 60",
+                (*out_callees, *out_callees),
+            ).fetchall():
+                seed_files.add(str(fp_out))
         if not seed_files:
             return []
         sf_list = sorted(seed_files)[:90]
         ph_f = ",".join("?" for _ in sf_list)
         sym_rows = conn.execute(
-            f"SELECT filepath, qualname, start_line, code_start_line, end_line, signature FROM symbols WHERE is_test = 0 AND is_overload = 0 AND filepath IN ({ph_f})",
+            f"SELECT filepath, qualname, start_line, code_start_line, end_line, signature FROM symbols "
+            f"WHERE is_test = 0 AND is_overload = 0 AND filepath NOT LIKE 'docs_src/%' AND filepath IN ({ph_f})",
             sf_list,
         ).fetchall()
         raw_call_rows = conn.execute(
-            f"SELECT caller_file, caller_qual, caller_line, callee_name FROM calls WHERE caller_file IN ({ph_f}) LIMIT 12000",
-            sf_list,
+            f"SELECT caller_file, caller_qual, caller_line, callee_name FROM calls "
+            f"WHERE caller_file NOT LIKE 'docs_src/%' AND (caller_file IN ({ph_f}) OR callee_name IN ({ph_s})) LIMIT 12000",
+            (*sf_list, *seed_slice),
         ).fetchall()
     else:
         sym_rows = conn.execute(

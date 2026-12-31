@@ -26,9 +26,70 @@ _CODE_SCOPE_RULE_OUT_NAMES: frozenset[str] = frozenset(
     {"docs", "docs_src", "doc", "tutorial", "tutorials", "tests", "test", "examples", "example", "benchmarks", "scripts"}
 )
 _CODE_PATH_RULE_OUT_RE = re.compile(
-    r"(?:(?<!\w)(?:--exclude=?|!)(?P<flag>[A-Za-z0-9_./-]+)|\b(?:not|without|exclude|excluding)\s+(?:in\s+|from\s+|under\s+|the\s+)?(?P< word>[A-Za-z0-9_./-]+))".replace("?P< word>", "?P<word>"),
+    r"(?:(?<!\w)(?:--exclude(?:=|\s+)|!)(?P<flag>[A-Za-z0-9_./-]+)|\b(?:not|without|exclude|excluding)\s+(?:in\s+|from\s+|under\s+|the\s+)?(?P<word>[A-Za-z0-9_./-]+))",
     re.IGNORECASE,
 )
+_EXPLICIT_EXCLUDE_FLAG_RE = re.compile(
+    r"(?<!\w)--exclude(?:=|\s+)([A-Za-z0-9_./-]+)",
+    re.IGNORECASE,
+)
+
+
+def _extract_explicit_exclude_paths(query: str) -> set[str]:
+    """Extract normalized path filters from explicit `--exclude=<path>` / `--exclude <path>` flags."""
+    out: set[str] = set()
+    for m in _EXPLICIT_EXCLUDE_FLAG_RE.finditer(query or ""):
+        tok = m.group(1).strip("`'\"(),.:;").replace("\\", "/").lstrip("./").rstrip("/").lower()
+        if tok:
+            out.add(tok)
+    return out
+
+
+def _is_hard_excluded_path(filepath: str, hard_excludes: set[str]) -> bool:
+    if not hard_excludes:
+        return False
+    norm = str(filepath or "").replace("\\", "/").strip().lstrip("./").lower()
+    if not norm:
+        return False
+    parts = norm.split("/")
+    for ex in hard_excludes:
+        if norm == ex or norm.startswith(ex + "/") or f"/{ex}/" in f"/{norm}" or ex in parts:
+            return True
+    return False
+
+
+def _emitted_span_key(fp: str, full_snippet: str, emitted_snippet: str, fallback_sl: int, fallback_el: int) -> str:
+    """Return the actual line span emitted to the caller so early truncation never hides unread lines in `seen_peeks`."""
+    was_char_truncated = len(emitted_snippet) < len(full_snippet)
+    was_line_truncated = "... (truncated at line " in emitted_snippet
+    if not was_char_truncated and not was_line_truncated:
+        return f"{fp}:{fallback_sl}-{fallback_el}"
+    raw_lines = emitted_snippet.splitlines()
+    if (
+        was_char_truncated
+        and len(raw_lines) > 1
+        and len(full_snippet) > len(emitted_snippet)
+        and full_snippet[len(emitted_snippet)] != "\n"
+    ):
+        # Last line was cut mid-line by char budget; drop partial trailing line unless it is the only line
+        raw_lines = raw_lines[:-1]
+    min_ln: int | None = None
+    max_ln: int | None = None
+    for ln in raw_lines:
+        m_num = re.match(r"^(\d+): ", ln)
+        if m_num:
+            v = int(m_num.group(1))
+            min_ln = v if min_ln is None else min(min_ln, v)
+            max_ln = v if max_ln is None else max(max_ln, v)
+            continue
+        m_fold = re.search(r"lines (\d+)-(\d+) folded by SymWAL", ln)
+        if m_fold:
+            a, b = int(m_fold.group(1)), int(m_fold.group(2))
+            min_ln = a if min_ln is None else min(min_ln, a)
+            max_ln = b if max_ln is None else max(max_ln, b)
+    if min_ln is not None and max_ln is not None:
+        return f"{fp}:{min_ln}-{max_ln}"
+    return ""
 
 _jit_playbook_extractor: Callable[[Path, list[str]], dict[str, object]] | None = None
 
@@ -244,6 +305,7 @@ def query_compound_bundle(
     raw_items: list[str] | None = None,
     max_peek_chars: int = 3800,
 ) -> dict[str, object]:
+    hard_excludes = _extract_explicit_exclude_paths(query)
     active_query, ruled_out_terms = _pybot_parse_ruled_out_and_active_query(query, raw_items=raw_items)
     raw_terms = [t.strip("`'\"(),.:;") for t in active_query.replace(",", " ").split()]
     terms = [t.lower() for t in raw_terms if len(t) >= 2]
@@ -383,6 +445,10 @@ def query_compound_bundle(
             except sqlite3.OperationalError:
                 candidate_rows = []
 
+    if hard_excludes:
+        exact_module_files = {p for p in exact_module_files if not _is_hard_excluded_path(p, hard_excludes)}
+        dotted_parent_files = {p for p in dotted_parent_files if not _is_hard_excluded_path(p, hard_excludes)}
+
     must_include_files = exact_module_files | dotted_parent_files
     if must_include_files:
         em_ph = ",".join("?" for _ in must_include_files)
@@ -405,6 +471,8 @@ def query_compound_bundle(
     active_q_low = active_query.lower()
     q_wants_docs = "docs_src" in active_q_low or "tutorial" in active_q_low
     for filepath, is_test, is_ov, kind, qualname, s_line, code_s_line, e_line, sig in candidate_rows:
+        if _is_hard_excluded_path(filepath, hard_excludes):
+            continue
         q_low = qualname.lower()
         leaf_low = q_low.rsplit(".", 1)[-1]
         f_low = filepath.lower()
@@ -542,7 +610,18 @@ def query_compound_bundle(
         if not merged and len(peek_windows) < 3:
             peek_windows.append([fp, sl, el])
 
-    ppr_bridges = compute_ppr_bridges(conn, top_leaf_names, set(top_entries), alpha=0.15, limit=5 if max_peek_chars > 0 else 2)
+    ppr_limit = 5 if max_peek_chars > 0 else 2
+    ppr_bridges = compute_ppr_bridges(
+        conn,
+        top_leaf_names,
+        set(top_entries),
+        alpha=0.15,
+        limit=(ppr_limit + 6) if hard_excludes else ppr_limit,
+    )
+    if hard_excludes:
+        ppr_bridges = [
+            b for b in ppr_bridges if not _is_hard_excluded_path(b.split(":", 1)[0].strip(), hard_excludes)
+        ][:ppr_limit]
     if ppr_bridges and peek_windows and max_peek_chars > 1600:
         p0_fp = ppr_bridges[0].split(":", 1)[0].strip()
         if p0_fp and all(str(w[0]) != p0_fp for w in peek_windows):
@@ -564,10 +643,13 @@ def query_compound_bundle(
             key = f"{fp}:{sl}-{el}"
             snippet = read_span(repo_root, fp, max(1, sl - 2), el + 2, max_lines=85, max_line_chars=185, fold_docstrings=True)
             if snippet and (used_chars + len(snippet) <= max_peek_chars or not auto_peek):
-                auto_peek[key] = snippet[:max_peek_chars]
-                used_chars += len(auto_peek[key])
-                if key not in seen_peeks:
-                    seen_peeks.append(key)
+                cap = max_peek_chars - used_chars if auto_peek else max_peek_chars
+                emitted = snippet[:cap]
+                auto_peek[key] = emitted
+                used_chars += len(emitted)
+                seen_k = _emitted_span_key(fp, snippet, emitted, sl, el)
+                if seen_k and seen_k not in seen_peeks:
+                    seen_peeks.append(seen_k)
     conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('seen_auto_peeks', ?)", (json.dumps(seen_peeks),))
     prev_tf_row = conn.execute("SELECT value FROM meta WHERE key='init_test_files'").fetchone()
     init_tfs: list[str] = json.loads(prev_tf_row[0]) if prev_tf_row else []
@@ -602,6 +684,8 @@ def query_compound_bundle(
         per_callee_seen: Counter[str] = Counter()
         overflow_callers: list[str] = []
         for cf, cq, cl, cn in c_rows:
+            if _is_hard_excluded_path(cf, hard_excludes):
+                continue
             fmt_c = f"{cf}:{cl} in {cq} -> calls {cn}()"
             if per_callee_seen[cn] < per_callee_cap and len(callers) < cal_cap:
                 per_callee_seen[cn] += 1
@@ -615,7 +699,16 @@ def query_compound_bundle(
 
     phrase_items = [it for it in (raw_items or []) if (" " in it.strip() or "(" in it or "/" in it) and len(it.strip()) >= 4]
     grep_pats = phrase_items if phrase_items else (raw_terms[:4] if len(top_entries) < 3 else [])
-    literal_hits = fast_literal_grep(repo_root, grep_pats, limit=10 if max_peek_chars > 1600 else 5) if grep_pats else []
+    lit_limit = 10 if max_peek_chars > 1600 else 5
+    literal_hits = (
+        fast_literal_grep(repo_root, grep_pats, limit=(lit_limit * 3) if hard_excludes else lit_limit)
+        if grep_pats
+        else []
+    )
+    if hard_excludes and literal_hits:
+        literal_hits = [
+            lh for lh in literal_hits if not _is_hard_excluded_path(lh.split(":", 1)[0].strip(), hard_excludes)
+        ][:lit_limit]
     # BUG-SW-165: Polyglot Turn-1 `auto_peek` fallback when repository has zero `.py` AST matches (e.g. TypeScript/JS/Go/Rust repos)
     added_fallback = False
     if not auto_peek and not already_shown and max_peek_chars > 0 and literal_hits:
@@ -640,10 +733,13 @@ def query_compound_bundle(
                 if key_lh not in auto_peek:
                     snip_lh = read_span(repo_root, fp_lh, sl_lh, el_lh, max_lines=40, max_line_chars=185, fold_docstrings=False)
                     if snip_lh and (used_chars + len(snip_lh) <= max_peek_chars or not auto_peek):
-                        auto_peek[key_lh] = snip_lh[:max_peek_chars]
-                        used_chars += len(auto_peek[key_lh])
-                        if key_lh not in seen_peeks:
-                            seen_peeks.append(key_lh)
+                        cap_lh = max_peek_chars - used_chars if auto_peek else max_peek_chars
+                        emitted_lh = snip_lh[:cap_lh]
+                        auto_peek[key_lh] = emitted_lh
+                        used_chars += len(emitted_lh)
+                        seen_lh = _emitted_span_key(fp_lh, snip_lh, emitted_lh, sl_lh, el_lh)
+                        if seen_lh and seen_lh not in seen_peeks:
+                            seen_peeks.append(seen_lh)
                             added_fallback = True
     if added_fallback:
         conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('seen_auto_peeks', ?)", (json.dumps(seen_peeks),))
@@ -654,23 +750,44 @@ def query_compound_bundle(
         + [f"{x[2]}:{x[3]}-{x[4]}" for x in scored_src[:10]]
         + [":".join(m.split(":", 2)[:2]) for m in literal_hits[:2]]
     )
+    global _jit_playbook_extractor
+    if _jit_playbook_extractor is None:
+        from symwal.audit.jit_playbook import extract_jit_ast_playbook as _default_jit_extractor
+
+        _jit_playbook_extractor = _default_jit_extractor
     jit_pb = extract_jit_ast_playbook(repo_root, peeked_rels)
     silent_targets = jit_pb.pop("_silent_submodule_targets", None) or []
     critical_silent_msg = jit_pb.pop("CRITICAL_SILENT_IMPORT_ROOT_CAUSE", None)
+    added_silent = False
     if max_peek_chars > 0 and silent_targets:
         for s_rel, s_lno in silent_targets[:2]:
-            hdr_key = f"{s_rel}:1-25"
-            if hdr_key not in auto_peek:
-                hdr_snip = read_span(repo_root, s_rel, 1, 25, max_lines=25, max_line_chars=185, fold_docstrings=True)
-                if hdr_snip:
-                    auto_peek[hdr_key] = hdr_snip[:900]
+            silent_spans: list[tuple[int, int, int, bool]] = [(1, 25, 25, True)]
             if isinstance(s_lno, int) and s_lno > 25:
-                site_s, site_e = max(1, s_lno - 6), s_lno + 6
-                site_key = f"{s_rel}:{site_s}-{site_e}"
-                if site_key not in auto_peek:
-                    site_snip = read_span(repo_root, s_rel, site_s, site_e, max_lines=15, max_line_chars=185, fold_docstrings=False)
-                    if site_snip:
-                        auto_peek[site_key] = site_snip[:900]
+                silent_spans.append((max(1, s_lno - 6), s_lno + 6, 15, False))
+            for sp_s, sp_e, sp_ml, sp_fold in silent_spans:
+                remaining = max_peek_chars - used_chars
+                if remaining <= 0:
+                    break
+                sp_key = f"{s_rel}:{sp_s}-{sp_e}"
+                if sp_key in auto_peek:
+                    continue
+                if _is_already_peeked(s_rel, sp_s, sp_e):
+                    if sp_key not in already_shown:
+                        already_shown.append(sp_key)
+                    continue
+                snip_s = read_span(repo_root, s_rel, sp_s, sp_e, max_lines=sp_ml, max_line_chars=185, fold_docstrings=sp_fold)
+                if not snip_s:
+                    continue
+                emitted_s = snip_s[: min(900, remaining)]
+                auto_peek[sp_key] = emitted_s
+                used_chars += len(emitted_s)
+                seen_s = _emitted_span_key(s_rel, snip_s, emitted_s, sp_s, sp_e)
+                if seen_s and seen_s not in seen_peeks:
+                    seen_peeks.append(seen_s)
+                    added_silent = True
+    if added_silent:
+        conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('seen_auto_peeks', ?)", (json.dumps(seen_peeks),))
+        conn.commit()
     out_bundle: dict[str, object] = {}
     if critical_silent_msg:
         out_bundle["CRITICAL_SILENT_IMPORT_ROOT_CAUSE"] = critical_silent_msg

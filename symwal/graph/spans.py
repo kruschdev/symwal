@@ -27,9 +27,10 @@ from symwal.graph.indexer import (
     _code_start_line,
     _format_args_sig,
 )
-from symwal.text import _is_secondary_sweep_entry, _is_test_filepath
+from symwal.text import _is_secondary_sweep_entry, _is_test_filepath, _split_physical_lines
 
 _cached_ast = _CachedAstProxy()
+_ISO_LOCALE_DIR_RE = re.compile(r"[a-z]{2}(?:-[a-z]{2,4})?")
 
 
 def _iter_scope_defs(tree: ast.AST) -> list[ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef]:
@@ -195,15 +196,13 @@ def read_span(
     fold_docstrings: bool = True,
 ) -> str:
     rel_clean = rel_path.strip()
-    root_resolved = repo_root.resolve()
-    target = (root_resolved / rel_clean).resolve()
-    if not target.is_relative_to(root_resolved):
-        return ""
-    if not target.is_file():
-        return ""
     try:
+        root_resolved = Path(repo_root).resolve()
+        target = (root_resolved / rel_clean).resolve()
+        if not target.is_relative_to(root_resolved) or not target.is_file():
+            return ""
         raw_bytes = target.read_bytes()
-    except OSError:
+    except (OSError, ValueError):
         return ""
 
     is_foldable_py = bool(fold_docstrings and rel_clean.endswith(".py"))
@@ -226,7 +225,7 @@ def read_span(
             return disk_hit
 
     raw_text = raw_bytes.decode("utf-8", errors="replace")
-    lines = raw_text.splitlines()
+    lines = _split_physical_lines(raw_text)
     if not lines:
         return ""
     past_eof = s_ln > len(lines)
@@ -391,8 +390,13 @@ def fast_literal_grep(
             cur_root = Path(root_str)
             rel_dir = "" if root_str == root_real_str else root_str[len(root_prefix):].replace(os.sep, "/")
             if rel_dir == "docs" and not rp_item.startswith("docs/"):
-                # Skip translated human-language doc trees (`docs/de`, `docs/es`, `docs/fr`, etc.) unless explicitly requested
-                dirs[:] = [d for d in sorted(dirs) if d in {"en", "src"} or len(d) > 7]
+                # Skip translated human-language doc trees (`docs/de`, `docs/es`, `docs/fr`, `docs/zh-hans`, etc.) unless explicitly requested
+                dirs[:] = sorted(
+                    d
+                    for d in dirs
+                    if not _is_excluded_subdir(cur_root, d)
+                    and not (d != "en" and _ISO_LOCALE_DIR_RE.fullmatch(d))
+                )
             else:
                 dirs[:] = sorted(d for d in dirs if not _is_excluded_subdir(cur_root, d))
             for fn in sorted(files):
@@ -403,13 +407,23 @@ def fast_literal_grep(
                         rel_f = f"{rel_dir}/{fn}" if rel_dir else fn
                         tier_files[_tier_for_rel(rel_f)].append((rel_f, fpath_str))
             if root_str == root_real_str:
-                gh_wf = os.path.join(root_str, ".github", "workflows")
-                if os.path.isdir(gh_wf):
-                    for wf in sorted(Path(gh_wf).glob("*.y*ml")):
-                        wf_str = str(wf)
-                        if wf_str not in seen_scan:
-                            seen_scan.add(wf_str)
-                            tier_files[2].append((f".github/workflows/{wf.name}", wf_str))
+                gh_dir = root_resolved / ".github"
+                gh_wf_dir = gh_dir / "workflows"
+                try:
+                    if (
+                        not gh_dir.is_symlink()
+                        and not gh_wf_dir.is_symlink()
+                        and gh_dir.resolve().is_relative_to(root_resolved)
+                        and gh_wf_dir.resolve().is_relative_to(root_resolved)
+                        and gh_wf_dir.is_dir()
+                    ):
+                        for wf in sorted(gh_wf_dir.glob("*.y*ml")):
+                            wf_str = str(wf)
+                            if wf_str not in seen_scan:
+                                seen_scan.add(wf_str)
+                                tier_files[2].append((f".github/workflows/{wf.name}", wf_str))
+                except OSError:
+                    pass
 
     for tier_idx in (0, 1, 2, 3):
         if tier_idx == 2 and len(buckets[0]) + len(buckets[1]) >= limit:
