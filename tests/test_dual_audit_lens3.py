@@ -1114,11 +1114,11 @@ def test_r02_baseline_atomic_swap_premutation_restore_error_and_git_modes(tmp_pa
     assert stat.S_IMODE(exec_p.stat().st_mode) == 0o644
     assert (ws / "pkg" / "real_mod.py").read_text(encoding="utf-8") == "VALUE = 7\n"
 
-    # 3. Mid-swap OSError AFTER unlinking symlink target still restores due to pre-mutation ownership
+    # 3. Mid-swap OSError during atomic symlink creation still records pre-mutation ownership and restores cleanly
     orig_symlink = os.symlink
 
     def _boom_symlink(src, dst, *a, **kw):
-        if Path(dst) == (ws / "pkg" / "link_mod.py").resolve():
+        if Path(dst).parent == (ws / "pkg").resolve():
             raise OSError("simulated symlink creation failure")
         return orig_symlink(src, dst, *a, **kw)
 
@@ -1678,3 +1678,268 @@ def test_r02_class_checks_short_circuit_matchas_lambda_targets_try_finally_and_d
         "    return Doc()\n"
     )
     assert class_checks_mod._zero_arg_doc_calls(doc_no_leak_src, "doc_noleak.py") == []
+
+
+# ---------------------------------------------------------------------------
+# Dual-Audit R03 Lens 3 P0/P1 regression tests (L3-A .. L3-G)
+# ---------------------------------------------------------------------------
+
+
+def test_r03_contracts_datetime_semicolon_specs_receiver_isolation_and_overload_pos_or_kw(
+    tmp_path: Path,
+) -> None:
+    # L3-A: Valid `.format()` specs containing `;` (e.g. datetime.__format__) return []
+    assert (
+        contracts_mod._check_api_and_template_contracts(
+            'FMT = "{when:%Y}"\n',
+            'FMT = "{when:%Y;%m}"\n',
+            "pkg/dt.py",
+        )
+        == []
+    )
+    assert (
+        contracts_mod._check_api_and_template_contracts(
+            'FMT = "{dt:%Y-%m-%d}"\n',
+            'FMT = "{dt:%Y-%m-%d; %H:%M}"\n',
+            "pkg/dt.py",
+        )
+        == []
+    )
+    # Stripping `{{color:red;}}` -> `{color:red;}` in a baseline template with escaped braces is STILL caught
+    d_css_strip = contracts_mod._check_api_and_template_contracts(
+        'CSS = "<style>body {{color:red;}} {body}</style>"\n',
+        'CSS = "<style>body {color:red;} {body}</style>"\n',
+        "pkg/css.py",
+    )
+    assert any("unescaped" in d for d in d_css_strip), d_css_strip
+
+    # L3-B: Per-call `.format()` validation isolates `A.TPL` from unrelated `B.TPL` / `mod.B.TPL` / `B.self.TPL`
+    ws = tmp_path / "repo_r03_recv"
+    (ws / "pkg").mkdir(parents=True)
+
+    b_cls_ok = (
+        "class A:\n"
+        '    TPL = "a {x}"\n'
+        "    def render(self):\n"
+        '        return self.TPL.format(x=1, extra=2)\n\n'
+        "class B:\n"
+        '    TPL = "b {x}"\n'
+        "    def render(self):\n"
+        '        return self.TPL.format(x=1)\n\n'
+        "def use_b(mod):\n"
+        '    _ = B.TPL.format(x=1)\n'
+        '    return mod.B.TPL.format(x=1)\n'
+    )
+    c_cls_ok = b_cls_ok.replace('TPL = "a {x}"', 'TPL = "a {x} {extra}"')
+    (ws / "pkg" / "cls_tpl.py").write_text(c_cls_ok, encoding="utf-8")
+    assert contracts_mod._check_api_and_template_contracts(b_cls_ok, c_cls_ok, "pkg/cls_tpl.py", repo_root=ws) == []
+
+    # Broken `A.TPL.format(x=1)` IS still caught
+    c_cls_bad = c_cls_ok + "\ndef bad_a():\n    return A.TPL.format(x=1)\n"
+    (ws / "pkg" / "cls_tpl.py").write_text(c_cls_bad, encoding="utf-8")
+    d_cls_bad = contracts_mod._check_api_and_template_contracts(b_cls_ok, c_cls_bad, "pkg/cls_tpl.py", repo_root=ws)
+    assert any("extra" in d and "KeyError" in d for d in d_cls_bad), d_cls_bad
+
+    # Subclass `self.TPL.format(x=1)` missing `extra` IS caught
+    c_sub_bad = c_cls_ok + "\nclass SubA(A):\n    def sub_r(self):\n        return self.TPL.format(x=1)\n"
+    (ws / "pkg" / "cls_tpl.py").write_text(c_sub_bad, encoding="utf-8")
+    d_sub_bad = contracts_mod._check_api_and_template_contracts(b_cls_ok, c_sub_bad, "pkg/cls_tpl.py", repo_root=ws)
+    assert any("extra" in d and "KeyError" in d for d in d_sub_bad), d_sub_bad
+
+    # Module constant `TPL` ignores `B.TPL.format(x=1)` and `B`'s own class-body `TPL.format(x=1)`
+    b_mod_tpl = (
+        'TPL = "m {x}"\n'
+        "class B:\n"
+        '    TPL = "b {x}"\n'
+        '    C = TPL.format(x=1)\n'
+        "    def r(self):\n"
+        '        return self.TPL.format(x=1)\n'
+        "def ok():\n"
+        '    _ = B.TPL.format(x=1)\n'
+        '    return TPL.format(x=1, extra=2)\n'
+    )
+    c_mod_tpl = b_mod_tpl.replace('TPL = "m {x}"', 'TPL = "m {x} {extra}"')
+    (ws / "pkg" / "mod_tpl.py").write_text(c_mod_tpl, encoding="utf-8")
+    assert contracts_mod._check_api_and_template_contracts(b_mod_tpl, c_mod_tpl, "pkg/mod_tpl.py", repo_root=ws) == []
+
+    # L3-C: `@overload def f(x: int)` + `def f(*args, **kwargs)` -> `def f(**kwargs)` IS caught
+    ov_pos_kw_base = (
+        "from typing import overload\n"
+        "@overload\n"
+        "def f(x: int) -> int: ...\n"
+        "def f(*args, **kwargs):\n"
+        "    return 1\n"
+    )
+    ov_pos_kw_cur = ov_pos_kw_base.replace("def f(*args, **kwargs):", "def f(**kwargs):")
+    d_ov_pk = contracts_mod._check_api_and_template_contracts(ov_pos_kw_base, ov_pos_kw_cur, "ov_pk.py")
+    assert any("@overload" in d and "x" in d for d in d_ov_pk), d_ov_pk
+
+
+def test_r03_symtable_pep695_lazy_typealias_and_nospace_wildcard_import(tmp_path: Path) -> None:
+    # L3-D (part 1): PEP 695 lazy `type MyAlias = thing.T` under `if TYPE_CHECKING:` returns {}
+    if sys.version_info >= (3, 12):
+        ta_src = (
+            "from typing import TYPE_CHECKING\n"
+            "if TYPE_CHECKING:\n"
+            "    import thing\n\n"
+            "type MyAlias = thing.T\n"
+        )
+        assert symtable_checks_mod._unresolved_globals_with_scope_lines(ta_src, "ta.py") == {}
+
+    # L3-D (part 2): `from .helper import*` (no whitespace before `*`) detected uniformly
+    assert symtable_checks_mod._WILDCARD_IMP_STR_RE.search("from .helper import*") is not None
+    assert jit_playbook_mod._WILDCARD_IMP_BYTES_RE.search(b"from .helper import*") is not None
+
+    ws = tmp_path / "repo_r03_wild"
+    (ws / "pkg").mkdir(parents=True)
+    (ws / "pkg" / "__init__.py").write_text("", encoding="utf-8")
+    (ws / "pkg" / "helper.py").write_text("KEEP = 1\nDROP_ME = 2\n", encoding="utf-8")
+    (ws / "pkg" / "use_wild.py").write_text(
+        "from .helper import*\n\ndef run():\n    return KEEP + DROP_ME\n",
+        encoding="utf-8",
+    )
+    ast_cache._UNDEF_GLOBALS_CACHE.clear()
+    ast_cache._JIT_FILE_SUMMARY_CACHE.clear()
+    pb_ok = jit_playbook_mod.extract_jit_ast_playbook(ws, ["pkg/use_wild.py:1-4"])
+    assert not any("DROP_ME" in g for g in pb_ok.get("jit_ast_guards", []))
+
+    (ws / "pkg" / "helper.py").write_text("KEEP = 1\n", encoding="utf-8")
+    pb_bad = jit_playbook_mod.extract_jit_ast_playbook(ws, ["pkg/use_wild.py:1-4"])
+    assert any("DROP_ME" in g for g in pb_bad.get("jit_ast_guards", [])), pb_bad
+
+
+def test_r03_baseline_symlink_interrupt_mixed_outcomes_and_missing_pytest(
+    tmp_path: Path, monkeypatch
+) -> None:
+    ws = tmp_path / "repo_r03_base"
+    (ws / "pkg").mkdir(parents=True)
+    (ws / "tests").mkdir(parents=True)
+    _init_git_repo(ws)
+
+    (ws / "pkg" / "__init__.py").write_text("", encoding="utf-8")
+    (ws / "pkg" / "target.py").write_text("VAL = 1\n", encoding="utf-8")
+    (ws / "pkg" / "link_mod.py").symlink_to("target.py")
+    (ws / "pkg" / "m.py").write_text("X = 1\n", encoding="utf-8")
+    (ws / "tests" / "test_mix.py").write_text(
+        "import pytest\n"
+        "from pkg.m import X\n\n"
+        "def test_pass():\n"
+        "    assert X == 1\n\n"
+        "@pytest.mark.skip(reason='skip at baseline')\n"
+        "def test_skip():\n"
+        "    assert True\n",
+        encoding="utf-8",
+    )
+    _commit_all(ws)
+
+    # L3-E: Replace baseline symlink with regular file holding uncommitted edits, then inject KeyboardInterrupt in os.symlink
+    link_p = ws / "pkg" / "link_mod.py"
+    link_p.unlink()
+    link_p.write_text("UNCOMMITTED_EDIT = 999\n", encoding="utf-8")
+    (ws / "pkg" / "m.py").write_text("X = 2\n", encoding="utf-8")
+
+    orig_symlink = os.symlink
+
+    def _interrupt_symlink(src, dst, *args, **kwargs):
+        raise KeyboardInterrupt("simulated ctrl-c during symlink swap")
+
+    monkeypatch.setattr(os, "symlink", _interrupt_symlink)
+    with pytest.raises(KeyboardInterrupt):
+        baseline_mod._snapshot_and_swap_to_baseline(
+            ws, "_swegemma_baseline", ["pkg/m.py", "pkg/link_mod.py"], []
+        )
+    monkeypatch.setattr(os, "symlink", orig_symlink)
+    # Regular file with uncommitted edits AND earlier swapped file `pkg/m.py` MUST both be restored intact!
+    assert not link_p.is_symlink()
+    assert link_p.read_text(encoding="utf-8") == "UNCOMMITTED_EDIT = 999\n"
+    assert (ws / "pkg" / "m.py").read_text(encoding="utf-8") == "X = 2\n"
+    assert not list((ws / "pkg").glob(".symwal_lnk_*"))
+
+    pt_env = {**os.environ, "PYTHONPATH": str(ws)}
+    pt_cache = str(tmp_path / "pt_cache_r03")
+
+    # L3-F (part 1): Real pytest with 1 passing + 1 skipped test confirms ONLY the passing test and marks inconclusive=True
+    regs_real, inc_real = _find_baseline_regression_nodes_detailed(
+        ws,
+        "_swegemma_baseline",
+        ["pkg/m.py"],
+        [],
+        ["tests/test_mix.py::test_pass", "tests/test_mix.py::test_skip"],
+        pt_env,
+        pt_cache,
+        clean_scratch=False,
+    )
+    assert regs_real == ["tests/test_mix.py::test_pass"]
+    assert inc_real is True
+
+    # L3-F (part 2): Mocked compact mixed outcomes (`1 passed, 1 skipped` and `1 failed, 1 skipped`) return `([], True)`
+    orig_run = subprocess.run
+
+    def _mock_compact_pass_skip(cmd, *args, **kwargs):
+        if isinstance(cmd, list) and "pytest" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, stdout="1 passed, 1 skipped in 0.01s\n", stderr="")
+        return orig_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", _mock_compact_pass_skip)
+    assert _find_baseline_regression_nodes_detailed(
+        ws,
+        "_swegemma_baseline",
+        ["pkg/m.py"],
+        [],
+        ["tests/test_mix.py::test_pass", "tests/test_mix.py::test_skip"],
+        pt_env,
+        pt_cache,
+        clean_scratch=False,
+    ) == ([], True)
+
+    def _mock_compact_fail_skip(cmd, *args, **kwargs):
+        if isinstance(cmd, list) and "pytest" in cmd:
+            return subprocess.CompletedProcess(
+                cmd, 1, stdout="FAILED tests/test_mix.py::test_a\n1 failed, 1 skipped in 0.01s\n", stderr=""
+            )
+        return orig_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", _mock_compact_fail_skip)
+    assert _find_baseline_regression_nodes_detailed(
+        ws,
+        "_swegemma_baseline",
+        ["pkg/m.py"],
+        [],
+        ["tests/test_mix.py::test_a", "tests/test_mix.py::test_skip"],
+        pt_env,
+        pt_cache,
+        clean_scratch=False,
+    ) == ([], True)
+
+    # L3-G: Missing pytest (`returncode=1`, `"No module named pytest"`) returns `"inconclusive"` (and `([], True)`)
+    def _mock_no_pytest(cmd, *args, **kwargs):
+        if isinstance(cmd, list) and "pytest" in cmd:
+            return subprocess.CompletedProcess(
+                cmd, 1, stdout="", stderr="/usr/bin/python: No module named pytest\n"
+            )
+        return orig_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", _mock_no_pytest)
+    assert (
+        _did_pytest_pass_at_baseline_detailed(
+            ws,
+            "_swegemma_baseline",
+            ["pkg/m.py"],
+            [],
+            ["tests/test_mix.py::test_pass"],
+            pt_env,
+            pt_cache,
+            clean_scratch=False,
+        )
+        == "inconclusive"
+    )
+    assert _find_baseline_regression_nodes_detailed(
+        ws,
+        "_swegemma_baseline",
+        ["pkg/m.py"],
+        [],
+        ["tests/test_mix.py::test_pass"],
+        pt_env,
+        pt_cache,
+        clean_scratch=False,
+    ) == ([], True)

@@ -43,7 +43,7 @@ def _safe_unparse(node: ast.AST) -> str | None:
         return None
 
 
-_WILDCARD_IMP_BYTES_RE = re.compile(rb"\bimport(?:\s|\\\r?\n)+\*")
+_WILDCARD_IMP_BYTES_RE = re.compile(rb"\bimport(?:\s|\\\r?\n)*\*")
 
 
 def _get_cached_file_jit_summary(

@@ -139,7 +139,7 @@ def _read_git_blob_text(repo_root: Path, base_ref: str, rel: str) -> tuple[str, 
     return "error", ""
 
 
-_WILDCARD_IMP_STR_RE = re.compile(r"\bimport(?:\s|\\\r?\n)+\*")
+_WILDCARD_IMP_STR_RE = re.compile(r"\bimport(?:\s|\\\r?\n)*\*")
 
 
 def _resolve_local_module_rel(
@@ -575,6 +575,8 @@ def _unresolved_globals_by_scope(
                     if st.value is not None:
                         lines_found.extend(_iter_expr_load_lines(st.target, sname))
                         lines_found.extend(_iter_expr_load_lines(st.value, sname))
+                    continue
+                if hasattr(ast, "TypeAlias") and isinstance(st, ast.TypeAlias):
                     continue
                 if isinstance(st, (ast.With, ast.AsyncWith)):
                     for item in st.items:

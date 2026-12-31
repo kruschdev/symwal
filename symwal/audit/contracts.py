@@ -185,7 +185,7 @@ def _check_api_and_template_contracts(
         has_kwarg = impl.args.kwarg is not None
         uncovered: set[str] = set()
         for p in ov_union - impl_explicit:
-            needs_pos = p in ov_posonly
+            needs_pos = (p in ov_posonly) or (p in ov_pos_or_kw)
             needs_kw = (p in ov_pos_or_kw) or (p in ov_kwonly)
             if (needs_pos and not has_vararg) or (needs_kw and not has_kwarg):
                 uncovered.add(p)
@@ -278,7 +278,9 @@ def _check_api_and_template_contracts(
                 return False, ""
         return True, ("" if root.isdigit() else root)
 
-    def _extract_format_fields(tpl_s: str, depth: int = 0) -> tuple[bool, bool, list[str]]:
+    def _extract_format_fields(
+        tpl_s: str, depth: int = 0, *, reject_css_semicolon: bool = False
+    ) -> tuple[bool, bool, list[str]]:
         if depth > 4:
             return False, False, []
         has_any_field = False
@@ -298,32 +300,148 @@ def _check_api_and_template_contracts(
                 if root_nm:
                     named_roots.append(root_nm)
                 if fspec:
-                    # Reject unescaped CSS declaration blocks like `{color:red;}` while allowing fill char `;` before alignment (`;>10`)
-                    if ";" in fspec and not (len(fspec) >= 2 and fspec[0] == ";" and fspec[1] in "<>=^"):
+                    # Reject unescaped CSS declaration blocks like `{color:red;}` when escaped braces were dropped, while allowing fill char `;` before alignment (`;>10`) and valid specs like `datetime.__format__` (`%Y;%m`)
+                    if (
+                        reject_css_semicolon
+                        and ";" in fspec
+                        and not (len(fspec) >= 2 and fspec[0] == ";" and fspec[1] in "<>=^")
+                    ):
                         return False, False, []
                     if "{" in fspec or "}" in fspec:
-                        ok_sub, _sub_has, sub_roots = _extract_format_fields(fspec, depth + 1)
+                        ok_sub, _sub_has, sub_roots = _extract_format_fields(
+                            fspec, depth + 1, reject_css_semicolon=reject_css_semicolon
+                        )
                         if not ok_sub:
                             return False, False, []
                         named_roots.extend(sub_roots)
         return True, has_any_field, named_roots
 
-    def _collect_format_call_sites(f_txt: str, qn_leaf: str, fname: str) -> list[tuple[bool, set[str]]]:
-        """Inspect AST `.format(...)` calls on receivers matching `qn_leaf`, returning per-site `(has_splat, kw_names)`."""
+    def _collect_format_call_sites(f_txt: str, qn: str, fname: str) -> list[tuple[bool, set[str]]]:
+        """Inspect AST `.format(...)` calls on receivers matching qualified name `qn`, returning per-site `(has_splat, kw_names)`."""
         try:
             f_tree = ast.parse(f_txt, filename=fname)
         except (SyntaxError, RecursionError):
             return []
-        sites: list[tuple[bool, set[str]]] = []
+        owner_cls, _, leaf = qn.rpartition(".")
+        cls_names: set[str] = set()
+        cls_direct_bases: dict[str, set[str]] = {}
+        cls_own_attrs: dict[str, set[str]] = {}
+
+        def _base_name(b: ast.expr) -> str | None:
+            if isinstance(b, ast.Subscript):
+                b = b.value
+            if isinstance(b, ast.Name):
+                return b.id
+            if isinstance(b, ast.Attribute):
+                return b.attr
+            return None
+
         for nd in ast.walk(f_tree):
+            if isinstance(nd, ast.ClassDef):
+                cls_names.add(nd.name)
+                bases_set = cls_direct_bases.setdefault(nd.name, set())
+                for b in nd.bases:
+                    bn = _base_name(b)
+                    if bn:
+                        bases_set.add(bn)
+                attrs_set = cls_own_attrs.setdefault(nd.name, set())
+                for st in nd.body:
+                    if isinstance(st, ast.Assign):
+                        for tg in st.targets:
+                            if isinstance(tg, ast.Name):
+                                attrs_set.add(tg.id)
+                    elif isinstance(st, ast.AnnAssign) and isinstance(st.target, ast.Name):
+                        attrs_set.add(st.target.id)
+                    elif isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                        attrs_set.add(st.name)
+
+        cls_all_bases: dict[str, set[str]] = {}
+        for cn in cls_names:
+            seen_b: set[str] = set()
+            frontier = list(cls_direct_bases.get(cn, ()))
+            while frontier:
+                cur_b = frontier.pop()
+                if cur_b in seen_b:
+                    continue
+                seen_b.add(cur_b)
+                if cur_b in cls_direct_bases:
+                    frontier.extend(cls_direct_bases[cur_b] - seen_b)
+            cls_all_bases[cn] = seen_b
+
+        sites: list[tuple[bool, set[str]]] = []
+        # Stack entries: (node, enclosing_cls, enclosing_bases, enclosing_own_attrs, in_class_body)
+        stack: list[tuple[ast.AST, str | None, set[str], set[str], bool]] = [
+            (f_tree, None, set(), set(), False)
+        ]
+        while stack:
+            nd, enc_cls, enc_bases, enc_attrs, in_cls_body = stack.pop()
+            if isinstance(nd, ast.ClassDef):
+                c_bases = cls_all_bases.get(nd.name, set())
+                c_attrs = cls_own_attrs.get(nd.name, set())
+                for st in reversed(nd.body):
+                    stack.append((st, nd.name, c_bases, c_attrs, True))
+                for kw in reversed(nd.keywords):
+                    stack.append((kw.value, enc_cls, enc_bases, enc_attrs, in_cls_body))
+                for b in reversed(nd.bases):
+                    stack.append((b, enc_cls, enc_bases, enc_attrs, in_cls_body))
+                for dec in reversed(nd.decorator_list):
+                    stack.append((dec, enc_cls, enc_bases, enc_attrs, in_cls_body))
+                continue
+            if isinstance(nd, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                for st in reversed(nd.body):
+                    stack.append((st, enc_cls, enc_bases, enc_attrs, False))
+                for dflt in reversed(nd.args.defaults):
+                    stack.append((dflt, enc_cls, enc_bases, enc_attrs, in_cls_body))
+                for kdflt in reversed(nd.args.kw_defaults):
+                    if kdflt is not None:
+                        stack.append((kdflt, enc_cls, enc_bases, enc_attrs, in_cls_body))
+                for dec in reversed(nd.decorator_list):
+                    stack.append((dec, enc_cls, enc_bases, enc_attrs, in_cls_body))
+                continue
+            if isinstance(nd, ast.Lambda):
+                stack.append((nd.body, enc_cls, enc_bases, enc_attrs, False))
+                for dflt in reversed(nd.args.defaults):
+                    stack.append((dflt, enc_cls, enc_bases, enc_attrs, in_cls_body))
+                for kdflt in reversed(nd.args.kw_defaults):
+                    if kdflt is not None:
+                        stack.append((kdflt, enc_cls, enc_bases, enc_attrs, in_cls_body))
+                continue
             if isinstance(nd, ast.Call) and isinstance(nd.func, ast.Attribute) and nd.func.attr == "format":
                 recv = nd.func.value
-                if (isinstance(recv, ast.Name) and recv.id == qn_leaf) or (
-                    isinstance(recv, ast.Attribute) and recv.attr == qn_leaf
-                ):
+                matched = False
+                if owner_cls:
+                    if isinstance(recv, ast.Attribute) and recv.attr == leaf:
+                        rv = recv.value
+                        if (
+                            (isinstance(rv, ast.Name) and rv.id == owner_cls)
+                            or (isinstance(rv, ast.Attribute) and rv.attr == owner_cls)
+                            or (
+                                isinstance(rv, ast.Name)
+                                and rv.id in ("self", "cls")
+                                and (enc_cls == owner_cls or owner_cls in enc_bases)
+                            )
+                        ):
+                            matched = True
+                    elif isinstance(recv, ast.Name) and recv.id == leaf and in_cls_body and enc_cls == owner_cls:
+                        matched = True
+                else:
+                    if isinstance(recv, ast.Name) and recv.id == leaf:
+                        if not (in_cls_body and leaf in enc_attrs):
+                            matched = True
+                    elif isinstance(recv, ast.Attribute) and recv.attr == leaf:
+                        rv = recv.value
+                        if not (
+                            (isinstance(rv, ast.Name) and (rv.id in ("self", "cls") or rv.id in cls_names))
+                            or (isinstance(rv, ast.Attribute) and rv.attr in cls_names)
+                        ):
+                            matched = True
+                if matched:
                     has_splat = any(kw.arg is None for kw in nd.keywords)
                     kws = {kw.arg for kw in nd.keywords if kw.arg is not None}
                     sites.append((has_splat, kws))
+            children = list(ast.iter_child_nodes(nd))
+            for ch in reversed(children):
+                stack.append((ch, enc_cls, enc_bases, enc_attrs, in_cls_body))
         return sites
 
     for qn, (c_val, c_lno) in c_consts.items():
@@ -339,7 +457,12 @@ def _check_api_and_template_contracts(
         b_ok_fmt, b_has_fields, b_named = _extract_format_fields(b_val)
         has_clean_tpl = b_ok_fmt and b_has_fields
         if has_clean_tpl:
-            c_ok_fmt, _c_has_fields, c_named = _extract_format_fields(c_val)
+            dropped_escaped_braces = ("{{" in b_val and c_val.count("{{") < b_val.count("{{")) or (
+                "}}" in b_val and c_val.count("}}") < b_val.count("}}")
+            )
+            c_ok_fmt, _c_has_fields, c_named = _extract_format_fields(
+                c_val, reject_css_semicolon=dropped_escaped_braces
+            )
             bad_brace = not c_ok_fmt
             if bad_brace:
                 diags.append(
@@ -367,7 +490,7 @@ def _check_api_and_template_contracts(
                         except OSError:
                             continue
                         if qn_leaf in f_txt and ".format(" in f_txt:
-                            for is_splat, site_kws in _collect_format_call_sites(f_txt, qn_leaf, str(py_f)):
+                            for is_splat, site_kws in _collect_format_call_sites(f_txt, qn, str(py_f)):
                                 if is_splat:
                                     continue
                                 for r_nm in added_roots:

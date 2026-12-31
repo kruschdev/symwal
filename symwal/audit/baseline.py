@@ -11,6 +11,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import uuid
 from collections import Counter
 from pathlib import Path
 
@@ -628,6 +629,18 @@ def _atomic_write_bytes(path: Path, data: bytes, mode: int | None = None) -> Non
                 os.unlink(tmp_name)
 
 
+def _atomic_replace_symlink(p: Path, link_target: str) -> None:
+    """Atomically create or replace a symlink at `p` via a same-directory temp symlink + `os.replace`."""
+    tmp_link = p.parent / f".symwal_lnk_{os.getpid()}_{uuid.uuid4().hex[:8]}"
+    try:
+        os.symlink(link_target, tmp_link)
+        os.replace(tmp_link, p)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            tmp_link.unlink(missing_ok=True)
+        raise
+
+
 def _snapshot_and_swap_to_baseline(
     repo_root: Path,
     base_ref: str,
@@ -753,12 +766,13 @@ def _snapshot_and_swap_to_baseline(
             p = validated_paths[rel]
             p.parent.mkdir(parents=True, exist_ok=True)
             swapped_state[rel] = ("symlink", None)
-            if p.is_symlink() or p.exists():
-                p.unlink(missing_ok=True)
-            os.symlink(link_target, p)
+            _atomic_replace_symlink(p, link_target)
             swapped_state[rel] = ("symlink", link_target)
     except OSError:
         return False, root_resolved, saved_entries, deleted_touched, swapped_state
+    except BaseException:
+        _restore_worktree_snapshot(root_resolved, saved_entries, deleted_touched, swapped_state)
+        raise
 
     return True, root_resolved, saved_entries, deleted_touched, swapped_state
 
@@ -804,9 +818,7 @@ def _restore_worktree_snapshot(
             kind, payload, mode = entry
             p.parent.mkdir(parents=True, exist_ok=True)
             if kind == "symlink":
-                if p.is_symlink() or p.exists():
-                    p.unlink(missing_ok=True)
-                os.symlink(str(payload), p)
+                _atomic_replace_symlink(p, str(payload))
             elif kind == "file":
                 assert isinstance(payload, bytes)
                 _atomic_write_bytes(p, payload, mode=mode)
@@ -878,6 +890,12 @@ def _did_pytest_pass_at_baseline_detailed(
         if base_proc.returncode == 0:
             return "passed" if _PYTEST_PASSED_RE.search(base_comb) else "inconclusive"
         if base_proc.returncode == 1:
+            if "No module named pytest" in base_comb:
+                return "inconclusive"
+            if not re.search(r"\b[1-9]\d*\s+(?:failed|error|errors)\b", base_comb) and not re.search(
+                r"^(?:FAILED|ERROR)\s+", base_comb, re.M
+            ):
+                return "inconclusive"
             return "failed"
         return "inconclusive"
     except (subprocess.TimeoutExpired, OSError):
@@ -937,7 +955,18 @@ def _find_baseline_regression_nodes_detailed(
         if not ok_swap:
             return [], True
         base_proc = subprocess.run(
-            [sys.executable, "-B", "-m", "pytest", "-o", f"cache_dir={pt_cache}", *probe, "--maxfail=18", "-q"],
+            [
+                sys.executable,
+                "-B",
+                "-m",
+                "pytest",
+                "-o",
+                f"cache_dir={pt_cache}",
+                *probe,
+                "--maxfail=18",
+                "-v",
+                "--tb=no",
+            ],
             cwd=root_resolved,
             env=pt_env,
             capture_output=True,
@@ -947,28 +976,74 @@ def _find_baseline_regression_nodes_detailed(
             timeout=16,
         )
         base_comb = (base_proc.stdout or "") + "\n" + (base_proc.stderr or "")
-        if base_proc.returncode == 0:
-            if _PYTEST_PASSED_RE.search(base_comb):
-                return list(probe), False
-            return [], True
         # Exit codes 2 (interrupted/collection error), 3 (internal error), 4 (usage/not found), 5 (no tests collected) are inconclusive
-        if base_proc.returncode != 1:
+        if base_proc.returncode not in (0, 1) or "No module named pytest" in base_comb:
             return [], True
+
+        base_passed: set[str] = set()
         base_fails: set[str] = set()
+        base_verbose_fails: set[str] = set()
+        base_other_nonpass: set[str] = set()
+        verbose_line_re = re.compile(
+            r"^([^\s].*?)\s+(PASSED|FAILED|SKIPPED|XFAIL|XPASS|ERROR)(?:\s+\(.*\))?(?:\s+\[\s*\d+%\])?$"
+        )
         for raw_line in base_comb.splitlines():
             cand_nd = _extract_pytest_fail_node_id(raw_line)
             if cand_nd:
                 base_fails.add(cand_nd)
+            raw_s = raw_line.strip()
+            if not raw_s or raw_s.startswith(
+                ("FAILED ", "ERROR ", "PASSED ", "SKIPPED ", "XFAIL ", "XPASS ", "=", "-", "_")
+            ):
+                continue
+            vm = verbose_line_re.match(raw_s)
+            if vm:
+                v_node, v_status = vm.group(1).strip(), vm.group(2)
+                if v_status == "PASSED":
+                    base_passed.add(v_node)
+                elif v_status in ("FAILED", "ERROR"):
+                    base_fails.add(v_node)
+                    base_verbose_fails.add(v_node)
+                else:
+                    base_other_nonpass.add(v_node)
+
+        passed_n = sum(int(m) for m in re.findall(r"\b(\d+)\s+passed\b", base_comb))
+        skipped_n = sum(int(m) for m in re.findall(r"\b(\d+)\s+(?:skipped|xfailed|xpassed|deselected)\b", base_comb))
+
+        def _node_matches(nd: str, pool: set[str]) -> bool:
+            return (
+                nd in pool
+                or nd.split("::", 1)[0] in pool
+                or any(p.startswith((f"{nd}::", f"{nd}[")) for p in pool)
+            )
+
+        if base_passed or base_other_nonpass or base_verbose_fails:
+            regs = [
+                nd
+                for nd in probe
+                if _node_matches(nd, base_passed)
+                and not _node_matches(nd, base_fails)
+                and not _node_matches(nd, base_other_nonpass)
+            ]
+            inconclusive = bool(
+                skipped_n > 0
+                or any((not _node_matches(nd, base_passed) and not _node_matches(nd, base_fails)) for nd in probe)
+            )
+            return regs, inconclusive
+
+        if base_proc.returncode == 0:
+            if passed_n >= len(probe) and skipped_n == 0:
+                return list(probe), False
+            return [], True
+
         if not base_fails:
             return [], True
-        regs = [
-            nd
-            for nd in probe
-            if nd not in base_fails
-            and nd.split("::", 1)[0] not in base_fails
-            and not any(bf.startswith((f"{nd}::", f"{nd}[")) for bf in base_fails)
-        ]
-        return regs, False
+        non_failed = [nd for nd in probe if not _node_matches(nd, base_fails)]
+        if not non_failed:
+            return [], skipped_n > 0
+        if passed_n == 0 or skipped_n > 0 or passed_n < len(non_failed):
+            return [], True
+        return non_failed, False
     except (subprocess.TimeoutExpired, OSError):
         return [], True
     finally:
