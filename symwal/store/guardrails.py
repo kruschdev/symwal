@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import re
 import sqlite3
@@ -9,6 +10,20 @@ from pathlib import Path
 from typing import Any
 
 from symwal.config import _run_git, workspace_hash
+
+_SPEC_FIELD_KEYS = frozenset({"invariants", "repro_cmd", "root_cause", "work_items"})
+
+
+def _parse_spec_fields(spec_text: str) -> dict[str, str]:
+    """Parse canonical `key: value | ...` spec strings into structured fields."""
+    fields: dict[str, str] = {}
+    for seg in str(spec_text or "").split(" | "):
+        k, sep, v = seg.partition(":")
+        k_clean = k.strip()
+        v_clean = v.strip()
+        if sep and k_clean in _SPEC_FIELD_KEYS and v_clean:
+            fields[k_clean] = v_clean
+    return fields
 
 
 def _tombstone_dedupe_key(spec_text: str) -> str:
@@ -75,7 +90,7 @@ class StoreGuardrailsMixin:
                 ws_scope=ws_scope,
                 category=category,
                 rule_text=rule_text.strip()[:360],
-                source="learned",
+                source="manual",
             )
             model_conn.commit()
         return {
@@ -104,6 +119,10 @@ class StoreGuardrailsMixin:
                 hit_count = hit_count + 1,
                 category = excluded.category,
                 rule_text = excluded.rule_text,
+                source = CASE
+                    WHEN excluded.source = 'manual' THEN 'manual'
+                    ELSE model_guardrails.source
+                END,
                 updated_at = excluded.updated_at
             """,
             (pattern_key, ws_scope, category, rule_text[:360], source, now),
@@ -311,14 +330,37 @@ class StoreGuardrailsMixin:
                         continue
                     ws_roots.setdefault(str(_ws_hash), str(r_path))
                     try:
-                        repo_conn, _, _ = self._open_repo_db(r_path)
+                        repo_conn, r_ws_hash, _ = self._open_repo_db(r_path)
                     except sqlite3.Error:
                         continue
                     with contextlib.closing(repo_conn):
                         try:
+                            repo_conn.execute("BEGIN IMMEDIATE")
+                            cur_active = repo_conn.execute(
+                                "SELECT id, created_at, spec_text FROM repo_sweep_tickets WHERE status = 'ACTIVE' ORDER BY created_at DESC, id DESC LIMIT 1"
+                            ).fetchone()
+                            cur_latest = repo_conn.execute(
+                                "SELECT id, status, created_at FROM repo_sweep_tickets WHERE status IN ('ACTIVE', 'RESOLVED') ORDER BY created_at DESC, id DESC LIMIT 1"
+                            ).fetchone()
+                            existing_fields = dict(
+                                repo_conn.execute("SELECT key, value FROM repo_sweep_spec ORDER BY key").fetchall()
+                            )
+                            if cur_active is not None:
+                                for fk, fv in _parse_spec_fields(str(cur_active[2] or "")).items():
+                                    existing_fields.setdefault(fk, fv)
+                            incoming_fields = _parse_spec_fields(str(spec_txt))
+                            if str(status) == "ACTIVE" and incoming_fields and existing_fields:
+                                merged_fields = {**existing_fields, **incoming_fields}
+                                merged_spec = (
+                                    " | ".join(f"{fk}: {fv}" for fk, fv in sorted(merged_fields.items()) if fv)
+                                )[:1600]
+                            else:
+                                merged_fields = incoming_fields
+                                merged_spec = str(spec_txt)
+
                             exists = repo_conn.execute(
-                                "SELECT id, status, created_at FROM repo_sweep_tickets WHERE spec_text = ? ORDER BY id DESC LIMIT 1",
-                                (spec_txt,),
+                                "SELECT id, status, created_at FROM repo_sweep_tickets WHERE spec_text IN (?, ?) ORDER BY id DESC LIMIT 1",
+                                (str(spec_txt), merged_spec),
                             ).fetchone()
                             if (
                                 exists
@@ -339,26 +381,35 @@ class StoreGuardrailsMixin:
                             ):
                                 eff_status = str(status)
                                 eff_reason = str(sup_reason or "")
+                                eff_spec = str(spec_txt)
                                 if eff_status == "ACTIVE":
-                                    cur_latest = repo_conn.execute(
-                                        "SELECT id, status, created_at FROM repo_sweep_tickets WHERE status IN ('ACTIVE', 'RESOLVED') ORDER BY created_at DESC, id DESC LIMIT 1"
-                                    ).fetchone()
-                                    if cur_latest is not None:
-                                        if float(created_at or 0.0) >= float(cur_latest[2] or 0.0):
-                                            if cur_latest[1] == "ACTIVE":
-                                                repo_conn.execute(
-                                                    "UPDATE repo_sweep_tickets SET status = 'SUPERSEDED', superseded_reason = 'Superseded during sweep lineage sync' WHERE status = 'ACTIVE'"
-                                                )
-                                        else:
-                                            eff_status = "SUPERSEDED"
-                                            eff_reason = eff_reason or "Superseded during sweep lineage sync"
+                                    if cur_latest is not None and float(created_at or 0.0) < float(cur_latest[2] or 0.0):
+                                        eff_status = "SUPERSEDED"
+                                        eff_reason = eff_reason or "Superseded during sweep lineage sync"
+                                    else:
+                                        eff_spec = merged_spec
+                                        if cur_active is not None:
+                                            repo_conn.execute(
+                                                "UPDATE repo_sweep_tickets SET status = 'SUPERSEDED', superseded_reason = 'Superseded during sweep lineage sync' WHERE status = 'ACTIVE'"
+                                            )
                                 repo_conn.execute(
-                                    "INSERT INTO repo_sweep_tickets(repo_root, owner_model, status, supersedes_id, spec_text, superseded_reason, git_diff_stat, created_at) VALUES (?, ?, ?, NULL, ?, ?, ?, ?)",
-                                    (str(repo_root_str), mod_id, eff_status, spec_txt, eff_reason, diff_stat, created_at),
+                                    "INSERT INTO repo_sweep_tickets(ws_hash, repo_root, owner_model, status, supersedes_id, spec_text, superseded_reason, git_diff_stat, created_at) VALUES (?, ?, ?, ?, NULL, ?, ?, ?, ?)",
+                                    (r_ws_hash, str(repo_root_str), mod_id, eff_status, eff_spec, eff_reason, diff_stat, created_at),
                                 )
+                                if eff_status == "ACTIVE" and merged_fields:
+                                    ts_val = float(created_at or time.time())
+                                    for fk, fv in merged_fields.items():
+                                        repo_conn.execute(
+                                            "INSERT OR REPLACE INTO repo_sweep_spec(key, value, updated_at) VALUES (?, ?, ?)",
+                                            (fk, fv[:1200], ts_val),
+                                        )
                                 repo_conn.commit()
                                 tickets_synced += 1
+                            else:
+                                repo_conn.commit()
                         except sqlite3.Error:
+                            if repo_conn.in_transaction:
+                                repo_conn.rollback()
                             continue
 
                 for ws_hash, rel_fp, s_ln, e_ln, sp_hash, note, created_at in span_items:
@@ -412,117 +463,168 @@ class StoreGuardrailsMixin:
         Persists per-(ws_hash, session_id) state inside SQLite so context compaction never causes phase amnesia
         or premature unverified submission.
         """
-        if session_id.startswith("sweep:"):
-            goal_snip = goal.strip()[:70] if goal and goal.strip() else ""
-            return {
-                "turn_hud": f"session={session_id} | phase=READ_ONLY_SWEEP"
-                + (f" | goal={goal_snip}" if goal_snip else ""),
-                "arbitrated_phase": "READ_ONLY_SWEEP",
-                "turn_scope": "READ_ONLY_SWEEP: Inspect unvisited spans/symbols via AST/PPR and verify findings without mutating tracked files.",
-                "not_this": [],
-                "pending_audit": False,
-            }
-        now = time.time()
-        row = model_conn.execute(
-            """
-            SELECT sw_turn_seq, started_at, saved_goal, explore_calls, staged_edits,
-                   pending_audit, has_undef, last_audit_ok, last_action, dirty_files_json
-            FROM ws_session_hud
-            WHERE ws_hash = ? AND session_id = ?
-            """,
-            (ws_hash, session_id),
-        ).fetchone()
-        if row is not None:
-            sw_turn_seq = int(row[0]) + 1
-            started_at = float(row[1])
-            saved_goal = str(row[2] or "")
-            exp_n = int(row[3])
-            staged_n = int(row[4])
-            pending_audit = int(row[5])
-            cur_undef = int(row[6])
-            last_audit_ok: int | None = int(row[7]) if row[7] is not None else None
-            last_action = str(row[8] or "")
-            try:
-                parsed_dirty = json.loads(str(row[9] or "[]"))
-                stored_dirty = [str(x) for x in parsed_dirty] if isinstance(parsed_dirty, list) else []
-            except (json.JSONDecodeError, TypeError, ValueError):
-                stored_dirty = []
-        else:
-            sw_turn_seq = 1
-            started_at = now
-            saved_goal = ""
-            exp_n = 0
-            staged_n = 0
-            pending_audit = 0
-            cur_undef = 0
-            last_audit_ok = None
-            last_action = ""
-            stored_dirty = []
-
-        if goal and goal.strip() and not saved_goal:
-            saved_goal = goal.strip()[:160]
-
         act_norm = (post_action or "").strip().lower()
-        if act_norm in ("peek", "grep", "search", "read_file"):
-            exp_n += 1
-        elif act_norm in ("replace_span", "write_file", "edit_file", "stage_diff"):
-            staged_n += 1
-            pending_audit = 1
-            cur_undef = 1 if has_undef else 0
-            last_audit_ok = None
-        elif act_norm in ("audit", "verify"):
-            if audit_ok is True:
-                pending_audit = 0
-                cur_undef = 0
-                last_audit_ok = 1
-            elif audit_ok is False:
-                pending_audit = 1
-                cur_undef = 1 if has_undef else 0
-                last_audit_ok = 0
+        is_mutating_act = act_norm in ("replace_span", "write_file", "edit_file", "stage_diff")
+        if session_id.startswith("sweep:") and not is_mutating_act:
+            sweep_row = model_conn.execute(
+                "SELECT pending_audit FROM ws_session_hud WHERE ws_hash = ? AND session_id = ?",
+                (ws_hash, session_id),
+            ).fetchone()
+            has_pending_sweep_edit = bool(sweep_row and int(sweep_row[0] or 0) != 0)
+            if not has_pending_sweep_edit:
+                goal_snip = goal.strip()[:70] if goal and goal.strip() else ""
+                return {
+                    "turn_hud": f"session={session_id} | phase=READ_ONLY_SWEEP"
+                    + (f" | goal={goal_snip}" if goal_snip else ""),
+                    "arbitrated_phase": "READ_ONLY_SWEEP",
+                    "turn_scope": "READ_ONLY_SWEEP: Inspect unvisited spans/symbols via AST/PPR and verify findings without mutating tracked files.",
+                    "not_this": [],
+                    "pending_audit": False,
+                }
 
+        # Compute working-tree dirty files & diff fingerprint BEFORE acquiring SQLite write lock
+        ok_git = False
+        disk_dirty: list[str] = []
+        tree_fp = ""
         if dirty_files_override is not None:
-            dirty_files = [str(f).strip() for f in dirty_files_override if str(f).strip()]
+            override_dirty = [str(f).strip() for f in dirty_files_override if str(f).strip()]
+            tree_fp = hashlib.blake2b("\n".join(sorted(override_dirty)).encode("utf-8"), digest_size=8).hexdigest()
         else:
+            override_dirty = None
             ok_git, dirty_raw = _run_git(["status", "--porcelain", "-uno"], repo_root)
             if ok_git:
                 disk_dirty = [ln[3:].strip() for ln in dirty_raw.splitlines() if len(ln) > 3]
+                _, diff_body = _run_git(["diff"], repo_root)
+                fp_blob = f"{dirty_raw}\x00{diff_body}"
+                tree_fp = hashlib.blake2b(fp_blob.encode("utf-8", errors="replace"), digest_size=8).hexdigest()
+
+        now = time.time()
+        started_tx = False
+        if not model_conn.in_transaction:
+            model_conn.execute("BEGIN IMMEDIATE")
+            started_tx = True
+        try:
+            row = model_conn.execute(
+                """
+                SELECT sw_turn_seq, started_at, saved_goal, explore_calls, staged_edits,
+                       pending_audit, has_undef, last_audit_ok, last_action, dirty_files_json,
+                       last_audit_fp
+                FROM ws_session_hud
+                WHERE ws_hash = ? AND session_id = ?
+                """,
+                (ws_hash, session_id),
+            ).fetchone()
+            if row is not None:
+                sw_turn_seq = int(row[0]) + 1
+                started_at = float(row[1])
+                saved_goal = str(row[2] or "")
+                exp_n = int(row[3])
+                staged_n = int(row[4])
+                pending_audit = int(row[5])
+                cur_undef = int(row[6])
+                last_audit_ok: int | None = int(row[7]) if row[7] is not None else None
+                last_action = str(row[8] or "")
+                try:
+                    parsed_dirty = json.loads(str(row[9] or "[]"))
+                    stored_dirty = [str(x) for x in parsed_dirty] if isinstance(parsed_dirty, list) else []
+                except (json.JSONDecodeError, TypeError, ValueError):
+                    stored_dirty = []
+                last_audit_fp = str(row[10] or "")
+            else:
+                sw_turn_seq = 1
+                started_at = now
+                saved_goal = ""
+                exp_n = 0
+                staged_n = 0
+                pending_audit = 0
+                cur_undef = 0
+                last_audit_ok = None
+                last_action = ""
+                stored_dirty = []
+                last_audit_fp = ""
+
+            if goal and goal.strip() and not saved_goal:
+                saved_goal = goal.strip()[:160]
+
+            if override_dirty is not None:
+                dirty_files = override_dirty
+            elif ok_git:
                 dirty_files = disk_dirty if (disk_dirty or act_norm != "stage_diff") else stored_dirty
             else:
                 dirty_files = stored_dirty
 
-        eff_action = act_norm or last_action
-        model_conn.execute(
-            """
-            INSERT OR REPLACE INTO ws_session_hud(
-                ws_hash, session_id, sw_turn_seq, started_at, saved_goal,
-                explore_calls, staged_edits, pending_audit, has_undef,
-                last_audit_ok, last_action, dirty_files_json, updated_at
+            if act_norm in ("peek", "grep", "search", "read_file"):
+                exp_n += 1
+            elif is_mutating_act:
+                staged_n += 1
+                pending_audit = 1
+                cur_undef = 1 if has_undef else 0
+                last_audit_ok = None
+                last_audit_fp = ""
+            elif act_norm in ("audit", "verify"):
+                if audit_ok is True:
+                    pending_audit = 0
+                    cur_undef = 0
+                    last_audit_ok = 1
+                    last_audit_fp = tree_fp
+                elif audit_ok is False:
+                    pending_audit = 1
+                    cur_undef = 1 if has_undef else 0
+                    last_audit_ok = 0
+                    last_audit_fp = ""
+
+            # Invalidate prior audit PASS if working-tree dirty/diff fingerprint changed since last audit
+            if (
+                last_audit_ok == 1
+                and act_norm not in ("audit", "verify")
+                and last_audit_fp
+                and tree_fp
+                and tree_fp != last_audit_fp
+            ):
+                last_audit_ok = None
+                last_audit_fp = ""
+                if dirty_files:
+                    pending_audit = 1
+
+            eff_action = act_norm or last_action
+            model_conn.execute(
+                """
+                INSERT OR REPLACE INTO ws_session_hud(
+                    ws_hash, session_id, sw_turn_seq, started_at, saved_goal,
+                    explore_calls, staged_edits, pending_audit, has_undef,
+                    last_audit_ok, last_action, dirty_files_json, last_audit_fp, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    ws_hash,
+                    session_id,
+                    sw_turn_seq,
+                    started_at,
+                    saved_goal,
+                    exp_n,
+                    staged_n,
+                    pending_audit,
+                    cur_undef,
+                    last_audit_ok,
+                    eff_action,
+                    json.dumps(dirty_files[:12]),
+                    last_audit_fp,
+                    now,
+                ),
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                ws_hash,
-                session_id,
-                sw_turn_seq,
-                started_at,
-                saved_goal,
-                exp_n,
-                staged_n,
-                pending_audit,
-                cur_undef,
-                last_audit_ok,
-                eff_action,
-                json.dumps(dirty_files[:12]),
-                now,
-            ),
-        )
-        model_conn.commit()
+            if started_tx:
+                model_conn.commit()
+        except BaseException:
+            if started_tx and model_conn.in_transaction:
+                model_conn.rollback()
+            raise
 
         el_s = round(max(0.0, now - started_at), 1)
         not_this_rows = [
             f"{r[0]}({r[2][:80]})"
             for r in model_conn.execute(
-                "SELECT target, outcome, note FROM ws_attempts WHERE ws_hash = ? AND outcome != 'PASS' ORDER BY id DESC LIMIT 3",
+                "SELECT target, outcome, note FROM ws_attempts WHERE ws_hash = ? AND UPPER(outcome) NOT IN ('PASS', 'CLEAN_READ_ONLY') ORDER BY id DESC LIMIT 3",
                 (ws_hash,),
             ).fetchall()
         ]

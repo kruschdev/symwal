@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import hashlib
 import json
 import os
 import re
@@ -23,6 +24,7 @@ from .store import resolve_store_dir, sw_core
 
 _PERSISTED_DICT_KEYS = ("user", "facts_log", "topics", "topic", "meal", "last_answer", "entry_answers")
 _PASSING_ATTEMPT_OUTCOMES = ("READY_TO_SUBMIT", "PASS", "CLEAN_PASS", "CLEAN_READ_ONLY", "OK")
+_SESSION_ID_META_KEY = "__symwal_session_id__"
 
 
 def _format_not_this_rows(rows: list[tuple[Any, ...]]) -> list[str]:
@@ -46,9 +48,9 @@ def _json_safe(obj: Any, depth: int = 0) -> Any:
     if obj is None or isinstance(obj, (bool, int, float, str)):
         return obj
     if isinstance(obj, (list, tuple, set, frozenset)):
-        return [_json_safe(x, depth + 1) for x in list(obj)[:64]]
+        return [_json_safe(x, depth + 1) for x in obj]
     if isinstance(obj, dict):
-        return {str(k): _json_safe(v, depth + 1) for k, v in list(obj.items())[:64]}
+        return {str(k): _json_safe(v, depth + 1) for k, v in obj.items()}
     return str(obj)
 
 
@@ -66,9 +68,13 @@ class PyBotSymWALMemory:
         self.db_dir.mkdir(parents=True, exist_ok=True)
         with contextlib.suppress(OSError):
             os.chmod(self.db_dir, 0o700)
-        self.session_id = _sanitize_session_id(session_id)
-        self.db_path = self.db_dir / f"pybot_{self.session_id}.sqlite"
+        self.raw_session_id = str(session_id)
+        slug = _sanitize_session_id(self.raw_session_id)
+        digest = hashlib.blake2b(self.raw_session_id.encode("utf-8"), digest_size=4).hexdigest()
+        self.session_id = slug
+        self.db_path = self.db_dir / f"pybot_{slug}_{digest}.sqlite"
         self.max_recent_turns = max(4, int(max_recent_turns))
+        self._fts5_enabled = False
         self._init_schema()
         self.memory: dict[str, Any] = self.hydrate_memory()
 
@@ -102,6 +108,17 @@ class PyBotSymWALMemory:
                     yield conn
         finally:
             conn.close()
+
+    def _backfill_turns_fts(self, conn: sqlite3.Connection) -> int:
+        cur = conn.execute(
+            """
+            INSERT INTO turns_fts(rowid, user_text, bot_reply, module)
+            SELECT t.id, t.user_text, t.bot_reply, t.module
+            FROM turns t
+            WHERE NOT EXISTS (SELECT 1 FROM turns_fts f WHERE f.rowid = t.id)
+            """
+        )
+        return int(cur.rowcount or 0)
 
     def _init_schema(self) -> None:
         with self._db() as conn:
@@ -143,16 +160,41 @@ class PyBotSymWALMemory:
                 );
                 """
             )
-            with contextlib.suppress(sqlite3.OperationalError):
+            owner_row = conn.execute(
+                "SELECT json_val FROM session_state WHERE key = ?",
+                (_SESSION_ID_META_KEY,),
+            ).fetchone()
+            if owner_row is None:
+                conn.execute(
+                    "INSERT INTO session_state(key, json_val, updated_at) VALUES (?, ?, ?)",
+                    (_SESSION_ID_META_KEY, json.dumps(self.raw_session_id), time.time()),
+                )
+            else:
+                try:
+                    stored_id = json.loads(owner_row[0])
+                except (json.JSONDecodeError, TypeError, ValueError):
+                    stored_id = owner_row[0]
+                if stored_id != self.raw_session_id:
+                    raise ValueError(
+                        f"PyBot session DB {self.db_path.name} belongs to session {stored_id!r}, not {self.raw_session_id!r}"
+                    )
+            try:
                 conn.execute(
                     "CREATE VIRTUAL TABLE IF NOT EXISTS turns_fts USING fts5(user_text, bot_reply, module)"
                 )
+                self._fts5_enabled = True
+            except sqlite3.OperationalError:
+                self._fts5_enabled = False
+            if self._fts5_enabled:
+                self._backfill_turns_fts(conn)
 
     def hydrate_memory(self) -> dict[str, Any]:
         """Rehydrate PyBot's `memory` dict from SQLite across process restarts."""
         mem: dict[str, Any] = {}
         with self._db() as conn:
             for k, raw_json in conn.execute("SELECT key, json_val FROM session_state").fetchall():
+                if k == _SESSION_ID_META_KEY:
+                    continue
                 try:
                     mem[k] = json.loads(raw_json)
                 except (json.JSONDecodeError, TypeError, ValueError):
@@ -266,11 +308,36 @@ class PyBotSymWALMemory:
                     for cand in candidates:
                         c_rep = str(cand.get("reply") or "")
                         if c_rep and not any(re.search(rf"\b{re.escape(ro)}\b", c_rep.lower()) for ro in active_ro):
-                            result = {**result, "reply": c_rep, "module": cand.get("module", result.get("module")), "symwal_filtered_ruleout": True}
+                            new_mod = cand.get("module", result.get("module"))
+                            result = {
+                                **result,
+                                "reply": c_rep,
+                                "module": new_mod,
+                                "symwal_filtered_ruleout": True,
+                            }
                             reply_txt = c_rep
+                            turns_list = self.memory.get("turns")
+                            if isinstance(turns_list, list) and turns_list and isinstance(turns_list[-1], dict):
+                                turns_list[-1]["bot"] = c_rep
+                                if new_mod is not None:
+                                    turns_list[-1]["module"] = str(new_mod)
+                            if "last_answer" in self.memory and self.memory["last_answer"] is not None:
+                                if isinstance(self.memory["last_answer"], dict):
+                                    for ans_k in ("reply", "text", "bot"):
+                                        if ans_k in self.memory["last_answer"]:
+                                            self.memory["last_answer"][ans_k] = c_rep
+                                else:
+                                    self.memory["last_answer"] = c_rep
                             break
 
-            self._checkpoint_after_turn(text, reply_txt, str(result.get("module") or "unknown"), now, new_ruled_out=new_ruled_out)
+            self._checkpoint_after_turn(
+                text,
+                reply_txt,
+                str(result.get("module") or "unknown"),
+                now,
+                new_ruled_out=new_ruled_out,
+                memory_snapshot=memory_snapshot,
+            )
             return result
         except BaseException:
             self.memory.clear()
@@ -284,7 +351,10 @@ class PyBotSymWALMemory:
         module_name: str,
         ts: float,
         new_ruled_out: set[str] | None = None,
+        memory_snapshot: dict[str, Any] | None = None,
     ) -> None:
+        reloaded_updates: dict[str, Any] = {}
+        reloaded_deletes: list[str] = []
         with self._db(immediate=True) as conn:
             if new_ruled_out:
                 for ro in sorted(new_ruled_out):
@@ -295,25 +365,74 @@ class PyBotSymWALMemory:
                         )
             cur_cnt_row = conn.execute("SELECT COUNT(*) FROM turns").fetchone()
             turn_idx = int(cur_cnt_row[0]) if cur_cnt_row else 0
+            if self._fts5_enabled:
+                fts_cnt_row = conn.execute("SELECT COUNT(*) FROM turns_fts").fetchone()
+                if fts_cnt_row is not None and int(fts_cnt_row[0]) < turn_idx:
+                    self._backfill_turns_fts(conn)
             cur = conn.execute(
                 "INSERT INTO turns(turn_idx, user_text, bot_reply, module, created_at) VALUES (?, ?, ?, ?, ?)",
                 (turn_idx, user_text, bot_reply, module_name, ts),
             )
             rowid = cur.lastrowid
-            with contextlib.suppress(sqlite3.OperationalError):
+            if self._fts5_enabled:
                 conn.execute(
                     "INSERT INTO turns_fts(rowid, user_text, bot_reply, module) VALUES (?, ?, ?, ?)",
                     (rowid, user_text, bot_reply, module_name),
                 )
 
+            committed_state: dict[str, Any] = {}
+            ph_k = ",".join("?" for _ in _PERSISTED_DICT_KEYS)
+            for ck, raw_j in conn.execute(
+                f"SELECT key, json_val FROM session_state WHERE key IN ({ph_k})",
+                _PERSISTED_DICT_KEYS,
+            ).fetchall():
+                with contextlib.suppress(json.JSONDecodeError, TypeError, ValueError):
+                    committed_state[str(ck)] = json.loads(raw_j)
+
+            pre_snap = memory_snapshot if memory_snapshot is not None else {}
             for k in _PERSISTED_DICT_KEYS:
-                if k in self.memory and self.memory[k] is not None:
+                had_before = k in pre_snap and pre_snap[k] is not None
+                before_val = pre_snap.get(k)
+                has_after = k in self.memory and self.memory[k] is not None
+                after_val = self.memory.get(k)
+
+                if not had_before and not has_after:
+                    if k in committed_state:
+                        reloaded_updates[k] = committed_state[k]
+                elif had_before and not has_after:
+                    conn.execute("DELETE FROM session_state WHERE key = ?", (k,))
+                elif had_before and has_after and after_val == before_val:
+                    if k in committed_state:
+                        reloaded_updates[k] = committed_state[k]
+                    else:
+                        reloaded_deletes.append(k)
+                else:
+                    eff_val = after_val
+                    if (
+                        isinstance(after_val, dict)
+                        and isinstance(committed_state.get(k), dict)
+                        and isinstance(before_val, dict)
+                    ):
+                        merged_dict = copy.deepcopy(committed_state[k])
+                        for dk in set(before_val) - set(after_val):
+                            merged_dict.pop(dk, None)
+                        for dk, dv in after_val.items():
+                            if dk not in before_val or before_val[dk] != dv:
+                                merged_dict[dk] = dv
+                        eff_val = merged_dict
+                        reloaded_updates[k] = merged_dict
+                    elif (
+                        isinstance(after_val, dict)
+                        and isinstance(committed_state.get(k), dict)
+                        and not had_before
+                    ):
+                        merged_dict = {**copy.deepcopy(committed_state[k]), **after_val}
+                        eff_val = merged_dict
+                        reloaded_updates[k] = merged_dict
                     conn.execute(
                         "INSERT OR REPLACE INTO session_state(key, json_val, updated_at) VALUES (?, ?, ?)",
-                        (k, json.dumps(_json_safe(self.memory[k])), ts),
+                        (k, json.dumps(_json_safe(eff_val)), ts),
                     )
-                else:
-                    conn.execute("DELETE FROM session_state WHERE key = ?", (k,))
 
             for item in list(self.memory.get("facts_log") or []):
                 if isinstance(item, dict) and item.get("key"):
@@ -339,6 +458,10 @@ class PyBotSymWALMemory:
                             ts,
                         ),
                     )
+        for rk, rv in reloaded_updates.items():
+            self.memory[rk] = rv
+        for dk in reloaded_deletes:
+            self.memory.pop(dk, None)
         # Keep in-RAM `turns` bounded while full history lives in SQLite + FTS5
         if isinstance(self.memory.get("turns"), list) and len(self.memory["turns"]) > self.max_recent_turns:
             self.memory["turns"] = self.memory["turns"][-self.max_recent_turns :]

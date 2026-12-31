@@ -1,8 +1,13 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import math
+import os
+import re
 import sqlite3
+import tempfile
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -17,6 +22,16 @@ _ensure_extra_skill_cards_seeded = getattr(
     _sw_db, "_ensure_extra_skill_cards_seeded", None
 ) or getattr(_sw_config, "_ensure_extra_skill_cards_seeded", None)
 
+_MODEL_MIGRATION_LOCK = threading.Lock()
+
+
+def _legacy_unconfigured_model_slug(canonical: str) -> str:
+    low_slug = (
+        re.sub(r"[^a-z0-9._-]+", "_", canonical.lower().replace(":", "_").replace("/", "_")).strip("._-") or "model"
+    )
+    suffix = hashlib.blake2b(canonical.encode("utf-8"), digest_size=4).hexdigest()
+    return f"{low_slug[:64]}_{suffix}"
+
 
 class StoreLifecycleMixin:
     def _open_repo_db(self, repo_root: Path) -> tuple[sqlite3.Connection, str, Path]:
@@ -27,14 +42,22 @@ class StoreLifecycleMixin:
             conn.execute("PRAGMA journal_mode=WAL")
             conn.execute("PRAGMA synchronous=NORMAL")
             conn.execute("PRAGMA busy_timeout=10000")
-            already_v8 = False
+            already_v9 = False
             try:
                 v8_row = conn.execute("SELECT value FROM meta WHERE key = 'schema_v8'").fetchone()
+                v9_row = conn.execute("SELECT value FROM meta WHERE key = 'schema_v9'").fetchone()
                 root_row = conn.execute("SELECT value FROM meta WHERE key = 'repo_root'").fetchone()
-                already_v8 = bool(v8_row and v8_row[0] == "1" and root_row and root_row[0] == str(repo_root))
+                already_v9 = bool(
+                    v8_row
+                    and v8_row[0] == "1"
+                    and v9_row
+                    and v9_row[0] == "1"
+                    and root_row
+                    and root_row[0] == str(repo_root)
+                )
             except sqlite3.OperationalError:
-                already_v8 = False
-            if not already_v8:
+                already_v9 = False
+            if not already_v9:
                 conn.executescript(
                     """
                     CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
@@ -79,6 +102,7 @@ class StoreLifecycleMixin:
                     );
                     CREATE TABLE IF NOT EXISTS repo_sweep_tickets (
                         id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        ws_hash TEXT NOT NULL DEFAULT '',
                         repo_root TEXT NOT NULL,
                         owner_model TEXT NOT NULL DEFAULT '',
                         status TEXT NOT NULL,
@@ -108,6 +132,42 @@ class StoreLifecycleMixin:
                     CREATE INDEX IF NOT EXISTS idx_repo_jit_cache_updated ON repo_jit_cache(updated_at);
                     """
                 )
+                sweep_cols = {
+                    str(r[1]) for r in conn.execute("PRAGMA table_info(repo_sweep_tickets)").fetchall()
+                }
+                if "ws_hash" not in sweep_cols:
+                    conn.execute("ALTER TABLE repo_sweep_tickets ADD COLUMN ws_hash TEXT NOT NULL DEFAULT ''")
+                conn.execute(
+                    "UPDATE repo_sweep_tickets SET ws_hash = ? WHERE ws_hash = '' OR ws_hash IS NULL",
+                    (ws_hash,),
+                )
+                active_rows = conn.execute(
+                    "SELECT id, ws_hash, created_at FROM repo_sweep_tickets WHERE status = 'ACTIVE' ORDER BY created_at DESC, id DESC"
+                ).fetchall()
+                seen_active_ws: set[str] = set()
+                dup_ids: list[int] = []
+                for row_id, row_ws, _row_ts in active_rows:
+                    ws_k = str(row_ws or "")
+                    if ws_k in seen_active_ws:
+                        dup_ids.append(int(row_id))
+                    else:
+                        seen_active_ws.add(ws_k)
+                if dup_ids:
+                    conn.executemany(
+                        """
+                        UPDATE repo_sweep_tickets
+                        SET status = 'SUPERSEDED',
+                            superseded_reason = CASE
+                                WHEN superseded_reason = '' THEN 'Superseded during schema migration deduplication'
+                                ELSE superseded_reason
+                            END
+                        WHERE id = ?
+                        """,
+                        [(did,) for did in dup_ids],
+                    )
+                conn.execute(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS idx_repo_sweep_one_active ON repo_sweep_tickets(ws_hash) WHERE status = 'ACTIVE'"
+                )
                 try:
                     conn.execute(
                         "CREATE VIRTUAL TABLE IF NOT EXISTS symbols_fts USING fts5(sym_id UNINDEXED, filepath, qualname, tokens, signature)"
@@ -120,6 +180,7 @@ class StoreLifecycleMixin:
                     _ensure_extra_skill_cards_seeded(conn)
                 conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('schema_v7', '1')")
                 conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('schema_v8', '1')")
+                conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('schema_v9', '1')")
                 conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('repo_root', ?)", (str(repo_root),))
                 conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('updated_at', ?)", (str(time.time()),))
                 conn.commit()
@@ -129,15 +190,68 @@ class StoreLifecycleMixin:
             conn.close()
             raise
 
+    def _migrate_legacy_model_db_if_needed(self, canonical: str, target_path: Path) -> None:
+        """Migrate an existing unconfigured `<low_slug>_<blake2b4>.sqlite` brain when a model joins `profiles`."""
+        if target_path.exists():
+            return
+        legacy_path = self.models_dir / f"{_legacy_unconfigured_model_slug(canonical)}.sqlite"
+        if legacy_path == target_path or not legacy_path.is_file():
+            return
+        with _MODEL_MIGRATION_LOCK:
+            if target_path.exists() or not legacy_path.is_file():
+                return
+            try:
+                l_conn = sqlite3.connect(str(legacy_path), timeout=10.0)
+            except sqlite3.Error:
+                return
+            busy = 1
+            owner_matches = False
+            try:
+                row = l_conn.execute("SELECT value FROM model_meta WHERE key = 'model_id'").fetchone()
+                owner_matches = bool(row and str(row[0]) == canonical)
+                if owner_matches:
+                    ck_row = l_conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+                    busy = int(ck_row[0]) if ck_row and ck_row[0] is not None else 0
+                    if busy != 0:
+                        fd, tmp_name = tempfile.mkstemp(
+                            prefix=f".{target_path.name}.", suffix=".migrate.tmp", dir=str(self.models_dir)
+                        )
+                        os.close(fd)
+                        tmp_path = Path(tmp_name)
+                        try:
+                            dst_conn = sqlite3.connect(str(tmp_path), timeout=10.0)
+                            with contextlib.closing(dst_conn):
+                                l_conn.backup(dst_conn)
+                            os.replace(tmp_path, target_path)
+                            _adopt_store_file_owner(target_path, self.store_dir)
+                        except BaseException:
+                            with contextlib.suppress(OSError):
+                                tmp_path.unlink(missing_ok=True)
+                            raise
+            except sqlite3.Error:
+                return
+            finally:
+                l_conn.close()
+
+            if owner_matches and busy == 0 and not target_path.exists():
+                os.replace(legacy_path, target_path)
+                for sidecar in (Path(f"{legacy_path}-wal"), Path(f"{legacy_path}-shm")):
+                    with contextlib.suppress(OSError):
+                        sidecar.unlink(missing_ok=True)
+                _adopt_store_file_owner(target_path, self.store_dir)
+
     def _open_model_db(self, model_id: str | None = None) -> tuple[sqlite3.Connection, str, Path]:
         canonical, db_path = self.model_db_path(model_id)
         db_path.parent.mkdir(parents=True, exist_ok=True)
+        profiles, _ = get_active_model_profiles_and_aliases()
+        if canonical in profiles and not db_path.exists():
+            self._migrate_legacy_model_db_if_needed(canonical, db_path)
+
         conn = sqlite3.connect(str(db_path), timeout=15.0)
         try:
             conn.execute("PRAGMA journal_mode=WAL")
             conn.execute("PRAGMA synchronous=NORMAL")
             conn.execute("PRAGMA busy_timeout=10000")
-            profiles, _ = get_active_model_profiles_and_aliases()
             profile = profiles.get(canonical, {})
             expected_meta: dict[str, str] = {"schema_ready": "1", "model_id": canonical}
             if profile:
@@ -149,18 +263,44 @@ class StoreLifecycleMixin:
                 for p_key, cat, rule in profile.get("seed_guardrails", ())
             ]
 
+            def _read_existing_meta(c: sqlite3.Connection) -> dict[str, str]:
+                try:
+                    return {
+                        str(r[0]): str(r[1])
+                        for r in c.execute("SELECT key, value FROM model_meta").fetchall()
+                    }
+                except sqlite3.OperationalError:
+                    return {}
+
+            existing_meta = _read_existing_meta(conn)
+            stored_owner = existing_meta.get("model_id")
+            if stored_owner and stored_owner != canonical:
+                conn.close()
+                digest = hashlib.blake2b(canonical.encode("utf-8"), digest_size=4).hexdigest()
+                db_path = self.models_dir / f"{db_path.stem[:64]}_{digest}.sqlite"
+                conn = sqlite3.connect(str(db_path), timeout=15.0)
+                conn.execute("PRAGMA journal_mode=WAL")
+                conn.execute("PRAGMA synchronous=NORMAL")
+                conn.execute("PRAGMA busy_timeout=10000")
+                existing_meta = _read_existing_meta(conn)
+                stored_owner_2 = existing_meta.get("model_id")
+                if stored_owner_2 and stored_owner_2 != canonical:
+                    raise RuntimeError(
+                        f"Model DB ownership collision at {db_path.name}: owned by {stored_owner_2!r}, requested {canonical!r}"
+                    )
+
             needs_schema = True
             needs_hud_col_rename = False
-            existing_meta: dict[str, str] = {}
+            needs_hud_fp_col = False
+            needs_ticket_scope_col = False
             existing_seeds: dict[str, tuple[str, str, str]] = {}
             try:
-                existing_meta = {
-                    str(r[0]): str(r[1])
-                    for r in conn.execute("SELECT key, value FROM model_meta").fetchall()
-                }
                 if existing_meta.get("schema_ready") == "1":
                     hud_cols = {
                         str(r[1]) for r in conn.execute("PRAGMA table_info(ws_session_hud)").fetchall()
+                    }
+                    ticket_cols = {
+                        str(r[1]) for r in conn.execute("PRAGMA table_info(ws_tickets)").fetchall()
                     }
                     has_audit_meta = (
                         conn.execute(
@@ -170,8 +310,12 @@ class StoreLifecycleMixin:
                     )
                     if "hl_turn_seq" in hud_cols and "sw_turn_seq" not in hud_cols:
                         needs_hud_col_rename = True
-                    if ("sw_turn_seq" in hud_cols or needs_hud_col_rename) and has_audit_meta:
+                    if ("sw_turn_seq" in hud_cols or needs_hud_col_rename) and has_audit_meta and ticket_cols:
                         needs_schema = False
+                        if "last_audit_fp" not in hud_cols:
+                            needs_hud_fp_col = True
+                        if "session_scope" not in ticket_cols:
+                            needs_ticket_scope_col = True
                     if expected_seeds:
                         existing_seeds = {
                             str(r[0]): (str(r[1]), str(r[2]), str(r[3]))
@@ -187,14 +331,26 @@ class StoreLifecycleMixin:
                 or any(existing_meta.get(k) != v for k, v in expected_meta.items())
             )
             needs_seed_write = any(
-                existing_seeds.get(p_key) != (cat, rule, "fleet_seed")
+                (cur := existing_seeds.get(p_key)) is None
+                or (cur[2] != "manual" and cur != (cat, rule, "fleet_seed"))
                 for p_key, cat, rule in expected_seeds
             )
-            if not needs_schema and not needs_hud_col_rename and not needs_meta_write and not needs_seed_write:
+            if (
+                not needs_schema
+                and not needs_hud_col_rename
+                and not needs_hud_fp_col
+                and not needs_ticket_scope_col
+                and not needs_meta_write
+                and not needs_seed_write
+            ):
                 return conn, canonical, db_path
 
             if needs_hud_col_rename:
                 conn.execute("ALTER TABLE ws_session_hud RENAME COLUMN hl_turn_seq TO sw_turn_seq")
+            if needs_hud_fp_col:
+                conn.execute("ALTER TABLE ws_session_hud ADD COLUMN last_audit_fp TEXT NOT NULL DEFAULT ''")
+            if needs_ticket_scope_col:
+                conn.execute("ALTER TABLE ws_tickets ADD COLUMN session_scope TEXT NOT NULL DEFAULT ''")
 
             if needs_schema:
                 conn.executescript(
@@ -230,6 +386,7 @@ class StoreLifecycleMixin:
                         spec_text TEXT NOT NULL,
                         superseded_reason TEXT NOT NULL DEFAULT '',
                         git_diff_stat TEXT NOT NULL DEFAULT '',
+                        session_scope TEXT NOT NULL DEFAULT '',
                         created_at REAL NOT NULL
                     );
                     CREATE INDEX IF NOT EXISTS idx_ws_tickets_lookup ON ws_tickets(ws_hash, status);
@@ -272,6 +429,7 @@ class StoreLifecycleMixin:
                         last_audit_ok INTEGER,
                         last_action TEXT NOT NULL DEFAULT '',
                         dirty_files_json TEXT NOT NULL DEFAULT '[]',
+                        last_audit_fp TEXT NOT NULL DEFAULT '',
                         updated_at REAL NOT NULL,
                         PRIMARY KEY (ws_hash, session_id)
                     );
@@ -283,6 +441,17 @@ class StoreLifecycleMixin:
                     );
                     """
                 )
+                # Ensure legacy pre-existing tables get newly added columns even if needs_schema ran
+                post_hud_cols = {
+                    str(r[1]) for r in conn.execute("PRAGMA table_info(ws_session_hud)").fetchall()
+                }
+                if "last_audit_fp" not in post_hud_cols:
+                    conn.execute("ALTER TABLE ws_session_hud ADD COLUMN last_audit_fp TEXT NOT NULL DEFAULT ''")
+                post_tkt_cols = {
+                    str(r[1]) for r in conn.execute("PRAGMA table_info(ws_tickets)").fetchall()
+                }
+                if "session_scope" not in post_tkt_cols:
+                    conn.execute("ALTER TABLE ws_tickets ADD COLUMN session_scope TEXT NOT NULL DEFAULT ''")
             now = time.time()
             if needs_schema or needs_meta_write:
                 conn.execute("INSERT OR IGNORE INTO model_meta(key, value) VALUES ('created_at', ?)", (str(now),))
@@ -305,9 +474,12 @@ class StoreLifecycleMixin:
                             source = 'fleet_seed',
                             category = excluded.category,
                             rule_text = excluded.rule_text
-                        WHERE model_guardrails.source <> 'fleet_seed'
-                           OR model_guardrails.category <> excluded.category
-                           OR model_guardrails.rule_text <> excluded.rule_text
+                        WHERE model_guardrails.source <> 'manual'
+                          AND (
+                              model_guardrails.source <> 'fleet_seed'
+                              OR model_guardrails.category <> excluded.category
+                              OR model_guardrails.rule_text <> excluded.rule_text
+                          )
                         """,
                         (p_key, cat, rule, now),
                     )
@@ -344,8 +516,11 @@ class StoreLifecycleMixin:
         repo_path: str | Path | None = None,
         session_id: str = "default",
     ) -> dict[str, Any]:
-        model_conn, canonical_model, _ = self._open_model_db(model_id)
+        model_conn, canonical_model, model_db = self._open_model_db(model_id)
         with contextlib.closing(model_conn):
+            cleared_peeks = 0
+            ws_hash: str | None = None
+            is_sweep = session_id.startswith("sweep:")
             if repo_path:
                 repo_root = self.resolve_repo_root(repo_path)
                 ws_hash = workspace_hash(repo_root)
@@ -353,19 +528,22 @@ class StoreLifecycleMixin:
                     "DELETE FROM ws_seen_peeks WHERE ws_hash = ? AND session_id = ?",
                     (ws_hash, session_id),
                 )
+                cleared_peeks += max(0, cur.rowcount)
                 model_conn.execute(
                     "DELETE FROM ws_session_hud WHERE ws_hash = ? AND session_id = ?",
                     (ws_hash, session_id),
                 )
-                if session_id.startswith("sweep:"):
+                if is_sweep:
                     repo_conn, _, _ = self._open_repo_db(repo_root)
                     with contextlib.closing(repo_conn):
-                        repo_conn.execute("DELETE FROM repo_seen_peeks WHERE session_id = ?", (session_id,))
+                        r_cur = repo_conn.execute("DELETE FROM repo_seen_peeks WHERE session_id = ?", (session_id,))
+                        cleared_peeks += max(0, r_cur.rowcount)
                         repo_conn.commit()
             else:
                 cur = model_conn.execute("DELETE FROM ws_seen_peeks WHERE session_id = ?", (session_id,))
+                cleared_peeks += max(0, cur.rowcount)
                 model_conn.execute("DELETE FROM ws_session_hud WHERE session_id = ?", (session_id,))
-                if session_id.startswith("sweep:"):
+                if is_sweep:
                     for repo_db in sorted(self.repos_dir.glob("repo_*.sqlite")):
                         try:
                             r_conn = sqlite3.connect(str(repo_db), timeout=5.0)
@@ -374,12 +552,60 @@ class StoreLifecycleMixin:
                                     "SELECT 1 FROM sqlite_master WHERE type='table' AND name='repo_seen_peeks'"
                                 ).fetchone()
                                 if has_tbl:
-                                    r_conn.execute("DELETE FROM repo_seen_peeks WHERE session_id = ?", (session_id,))
+                                    r_cur = r_conn.execute(
+                                        "DELETE FROM repo_seen_peeks WHERE session_id = ?", (session_id,)
+                                    )
+                                    cleared_peeks += max(0, r_cur.rowcount)
                                     r_conn.commit()
                         except sqlite3.Error:
                             continue
             model_conn.commit()
-            return {"model_id": canonical_model, "session_id": session_id, "cleared_peeks": cur.rowcount}
+            if is_sweep:
+                for peer_db in sorted(self.models_dir.glob("*.sqlite")):
+                    if peer_db == model_db:
+                        continue
+                    try:
+                        p_conn = sqlite3.connect(str(peer_db), timeout=5.0)
+                        with contextlib.closing(p_conn):
+                            p_changed = False
+                            has_peeks = p_conn.execute(
+                                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='ws_seen_peeks'"
+                            ).fetchone()
+                            if has_peeks:
+                                if ws_hash is not None:
+                                    p_cur = p_conn.execute(
+                                        "DELETE FROM ws_seen_peeks WHERE ws_hash = ? AND session_id = ?",
+                                        (ws_hash, session_id),
+                                    )
+                                else:
+                                    p_cur = p_conn.execute(
+                                        "DELETE FROM ws_seen_peeks WHERE session_id = ?",
+                                        (session_id,),
+                                    )
+                                if p_cur.rowcount and p_cur.rowcount > 0:
+                                    cleared_peeks += p_cur.rowcount
+                                    p_changed = True
+                            has_hud = p_conn.execute(
+                                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='ws_session_hud'"
+                            ).fetchone()
+                            if has_hud:
+                                if ws_hash is not None:
+                                    h_cur = p_conn.execute(
+                                        "DELETE FROM ws_session_hud WHERE ws_hash = ? AND session_id = ?",
+                                        (ws_hash, session_id),
+                                    )
+                                else:
+                                    h_cur = p_conn.execute(
+                                        "DELETE FROM ws_session_hud WHERE session_id = ?",
+                                        (session_id,),
+                                    )
+                                if h_cur.rowcount and h_cur.rowcount > 0:
+                                    p_changed = True
+                            if p_changed:
+                                p_conn.commit()
+                    except sqlite3.Error:
+                        continue
+            return {"model_id": canonical_model, "session_id": session_id, "cleared_peeks": cleared_peeks}
 
     def status_summary(self) -> dict[str, Any]:
         model_summaries: list[dict[str, Any]] = []
@@ -453,6 +679,22 @@ class StoreLifecycleMixin:
         cutoff = time.time() - clamped_hours * 3600.0
         pruned_peeks = 0
         compacted_dbs: list[str] = []
+        busy_dbs: list[str] = []
+        incomplete_checkpoints: list[dict[str, Any]] = []
+
+        def _checkpoint_and_record(conn: sqlite3.Connection, db_name: str) -> None:
+            conn.execute("PRAGMA optimize")
+            ck_row = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+            busy = int(ck_row[0]) if ck_row and ck_row[0] is not None else 0
+            log_frames = int(ck_row[1]) if ck_row and len(ck_row) > 1 and ck_row[1] is not None else 0
+            ckpt_frames = int(ck_row[2]) if ck_row and len(ck_row) > 2 and ck_row[2] is not None else 0
+            if busy != 0:
+                busy_dbs.append(db_name)
+                incomplete_checkpoints.append(
+                    {"database": db_name, "busy": busy, "log": log_frames, "checkpointed": ckpt_frames}
+                )
+            else:
+                compacted_dbs.append(db_name)
 
         for db_file in sorted(self.models_dir.glob("*.sqlite")):
             try:
@@ -488,10 +730,10 @@ class StoreLifecycleMixin:
                             conn.execute("DELETE FROM ws_session_hud WHERE updated_at < ?", (cutoff,))
                         if stale_cnt > 0 or stale_hud > 0:
                             conn.commit()
-                        conn.execute("PRAGMA optimize")
-                        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                        _checkpoint_and_record(conn, db_file.name)
                         _adopt_store_file_owner(db_file, self.store_dir)
-                    compacted_dbs.append(db_file.name)
+                    else:
+                        compacted_dbs.append(db_file.name)
             except (sqlite3.Error, OSError):
                 continue
 
@@ -518,10 +760,10 @@ class StoreLifecycleMixin:
                         conn.execute("DELETE FROM repo_jit_cache WHERE updated_at < ?", (cutoff,))
                         conn.commit()
                     if not dry_run:
-                        conn.execute("PRAGMA optimize")
-                        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                        _checkpoint_and_record(conn, repo_db.name)
                         _adopt_store_file_owner(repo_db, self.store_dir)
-                compacted_dbs.append(repo_db.name)
+                    else:
+                        compacted_dbs.append(repo_db.name)
             except (sqlite3.Error, OSError):
                 continue
 
@@ -532,10 +774,10 @@ class StoreLifecycleMixin:
                     if not dry_run:
                         conn = sqlite3.connect(str(pybot_db), timeout=10.0)
                         with contextlib.closing(conn):
-                            conn.execute("PRAGMA optimize")
-                            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                            _checkpoint_and_record(conn, pybot_db.name)
                             _adopt_store_file_owner(pybot_db, self.store_dir)
-                    compacted_dbs.append(pybot_db.name)
+                    else:
+                        compacted_dbs.append(pybot_db.name)
                 except (sqlite3.Error, OSError):
                     continue
 
@@ -546,5 +788,8 @@ class StoreLifecycleMixin:
             "pruned_stale_peeks": pruned_peeks,
             "pruned_repo_peeks": pruned_repo_peeks,
             "compacted_databases": compacted_dbs,
+            "busy_dbs": busy_dbs,
+            "checkpoint_incomplete": bool(busy_dbs),
+            **({"incomplete_checkpoints": incomplete_checkpoints} if incomplete_checkpoints else {}),
             **self.status_summary(),
         }

@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import contextlib
+import hashlib
 import importlib
 import os
 import sqlite3
+import urllib.parse
 from pathlib import Path
 from types import ModuleType
 from typing import Any
@@ -91,6 +94,23 @@ class _LazyCoreFacade:
 sw_core = _LazyCoreFacade()
 
 
+_PLACEHOLDER_MODELS = frozenset({"", "<nil>", "nil", "null", "none", "undefined", "default"})
+
+
+def _peek_model_db_owner(db_path: Path) -> str | None:
+    """Read-only lookup of `model_meta['model_id']` without creating or mutating the SQLite file."""
+    if not db_path.is_file():
+        return None
+    uri = f"file:{urllib.parse.quote(str(db_path), safe='/')}?mode=ro"
+    try:
+        conn = sqlite3.connect(uri, uri=True, timeout=5.0)
+        with contextlib.closing(conn):
+            row = conn.execute("SELECT value FROM model_meta WHERE key = 'model_id'").fetchone()
+            return str(row[0]) if row and row[0] else None
+    except (sqlite3.Error, OSError):
+        return None
+
+
 class SymWALStore(
     StoreLifecycleMixin,
     StoreGuardrailsMixin,
@@ -100,25 +120,42 @@ class SymWALStore(
 ):
     """Unified multi-model SymWAL persistence store with shared warm repo AST graphs."""
 
-    def __init__(self, store_dir: str | Path | None = None) -> None:
+    def __init__(
+        self,
+        store_dir: str | Path | None = None,
+        *,
+        default_repo: str | Path | None = None,
+        default_model: str | None = None,
+    ) -> None:
         self.store_dir = resolve_store_dir(store_dir)
         self.models_dir = self.store_dir / "models"
         self.repos_dir = self.store_dir / "repos"
+        raw_repo = str(default_repo).strip() if default_repo is not None else ""
+        raw_model = str(default_model).strip() if default_model is not None else ""
+        self.default_repo: str | None = raw_repo or None
+        self.default_model: str | None = raw_model or None
 
     def _sw_core(self) -> Any:
         return sw_core
 
     def resolve_repo_root(self, repo_path: str | Path | None = None) -> Path:
-        raw = str(repo_path or os.environ.get("SYMWAL_DEFAULT_REPO") or os.getcwd()).strip()
+        raw = str(repo_path or self.default_repo or os.environ.get("SYMWAL_DEFAULT_REPO") or os.getcwd()).strip()
         p = Path(raw).expanduser().resolve()
         if not p.exists() or not p.is_dir():
             raise ValueError(f"Repository directory does not exist: {raw}")
         return p
 
     def model_db_path(self, model_id: str | None = None) -> tuple[str, Path]:
-        canonical = normalize_model_id(model_id)
+        cleaned = (model_id or "").strip()
+        eff_model = self.default_model if cleaned.lower() in _PLACEHOLDER_MODELS else cleaned
+        canonical = normalize_model_id(eff_model)
         slug = sanitize_model_slug(canonical)
-        return canonical, self.models_dir / f"{slug}.sqlite"
+        db_path = self.models_dir / f"{slug}.sqlite"
+        existing_owner = _peek_model_db_owner(db_path)
+        if existing_owner is not None and existing_owner != canonical:
+            digest = hashlib.blake2b(canonical.encode("utf-8"), digest_size=4).hexdigest()
+            db_path = self.models_dir / f"{db_path.stem[:64]}_{digest}.sqlite"
+        return canonical, db_path
 
     def repo_db_path(self, repo_root: Path) -> tuple[str, Path]:
         ws_hash = sw_core.workspace_hash(repo_root)

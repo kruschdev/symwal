@@ -58,7 +58,7 @@ def main(
     p_compact.add_argument("--dry-run", action="store_true")
 
     args = parser.parse_args(argv)
-    store = SymWALStore(args.store_dir)
+    store = SymWALStore(args.store_dir, default_repo=args.repo, default_model=args.model)
 
     if args.mcp or args.cmd == "mcp":
         if run_stdio_fn is None:
@@ -109,7 +109,7 @@ def main(
             clean_scratch=args.clean_scratch,
         )
         print(json.dumps(res, indent=2))
-        return 0
+        return 0 if res.get("ok") is not False else 1
 
     if args.cmd == "status" or args.cmd is None:
         print(json.dumps({"ok": True, **store.status_summary()}, indent=2))

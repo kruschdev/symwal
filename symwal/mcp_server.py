@@ -214,9 +214,9 @@ SYMWAL_MCP_TOOLS: list[dict[str, Any]] = [
             },
             "required": ["query"],
         },
-        read_only_hint=False,
+        read_only_hint=True,
         destructive_hint=False,
-        idempotent_hint=True,
+        idempotent_hint=False,
         open_world_hint=False,
     ),
     define_mcp_tool(
@@ -240,9 +240,9 @@ SYMWAL_MCP_TOOLS: list[dict[str, Any]] = [
             },
             "required": ["targets"],
         },
-        read_only_hint=False,
+        read_only_hint=True,
         destructive_hint=False,
-        idempotent_hint=True,
+        idempotent_hint=False,
         open_world_hint=False,
     ),
     define_mcp_tool(
@@ -274,7 +274,7 @@ SYMWAL_MCP_TOOLS: list[dict[str, Any]] = [
             },
         },
         read_only_hint=False,
-        destructive_hint=False,
+        destructive_hint=True,
         idempotent_hint=False,
         open_world_hint=False,
     ),
@@ -305,7 +305,7 @@ SYMWAL_MCP_TOOLS: list[dict[str, Any]] = [
             },
         },
         read_only_hint=False,
-        destructive_hint=False,
+        destructive_hint=True,
         idempotent_hint=False,
         open_world_hint=False,
     ),
@@ -347,7 +347,7 @@ SYMWAL_MCP_TOOLS: list[dict[str, Any]] = [
             },
         },
         read_only_hint=False,
-        destructive_hint=False,
+        destructive_hint=True,
         idempotent_hint=False,
         open_world_hint=False,
     ),
@@ -420,12 +420,24 @@ def _ok_indented_mcp(name: str, summary: str, data: dict[str, Any] | None = None
 
 
 def build_tool_handler(store: SymWALStore):
+    def _default_repo(args: dict[str, Any]) -> Any:
+        raw = args.get("repo_path")
+        if raw is not None and str(raw).strip():
+            return raw
+        return getattr(store, "default_repo", None)
+
+    def _default_model(args: dict[str, Any]) -> Any:
+        raw = args.get("model_id")
+        if raw is not None and str(raw).strip():
+            return raw
+        return getattr(store, "default_model", None)
+
     def _handle(name: str, args: dict[str, Any]) -> dict[str, Any]:
         if name == "symwal_bundle":
             data = store.query_bundle(
-                repo_path=args.get("repo_path"),
+                repo_path=_default_repo(args),
                 query=str(args.get("query") or ""),
-                model_id=args.get("model_id"),
+                model_id=_default_model(args),
                 session_id=str(args.get("session_id") or "default"),
             )
             return _ok_indented_mcp(
@@ -438,9 +450,9 @@ def build_tool_handler(store: SymWALStore):
             raw_targets = args.get("targets") or []
             targets = [str(x) for x in raw_targets] if isinstance(raw_targets, list) else [str(raw_targets)]
             data = store.peek_spans(
-                repo_path=args.get("repo_path"),
+                repo_path=_default_repo(args),
                 targets=targets,
-                model_id=args.get("model_id"),
+                model_id=_default_model(args),
                 session_id=str(args.get("session_id") or "default"),
             )
             return _ok_indented_mcp(name, f"Peeked {len(data['peeks'])} span(s) for {data['model_id']}", data)
@@ -448,11 +460,15 @@ def build_tool_handler(store: SymWALStore):
         if name == "symwal_ticket":
             act = str(args.get("action") or "read")
             if act == "replace_span":
+                if "new_code" not in args or not isinstance(args["new_code"], str):
+                    raise ValueError(
+                        "replace_span requires string argument 'new_code' (pass '' explicitly to delete lines)"
+                    )
                 data = store.replace_span(
-                    repo_path=args.get("repo_path"),
+                    repo_path=_default_repo(args),
                     target_span=str(args.get("target_span") or ""),
-                    new_code=str(args.get("new_code") if args.get("new_code") is not None else ""),
-                    model_id=args.get("model_id"),
+                    new_code=args["new_code"],
+                    model_id=_default_model(args),
                     session_id=str(args.get("session_id") or "default"),
                 )
                 return _ok_indented_mcp(
@@ -461,9 +477,9 @@ def build_tool_handler(store: SymWALStore):
                     data,
                 )
             data = store.manage_ticket(
-                repo_path=args.get("repo_path"),
+                repo_path=_default_repo(args),
                 action=act,
-                model_id=args.get("model_id"),
+                model_id=_default_model(args),
                 session_id=str(args.get("session_id") or "default"),
                 root_cause=str(args.get("root_cause") or ""),
                 work_items=str(args.get("work_items") or ""),
@@ -479,8 +495,8 @@ def build_tool_handler(store: SymWALStore):
             pt_raw = args.get("pytest_targets") or []
             pt_list = [str(x) for x in pt_raw] if isinstance(pt_raw, list) else [str(pt_raw)]
             data = store.audit_workspace(
-                repo_path=args.get("repo_path"),
-                model_id=args.get("model_id"),
+                repo_path=_default_repo(args),
+                model_id=_default_model(args),
                 session_id=str(args.get("session_id") or "default"),
                 pytest_targets=pt_list,
                 clean_scratch=_coerce_bool(args.get("clean_scratch"), False),
@@ -500,18 +516,18 @@ def build_tool_handler(store: SymWALStore):
                 return _ok_indented_mcp(name, f"Seeded {len(seeded)} fleet model stores", {"seeded": seeded, **store.status_summary()})
             if act == "remember_guardrail":
                 res = store.remember_guardrail(
-                    args.get("model_id"),
+                    _default_model(args),
                     str(args.get("pattern_key") or ""),
                     str(args.get("rule_text") or ""),
                     category=str(args.get("category") or "custom"),
-                    repo_path=args.get("repo_path"),
+                    repo_path=_default_repo(args),
                     global_scope=_coerce_bool(args.get("global_scope"), True),
                 )
                 return _ok_indented_mcp(name, f"Saved guardrail {res['pattern_key']} for {res['model_id']}", res)
             if act == "reset_session":
                 res = store.reset_session(
-                    model_id=args.get("model_id"),
-                    repo_path=args.get("repo_path"),
+                    model_id=_default_model(args),
+                    repo_path=_default_repo(args),
                     session_id=str(args.get("session_id") or "default"),
                 )
                 return _ok_indented_mcp(name, f"Cleared {res['cleared_peeks']} seen peek(s)", res)
@@ -523,8 +539,8 @@ def build_tool_handler(store: SymWALStore):
                     else None
                 )
                 res = store.arbitrate_turn_scope(
-                    repo_path=args.get("repo_path"),
-                    model_id=args.get("model_id"),
+                    repo_path=_default_repo(args),
+                    model_id=_default_model(args),
                     session_id=str(args.get("session_id") or "default"),
                     post_action=str(args.get("post_action") or ""),
                     goal=str(args.get("goal") or ""),
@@ -535,7 +551,7 @@ def build_tool_handler(store: SymWALStore):
                 return _ok_indented_mcp(name, f"Arbitrated phase={res['arbitrated_phase']} for {res['model_id']}", res)
             if act == "retrieve_playbooks":
                 res = store.retrieve_playbooks(
-                    repo_path=args.get("repo_path"),
+                    repo_path=_default_repo(args),
                     query=str(args.get("goal") or args.get("rule_text") or ""),
                 )
                 return _ok_indented_mcp(
@@ -614,6 +630,14 @@ def handle_jsonrpc_request(req: Any, store: SymWALStore) -> dict[str, Any] | Non
                 "id": req_id,
                 "error": {"code": -32602, "message": "Invalid params: 'name' must be a non-empty string"},
             }
+        clean_tool_name = tool_name.strip()
+        registered_names = {str(t.get("name", "")).strip() for t in SYMWAL_MCP_TOOLS if isinstance(t, dict)}
+        if clean_tool_name not in registered_names:
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {"code": -32602, "message": f"Unknown tool: {clean_tool_name}"},
+            }
         if raw_args is not None and not isinstance(raw_args, dict):
             return {
                 "jsonrpc": "2.0",
@@ -621,7 +645,7 @@ def handle_jsonrpc_request(req: Any, store: SymWALStore) -> dict[str, Any] | Non
                 "error": {"code": -32602, "message": "Invalid params: 'arguments' must be a JSON object"},
             }
         handler = build_tool_handler(store)
-        mcp_res = dispatch_mcp_tool_sync(SYMWAL_MCP_TOOLS, handler, tool_name, raw_args or {})
+        mcp_res = dispatch_mcp_tool_sync(SYMWAL_MCP_TOOLS, handler, clean_tool_name, raw_args or {})
         return {"jsonrpc": "2.0", "id": req_id, "result": mcp_res}
 
     return {
