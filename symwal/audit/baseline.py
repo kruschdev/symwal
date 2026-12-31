@@ -4,8 +4,10 @@ import ast
 import contextlib
 import importlib.util
 import math
+import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 from collections import Counter
@@ -118,18 +120,22 @@ def _test_file_has_missing_external_deps(
                 or (repo_root / pkg).exists()
                 or (repo_root / f"{pkg}.py").exists()
                 or (repo_root / "src" / pkg).exists()
+                or (repo_root / "src" / f"{pkg}.py").exists()
+                or (repo_root / "lib" / pkg).exists()
+                or (repo_root / "lib" / f"{pkg}.py").exists()
                 or (repo_root / "docs_src" / pkg).exists()
                 or (repo_root / "docs_src" / f"{pkg}.py").exists()
                 or (repo_root / "tests" / pkg).exists()
             ):
                 continue
             present = _EXT_MOD_SPEC_CACHE.get(pkg)
-            if present is None:
+            if present is not True:
                 try:
                     present = importlib.util.find_spec(pkg) is not None
                 except (ImportError, ValueError):
                     present = False
-                _EXT_MOD_SPEC_CACHE[pkg] = present
+                if present:
+                    _EXT_MOD_SPEC_CACHE[pkg] = True
             if not present:
                 return True
 
@@ -157,41 +163,70 @@ def sweep_scratch_files(repo_root: Path) -> list[str]:
     if not (repo_root / ".git").exists():
         return cleaned
     try:
-        if subprocess.run(["git", "rev-parse", "--verify", "--quiet", "HEAD"], cwd=repo_root, capture_output=True, timeout=15).returncode != 0:
+        if (
+            subprocess.run(
+                ["git", "rev-parse", "--verify", "--quiet", "HEAD"],
+                cwd=repo_root,
+                capture_output=True,
+                timeout=15,
+            ).returncode
+            != 0
+        ):
             return cleaned
         resolved_root = repo_root.resolve()
         has_pkg_dir = _repo_has_package_dir(resolved_root)
-        st = subprocess.run(["git", "status", "--porcelain", "-z"], cwd=resolved_root, capture_output=True, timeout=15)
-    except subprocess.TimeoutExpired:
+        st = subprocess.run(
+            ["git", "status", "--porcelain", "-z", "-uall"],
+            cwd=resolved_root,
+            capture_output=True,
+            timeout=15,
+        )
+    except (subprocess.TimeoutExpired, OSError):
         return cleaned
-    entries = st.stdout.decode("utf-8", errors="replace").split("\0")
+    if st.returncode != 0:
+        return cleaned
+    raw_entries = st.stdout.split(b"\x00")
     idx = 0
-    while idx < len(entries):
-        entry = entries[idx]
+    while idx < len(raw_entries):
+        raw_entry = raw_entries[idx]
         idx += 1
-        if len(entry) < 4:
+        if len(raw_entry) < 4:
             continue
-        code, rel = entry[:2], entry[3:]
-        if code[0] in ("R", "C") and idx < len(entries):
+        code = raw_entry[:2]
+        if code[:1] in (b"R", b"C") and idx < len(raw_entries):
             idx += 1
-        if code == "??" and _is_scratch_untracked_path(rel, has_pkg_dir=has_pkg_dir):
-            raw_p = resolved_root / rel
-            try:
-                raw_p.parent.resolve().relative_to(resolved_root)
-                if raw_p.is_symlink():
-                    raw_p.unlink()
+        if code != b"??":
+            continue
+        rel = os.fsdecode(raw_entry[3:])
+        if not _is_scratch_untracked_path(rel, has_pkg_dir=has_pkg_dir):
+            continue
+        raw_p = resolved_root / rel
+        try:
+            parent_res = raw_p.parent.resolve()
+            if not parent_res.is_relative_to(resolved_root):
+                continue
+            if raw_p.is_symlink():
+                raw_p.unlink()
+                cleaned.append(rel)
+            else:
+                p = raw_p.resolve()
+                if not p.is_relative_to(resolved_root):
+                    continue
+                if p.is_file():
+                    p.unlink()
                     cleaned.append(rel)
-                else:
-                    p = raw_p.resolve()
-                    p.relative_to(resolved_root)
-                    if p.is_file():
-                        p.unlink()
-                        cleaned.append(rel)
-                    elif p.is_dir():
-                        shutil.rmtree(p)
-                        cleaned.append(rel)
-            except (ValueError, OSError):
-                pass
+                    if (
+                        parent_res != resolved_root
+                        and parent_res.name.startswith(".adk_exec_")
+                        and parent_res.is_relative_to(resolved_root)
+                    ):
+                        with contextlib.suppress(OSError):
+                            parent_res.rmdir()
+                elif p.is_dir() and p != resolved_root and p.name.startswith(".adk_exec_"):
+                    shutil.rmtree(p)
+                    cleaned.append(rel)
+        except (ValueError, OSError):
+            pass
     return cleaned
 
 
@@ -263,11 +298,23 @@ def _discover_coupled_regression_tests(
     if not modified_py:
         return []
 
+    resolved_root = repo_root.resolve()
+
+    def _is_contained_test_file(cand: Path) -> bool:
+        try:
+            res = cand.resolve()
+            return res.is_relative_to(resolved_root) and res.is_file()
+        except OSError:
+            return False
+
     has_django_runner = (repo_root / "tests" / "runtests.py").is_file()
     search_roots: list[Path] = []
     for root_cand in (repo_root / "tests", repo_root / "testing"):
-        if root_cand.is_dir() and root_cand not in search_roots:
-            search_roots.append(root_cand)
+        try:
+            if root_cand.is_dir() and root_cand.resolve().is_relative_to(resolved_root) and root_cand not in search_roots:
+                search_roots.append(root_cand)
+        except OSError:
+            continue
 
     selected: list[str] = []
     for m_rel in modified_py:
@@ -280,8 +327,11 @@ def _discover_coupled_regression_tests(
             if cur_p == repo_root or not cur_p.is_relative_to(repo_root):
                 break
             adj_t = cur_p / "tests"
-            if adj_t.is_dir() and adj_t not in search_roots:
-                search_roots.append(adj_t)
+            try:
+                if adj_t.is_dir() and adj_t.resolve().is_relative_to(resolved_root) and adj_t not in search_roots:
+                    search_roots.append(adj_t)
+            except OSError:
+                pass
             cur_p = cur_p.parent
 
         if stem and stem != "__init__":
@@ -302,7 +352,7 @@ def _discover_coupled_regression_tests(
                         direct_cands.append(f"tests/{dj_lbl}/tests.py")
             for direct_tf in direct_cands:
                 if (
-                    (repo_root / direct_tf).is_file()
+                    _is_contained_test_file(repo_root / direct_tf)
                     and not _test_file_has_missing_external_deps(repo_root, direct_tf)
                     and direct_tf not in selected
                 ):
@@ -347,8 +397,10 @@ def _discover_coupled_regression_tests(
         for p in s_root.rglob("test_*.py"):
             if scanned_cnt >= 600:
                 break
+            if not _is_contained_test_file(p):
+                continue
             try:
-                if not p.is_file() or p.stat().st_size > 60000:
+                if p.stat().st_size > 60000:
                     continue
             except OSError:
                 continue
@@ -413,8 +465,16 @@ def _find_same_file_twin_unedited_lines(
         if not p.is_file():
             continue
         try:
-            diff_res = subprocess.run(["git", "diff", "-U1", base_ref, "--", rel], cwd=repo_root, capture_output=True, text=True, timeout=15)
-        except subprocess.TimeoutExpired:
+            diff_res = subprocess.run(
+                ["git", "diff", "-U1", base_ref, "--", rel],
+                cwd=repo_root,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=15,
+            )
+        except (subprocess.TimeoutExpired, OSError):
             continue
         if diff_res.returncode != 0 or not diff_res.stdout:
             continue
@@ -471,8 +531,8 @@ def _find_same_file_twin_unedited_lines(
                 if sl > 0:
                     fn_spans.append((sl, el, n.name))
         fn_spans.sort(key=lambda x: (x[1] - x[0], x[0]))
-        edited_fns = {
-            fn_nm
+        edited_fn_spans = {
+            (sl, el, fn_nm)
             for eln in edited_new_lines
             for sl, el, fn_nm in fn_spans
             if sl <= eln <= el
@@ -485,9 +545,12 @@ def _find_same_file_twin_unedited_lines(
             ]
             unedited_matches = []
             for lno in matches:
-                enc = next((fn_nm for sl, el, fn_nm in fn_spans if sl <= lno <= el), "module")
-                if enc not in edited_fns:
-                    unedited_matches.append((lno, enc))
+                enc_span = next(
+                    ((sl, el, fn_nm) for sl, el, fn_nm in fn_spans if sl <= lno <= el),
+                    (0, 0, "module"),
+                )
+                if enc_span not in edited_fn_spans:
+                    unedited_matches.append((lno, enc_span[2]))
             if 1 <= len(unedited_matches) <= 5:
                 for lno, enc in unedited_matches[:2]:
                     msg = f"{rel}:{lno} (in {enc}): unedited twin helper still has `{pat_s[:95]}` — check if {enc} needs the same fix!"
@@ -496,6 +559,189 @@ def _find_same_file_twin_unedited_lines(
                         if len(warnings) >= 4:
                             return warnings
     return warnings
+
+
+def _safe_contained_worktree_path(root_resolved: Path, rel: str) -> Path | None:
+    """Validate `rel` is strictly contained within `root_resolved` without following symlinks outside."""
+    if not rel or os.path.isabs(rel):
+        return None
+    raw_p = root_resolved / rel
+    norm_s = os.path.normpath(str(raw_p))
+    root_s = str(root_resolved)
+    root_prefix = root_s if root_s.endswith(os.sep) else root_s + os.sep
+    if not norm_s.startswith(root_prefix):
+        return None
+    anc = raw_p.parent
+    while not anc.exists() and anc != anc.parent:
+        anc = anc.parent
+    try:
+        if not anc.resolve().is_relative_to(root_resolved):
+            return None
+        if raw_p.exists() and not raw_p.is_symlink() and not raw_p.resolve().is_relative_to(root_resolved):
+            return None
+    except OSError:
+        return None
+    return raw_p
+
+
+def _is_git_path_absent_error(repo_root: Path, base_ref: str, rel: str, stderr_bytes: bytes) -> bool:
+    """Return True iff `git show base_ref:rel` failed solely because `rel` is absent at `base_ref`."""
+    err_low = stderr_bytes.decode("utf-8", errors="replace").lower()
+    if "exists on disk, but not in" in err_low or "does not exist in" in err_low:
+        return True
+    try:
+        ref_ok = subprocess.run(
+            ["git", "rev-parse", "--verify", "--quiet", f"{base_ref}^{{commit}}"],
+            cwd=repo_root,
+            capture_output=True,
+            timeout=5,
+        )
+        if ref_ok.returncode != 0:
+            return False
+        ls_res = subprocess.run(
+            ["git", "ls-tree", "--name-only", base_ref, "--", rel],
+            cwd=repo_root,
+            capture_output=True,
+            timeout=5,
+        )
+        return ls_res.returncode == 0 and ls_res.stdout.strip() == b""
+    except (subprocess.TimeoutExpired, OSError):
+        return False
+
+
+def _snapshot_and_swap_to_baseline(
+    repo_root: Path,
+    base_ref: str,
+    modified_py: list[str],
+    kept_new_source_files: list[str],
+) -> tuple[
+    bool,
+    Path,
+    dict[str, tuple[str, bytes | str, int]],
+    set[str],
+    dict[str, tuple[str, bytes | None]],
+]:
+    """Snapshot touched files (preserving type/mode/symlink target) and materialize `base_ref`.
+
+    Returns `(ok, root_resolved, saved_entries, deleted_touched, swapped_state)`.
+    If `ok` is False, the caller MUST still invoke `_restore_worktree_snapshot` in `finally:`.
+    """
+    root_resolved = repo_root.resolve()
+    saved_entries: dict[str, tuple[str, bytes | str, int]] = {}
+    deleted_touched: set[str] = set()
+    swapped_state: dict[str, tuple[str, bytes | None]] = {}
+    new_set = set(kept_new_source_files)
+    all_touched = list(dict.fromkeys([*modified_py, *kept_new_source_files]))
+
+    # 1. Validate containment and snapshot current working-tree state for every touched path
+    validated_paths: dict[str, Path] = {}
+    for rel in all_touched:
+        p = _safe_contained_worktree_path(root_resolved, rel)
+        if p is None:
+            return False, root_resolved, saved_entries, deleted_touched, swapped_state
+        validated_paths[rel] = p
+        try:
+            if p.is_symlink():
+                saved_entries[rel] = ("symlink", os.readlink(p), 0)
+            elif p.is_file():
+                st_cur = p.stat()
+                saved_entries[rel] = ("file", p.read_bytes(), stat.S_IMODE(st_cur.st_mode))
+            elif not p.exists():
+                deleted_touched.add(rel)
+            else:
+                return False, root_resolved, saved_entries, deleted_touched, swapped_state
+        except OSError:
+            return False, root_resolved, saved_entries, deleted_touched, swapped_state
+
+    # 2. Fetch all required baseline contents BEFORE mutating disk so partial git failures never create a hybrid tree
+    baseline_writes: dict[str, bytes] = {}
+    baseline_unlinks: set[str] = set()
+    for rel in all_touched:
+        if rel in new_set:
+            baseline_unlinks.add(rel)
+            continue
+        try:
+            show = subprocess.run(
+                ["git", "show", f"{base_ref}:{rel}"],
+                cwd=root_resolved,
+                capture_output=True,
+                timeout=15,
+            )
+        except (subprocess.TimeoutExpired, OSError):
+            return False, root_resolved, saved_entries, deleted_touched, swapped_state
+        if show.returncode == 0:
+            baseline_writes[rel] = show.stdout
+        elif _is_git_path_absent_error(root_resolved, base_ref, rel, show.stderr):
+            baseline_unlinks.add(rel)
+        else:
+            return False, root_resolved, saved_entries, deleted_touched, swapped_state
+
+    # 3. Apply baseline swap safely (never follow symlinks)
+    try:
+        for rel in baseline_unlinks:
+            p = validated_paths[rel]
+            if p.is_symlink() or p.exists():
+                p.unlink(missing_ok=True)
+            swapped_state[rel] = ("absent", None)
+        for rel, base_bytes in baseline_writes.items():
+            p = validated_paths[rel]
+            p.parent.mkdir(parents=True, exist_ok=True)
+            if p.is_symlink():
+                p.unlink()
+            p.write_bytes(base_bytes)
+            swapped_state[rel] = ("bytes", base_bytes)
+    except OSError:
+        return False, root_resolved, saved_entries, deleted_touched, swapped_state
+
+    return True, root_resolved, saved_entries, deleted_touched, swapped_state
+
+
+def _restore_worktree_snapshot(
+    root_resolved: Path,
+    saved_entries: dict[str, tuple[str, bytes | str, int]],
+    deleted_touched: set[str],
+    swapped_state: dict[str, tuple[str, bytes | None]],
+) -> None:
+    """Restore each swapped file independently while avoiding clobbering detectable concurrent external edits."""
+    for rel, (swap_kind, expected_bytes) in swapped_state.items():
+        try:
+            p = _safe_contained_worktree_path(root_resolved, rel)
+            if p is None:
+                continue
+            # Detect concurrent external edits made while baseline pytest ran
+            if swap_kind == "absent":
+                if p.exists() or p.is_symlink():
+                    continue
+            elif swap_kind == "bytes":
+                if p.is_symlink():
+                    continue
+                if p.exists() and expected_bytes is not None and p.read_bytes() != expected_bytes:
+                    continue
+            if rel in deleted_touched:
+                p.unlink(missing_ok=True)
+                continue
+            entry = saved_entries.get(rel)
+            if entry is None:
+                continue
+            kind, payload, mode = entry
+            p.parent.mkdir(parents=True, exist_ok=True)
+            if kind == "symlink":
+                if p.is_symlink() or p.exists():
+                    p.unlink(missing_ok=True)
+                os.symlink(str(payload), p)
+            elif kind == "file":
+                if p.is_symlink():
+                    p.unlink()
+                assert isinstance(payload, bytes)
+                p.write_bytes(payload)
+                if mode:
+                    os.chmod(p, mode)
+        except OSError:
+            continue
+
+
+_PYTEST_FAIL_LINE_RE = re.compile(r"^(?:FAILED|ERROR)\s+(.+?)(?:\s+-\s+.*)?$", flags=re.MULTILINE)
+_PYTEST_PASSED_RE = re.compile(r"\b[1-9]\d*\s+passed\b")
 
 
 def _did_pytest_pass_at_baseline(
@@ -508,48 +754,31 @@ def _did_pytest_pass_at_baseline(
     pt_cache: str,
     clean_scratch: bool = True,
 ) -> bool:
-    """Counterfactual `HEAD` oracle (`BUG-SW-81`): return True iff `targets` PASSED before agent edits."""
+    """Counterfactual `HEAD` oracle (`BUG-SW-81`): return True iff `targets` genuinely PASSED before agent edits."""
     if not targets or (not modified_py and not kept_new_source_files):
         return False
-    saved_bytes: dict[str, bytes] = {}
-    new_set = set(kept_new_source_files)
-    all_touched = list(dict.fromkeys([*modified_py, *kept_new_source_files]))
-    for rel in all_touched:
-        p = repo_root / rel
-        if p.is_file():
-            try:
-                saved_bytes[rel] = p.read_bytes()
-            except OSError:
-                return False
-
+    ok_swap, root_resolved, saved_entries, deleted_touched, swapped_state = _snapshot_and_swap_to_baseline(
+        repo_root, base_ref, modified_py, kept_new_source_files
+    )
     try:
-        for rel in all_touched:
-            p = repo_root / rel
-            if rel in new_set:
-                p.unlink(missing_ok=True)
-            else:
-                try:
-                    show = subprocess.run(["git", "show", f"{base_ref}:{rel}"], cwd=repo_root, capture_output=True, timeout=15)
-                except subprocess.TimeoutExpired:
-                    show = None
-                if show is not None and show.returncode == 0:
-                    p.write_bytes(show.stdout)
+        if not ok_swap:
+            return False
         base_proc = subprocess.run(
             [sys.executable, "-B", "-m", "pytest", "-o", f"cache_dir={pt_cache}", *targets, "--maxfail=1", "-q"],
-            cwd=repo_root,
+            cwd=root_resolved,
             env=pt_env,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=14,
         )
-        return base_proc.returncode == 0
+        base_comb = (base_proc.stdout or "") + "\n" + (base_proc.stderr or "")
+        return base_proc.returncode == 0 and bool(_PYTEST_PASSED_RE.search(base_comb))
     except (subprocess.TimeoutExpired, OSError):
         return False
     finally:
-        for rel, raw_b in saved_bytes.items():
-            p = repo_root / rel
-            p.parent.mkdir(parents=True, exist_ok=True)
-            p.write_bytes(raw_b)
+        _restore_worktree_snapshot(root_resolved, saved_entries, deleted_touched, swapped_state)
         if clean_scratch:
             sweep_scratch_files(repo_root)
 
@@ -564,58 +793,59 @@ def _find_baseline_regression_nodes(
     pt_cache: str,
     clean_scratch: bool = True,
 ) -> list[str]:
-    """Batched counterfactual `HEAD` oracle (`BUG-SW-194`): run all `fail_nodes` in 1 call at `base_ref` and return nodes that PASSED at baseline."""
+    """Batched counterfactual `HEAD` oracle (`BUG-SW-194`): run all `fail_nodes` in 1 call at `base_ref` and return nodes NOT confirmed failing at baseline."""
     if not fail_nodes or (not modified_py and not kept_new_source_files):
         return []
-    saved_bytes: dict[str, bytes] = {}
-    new_set = set(kept_new_source_files)
-    all_touched = list(dict.fromkeys([*modified_py, *kept_new_source_files]))
-    for rel in all_touched:
-        p = repo_root / rel
-        if p.is_file():
-            try:
-                saved_bytes[rel] = p.read_bytes()
-            except OSError:
-                return []
+    probe = list(fail_nodes[:12])
+    ok_swap, root_resolved, saved_entries, deleted_touched, swapped_state = _snapshot_and_swap_to_baseline(
+        repo_root, base_ref, modified_py, kept_new_source_files
+    )
     try:
-        for rel in all_touched:
-            p = repo_root / rel
-            if rel in new_set:
-                p.unlink(missing_ok=True)
-            else:
-                try:
-                    show = subprocess.run(["git", "show", f"{base_ref}:{rel}"], cwd=repo_root, capture_output=True, timeout=15)
-                except subprocess.TimeoutExpired:
-                    show = None
-                if show is not None and show.returncode == 0:
-                    p.write_bytes(show.stdout)
+        if not ok_swap:
+            return list(probe)
         base_proc = subprocess.run(
-            [sys.executable, "-B", "-m", "pytest", "-o", f"cache_dir={pt_cache}", *fail_nodes[:12], "--maxfail=18", "-q"],
-            cwd=repo_root,
+            [sys.executable, "-B", "-m", "pytest", "-o", f"cache_dir={pt_cache}", *probe, "--maxfail=18", "-q"],
+            cwd=root_resolved,
             env=pt_env,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=16,
         )
+        base_comb = (base_proc.stdout or "") + "\n" + (base_proc.stderr or "")
         if base_proc.returncode == 0:
-            return list(fail_nodes[:12])
-        base_comb = base_proc.stdout + "\n" + base_proc.stderr
-        base_fails = set(re.findall(r"^(?:FAILED|ERROR)\s+([^\s]+)", base_comb, flags=re.MULTILINE))
+            return list(probe)
+        # Exit codes 2 (interrupted/collection error), 3 (internal error), 4 (usage/not found), 5 (no tests collected) are inconclusive
+        if base_proc.returncode != 1:
+            return list(probe)
+        base_fails: set[str] = set()
+        for m in _PYTEST_FAIL_LINE_RE.finditer(base_comb):
+            raw_line = m.group(0)
+            if raw_line.startswith("ERROR collecting "):
+                continue
+            cand_nd = m.group(1).strip()
+            if cand_nd:
+                base_fails.add(cand_nd)
         if not base_fails:
-            return []
+            return list(probe)
         return [
-            nd for nd in fail_nodes[:12]
-            if nd not in base_fails and nd.split("::", 1)[0] not in base_fails
+            nd
+            for nd in probe
+            if nd not in base_fails
+            and nd.split("::", 1)[0] not in base_fails
+            and not any(bf.startswith(f"{nd}::") for bf in base_fails)
         ]
     except (subprocess.TimeoutExpired, OSError):
-        return []
+        return list(probe)
     finally:
-        for rel, raw_b in saved_bytes.items():
-            p = repo_root / rel
-            p.parent.mkdir(parents=True, exist_ok=True)
-            p.write_bytes(raw_b)
+        _restore_worktree_snapshot(root_resolved, saved_entries, deleted_touched, swapped_state)
         if clean_scratch:
             sweep_scratch_files(repo_root)
+
+
+_DC_RUNTIME_ANNS = {"ClassVar", "InitVar", "KW_ONLY"}
+_DC_RUNTIME_ANN_STR_RE = re.compile(r"\b(?:ClassVar|InitVar|KW_ONLY)\b")
 
 
 def _classify_runtime_noop_py_edit(base_src: str, cur_src: str, rel: str) -> str:
@@ -625,22 +855,22 @@ def _classify_runtime_noop_py_edit(base_src: str, cur_src: str, rel: str) -> str
     try:
         base_tree = ast.parse(base_src, filename=rel)
         cur_tree = ast.parse(cur_src, filename=rel)
-    except SyntaxError:
-        return ""
-    if ast.dump(base_tree) == ast.dump(cur_tree):
+        if ast.dump(base_tree) == ast.dump(cur_tree):
+            return ""
+    except (SyntaxError, RecursionError):
         return ""
 
-    def _top_import_bindings(mod: ast.Module) -> dict[str, set[tuple[str, str, int]]]:
-        bindings: dict[str, set[tuple[str, str, int]]] = {}
+    def _top_import_bindings(mod: ast.Module) -> dict[str, list[tuple[str, str, int]]]:
+        bindings: dict[str, list[tuple[str, str, int]]] = {}
         for st in mod.body:
             if isinstance(st, ast.Import):
                 for al in st.names:
                     nm = al.asname or al.name.split(".", 1)[0]
-                    bindings.setdefault(nm, set()).add(("", al.name, 0))
+                    bindings.setdefault(nm, []).append(("", al.name, 0))
             elif isinstance(st, ast.ImportFrom):
                 for al in st.names:
                     nm = "*" if al.name == "*" else (al.asname or al.name)
-                    bindings.setdefault(nm, set()).add((st.module or "", al.name, st.level))
+                    bindings.setdefault(nm, []).append((st.module or "", al.name, st.level))
         return bindings
 
     base_no_imp = ast.Module(
@@ -651,7 +881,11 @@ def _classify_runtime_noop_py_edit(base_src: str, cur_src: str, rel: str) -> str
         body=[s for s in cur_tree.body if not isinstance(s, (ast.Import, ast.ImportFrom))],
         type_ignores=[],
     )
-    if ast.dump(base_no_imp) == ast.dump(cur_no_imp):
+    try:
+        same_body = ast.dump(base_no_imp) == ast.dump(cur_no_imp)
+    except RecursionError:
+        return ""
+    if same_body:
         b_map = _top_import_bindings(base_tree)
         c_map = _top_import_bindings(cur_tree)
         b_future = {src for srcs in b_map.values() for src in srcs if src[0] == "__future__"}
@@ -662,9 +896,15 @@ def _classify_runtime_noop_py_edit(base_src: str, cur_src: str, rel: str) -> str
         c_imps = set(c_map)
         body_refs = {n.id for n in ast.walk(cur_no_imp) if isinstance(n, ast.Name)}
         str_refs = {n.value for n in ast.walk(cur_no_imp) if isinstance(n, ast.Constant) and isinstance(n.value, str)}
-        rebound_existing = any(b_map[nm] != c_map[nm] for nm in (b_imps & c_imps))
+        # Preserve duplicate-alias import order: changing which binding wins last (or its source set) is NOT a no-op!
+        rebound_existing = any(
+            set(b_map[nm]) != set(c_map[nm]) or b_map[nm][-1] != c_map[nm][-1]
+            for nm in (b_imps & c_imps)
+        )
         changed_used = rebound_existing or any(
-            b_map.get(nm) != c_map.get(nm) for nm in (b_imps | c_imps) if nm in body_refs or nm in str_refs
+            (set(b_map.get(nm, ())) != set(c_map.get(nm, ())) or b_map.get(nm, [None])[-1] != c_map.get(nm, [None])[-1])
+            for nm in (b_imps | c_imps)
+            if nm in body_refs or nm in str_refs
         )
         if "*" in (c_imps ^ b_imps) or (b_imps - c_imps) or changed_used:
             return ""
@@ -703,14 +943,24 @@ def _classify_runtime_noop_py_edit(base_src: str, cur_src: str, rel: str) -> str
                     ann_names = {n.id for n in ast.walk(stmt.annotation) if isinstance(n, ast.Name)} | {
                         n.attr for n in ast.walk(stmt.annotation) if isinstance(n, ast.Attribute)
                     }
-                    if not (ann_names & {"ClassVar", "InitVar"}):
+                    has_str_runtime_ann = any(
+                        isinstance(n, ast.Constant)
+                        and isinstance(n.value, str)
+                        and bool(_DC_RUNTIME_ANN_STR_RE.search(n.value))
+                        for n in ast.walk(stmt.annotation)
+                    )
+                    if not (ann_names & _DC_RUNTIME_ANNS) and not has_str_runtime_ann:
                         stmt.annotation = ast.Constant(value=None)
                         touched = True
         return tree, touched
 
-    base_dc, b_t = _erase_dataclass_field_annotations(base_src)
-    cur_dc, c_t = _erase_dataclass_field_annotations(cur_src)
-    if (b_t or c_t) and ast.dump(base_dc) == ast.dump(cur_dc):
+    try:
+        base_dc, b_t = _erase_dataclass_field_annotations(base_src)
+        cur_dc, c_t = _erase_dataclass_field_annotations(cur_src)
+        same_dc = (b_t or c_t) and ast.dump(base_dc) == ast.dump(cur_dc)
+    except (SyntaxError, RecursionError):
+        return ""
+    if same_dc:
         return (
             f"DataclassAnnotationNoOpWarning: Only field type annotation(s) changed on @dataclass in {rel} — "
             "Python @dataclass does NOT convert values at runtime from type annotations AND sets __hash__ = None unless frozen=True / unsafe_hash=True / def __hash__ is defined! "

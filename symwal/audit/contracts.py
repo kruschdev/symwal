@@ -7,6 +7,7 @@ import contextlib
 import re
 from collections import defaultdict
 from pathlib import Path
+from typing import Any
 
 from symwal.config import SKIP_DIRS
 from symwal.graph.indexer import _iter_block_defs
@@ -25,7 +26,7 @@ def _check_api_and_template_contracts(
     try:
         b_tree = ast.parse(base_src, filename=filename)
         c_tree = ast.parse(cur_src, filename=filename)
-    except SyntaxError:
+    except (SyntaxError, RecursionError):
         return []
 
     diags: list[str] = []
@@ -38,43 +39,68 @@ def _check_api_and_template_contracts(
                 return True
         return False
 
-    def _req_params(fn: ast.FunctionDef | ast.AsyncFunctionDef, is_method: bool) -> list[str]:
-        pos_all = [a.arg for a in (fn.args.posonlyargs + fn.args.args)]
-        if is_method and pos_all and pos_all[0] in ("self", "cls"):
-            pos_all = pos_all[1:]
+    def _accessor_role(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> str:
+        for dec in fn.decorator_list:
+            if isinstance(dec, ast.Attribute) and dec.attr in ("setter", "deleter"):
+                return dec.attr
+        return ""
+
+    def _param_profile(fn: ast.FunctionDef | ast.AsyncFunctionDef, is_method: bool) -> dict[str, Any]:
+        posonly = [a.arg for a in fn.args.posonlyargs]
+        pos_or_kw = [a.arg for a in fn.args.args]
+        if is_method:
+            if posonly:
+                if posonly[0] in ("self", "cls"):
+                    posonly = posonly[1:]
+            elif pos_or_kw and pos_or_kw[0] in ("self", "cls"):
+                pos_or_kw = pos_or_kw[1:]
+        all_pos = posonly + pos_or_kw
         n_def = len(fn.args.defaults)
-        req_pos = pos_all[: len(pos_all) - n_def] if n_def else pos_all
-        req_kw = [
+        n_req_pos = max(0, len(all_pos) - n_def)
+        req_posonly_count = min(len(posonly), n_req_pos)
+        req_pos_or_kw = all_pos[len(posonly) : n_req_pos] if n_req_pos > len(posonly) else []
+        req_kwonly = [
             a.arg
             for a, d in zip(fn.args.kwonlyargs, fn.args.kw_defaults, strict=False)
             if d is None
         ]
-        return req_pos + req_kw
+        return {
+            "posonly": posonly,
+            "pos_or_kw": pos_or_kw,
+            "all_pos": all_pos,
+            "req_posonly_count": req_posonly_count,
+            "req_pos_count": n_req_pos,
+            "req_pos_or_kw": req_pos_or_kw,
+            "req_kwonly": req_kwonly,
+            "all_pos_or_kw": set(pos_or_kw),
+            "all_kwonly": {a.arg for a in fn.args.kwonlyargs},
+            "has_vararg": fn.args.vararg is not None,
+            "has_kwarg": fn.args.kwarg is not None,
+        }
 
     def _all_explicit_params(fn: ast.FunctionDef | ast.AsyncFunctionDef, is_method: bool) -> set[str]:
-        pos_all = [a.arg for a in (fn.args.posonlyargs + fn.args.args)]
-        if is_method and pos_all and pos_all[0] in ("self", "cls"):
-            pos_all = pos_all[1:]
-        return set(pos_all) | {a.arg for a in fn.args.kwonlyargs}
+        prof = _param_profile(fn, is_method)
+        return set(prof["all_pos"]) | prof["all_kwonly"]
 
     def _collect_callables(tree: ast.Module):
-        req_map: dict[str, tuple[list[str], int]] = {}
+        req_map: dict[str, tuple[dict[str, Any], int]] = {}
         ov_groups: dict[str, tuple[list[ast.FunctionDef | ast.AsyncFunctionDef], ast.FunctionDef | ast.AsyncFunctionDef | None]] = {}
 
         def _scan_scope(body: list[ast.stmt], prefix: str, is_method: bool) -> None:
-            by_name: dict[str, list[ast.FunctionDef | ast.AsyncFunctionDef]] = defaultdict(list)
+            by_key: dict[tuple[str, str], list[ast.FunctionDef | ast.AsyncFunctionDef]] = defaultdict(list)
             for n in _iter_block_defs(body):
                 if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                    by_name[n.name].append(n)
-            for fn_nm, defs in by_name.items():
-                qn = f"{prefix}.{fn_nm}" if prefix else fn_nm
+                    by_key[(n.name, _accessor_role(n))].append(n)
+            for (fn_nm, role), defs in by_key.items():
+                base_qn = f"{prefix}.{fn_nm}" if prefix else fn_nm
+                qn = f"{base_qn}@{role}" if role else base_qn
                 ovs = [d for d in defs if _is_overload_fn(d)]
                 impls = [d for d in defs if not _is_overload_fn(d)]
                 impl = impls[-1] if impls else None
-                if ovs:
+                if ovs and not role:
                     ov_groups[qn] = (ovs, impl)
                 if impl is not None and not fn_nm.startswith("_") and not (prefix and prefix.startswith("_")):
-                    req_map[qn] = (_req_params(impl, is_method), int(getattr(impl, "lineno", 0) or 0))
+                    req_map[qn] = (_param_profile(impl, is_method), int(getattr(impl, "lineno", 0) or 0))
 
         _scan_scope(tree.body, "", False)
         for top in _iter_block_defs(tree.body):
@@ -85,14 +111,42 @@ def _check_api_and_template_contracts(
     b_req, b_ov = _collect_callables(b_tree)
     c_req, c_ov = _collect_callables(c_tree)
 
-    # 1. Required parameter added without default on existing public callable (`BUG-SW-174a`, `rich_3052`)
-    for qn, (c_rlist, c_lno) in c_req.items():
+    # 1. Required parameter added without default or positional param converted to keyword-only on existing public callable (`BUG-SW-174a`, `rich_3052`)
+    for qn, (c_prof, c_lno) in c_req.items():
         if qn in b_req:
-            b_rset = set(b_req[qn][0])
-            added_req = [p for p in c_rlist if p not in b_rset]
+            b_prof = b_req[qn][0]
+            b_posonly_req_slots = b_prof["req_posonly_count"]
+            c_all_req_pos = c_prof["all_pos"][: c_prof["req_pos_count"]]
+            added_req: list[str] = []
+            for idx, p in enumerate(c_all_req_pos):
+                if idx < c_prof["req_posonly_count"]:
+                    # Positional-only rename is non-breaking; only flag if required positional count increased
+                    if idx >= b_prof["req_pos_count"]:
+                        added_req.append(p)
+                else:
+                    if (
+                        p not in b_prof["req_pos_or_kw"]
+                        and p not in b_prof["req_kwonly"]
+                        and idx >= b_posonly_req_slots
+                    ):
+                        added_req.append(p)
+            for p in c_prof["req_kwonly"]:
+                if p not in b_prof["req_kwonly"] and p not in b_prof["pos_or_kw"]:
+                    added_req.append(p)
             if added_req:
                 diags.append(
                     f"Line {c_lno}: '{qn}' added required parameter(s) {added_req} without default values (breaks existing callers) — give {added_req} a default value or read from self!"
+                )
+            moved_to_kwonly = [
+                p
+                for p in b_prof["pos_or_kw"]
+                if p in c_prof["all_kwonly"]
+                and p not in c_prof["all_pos_or_kw"]
+                and (p in c_prof["req_kwonly"] or not c_prof["has_vararg"])
+            ]
+            if moved_to_kwonly:
+                diags.append(
+                    f"Line {c_lno}: '{qn}' changed positional parameter(s) {moved_to_kwonly} to keyword-only (breaks existing positional callers) — keep {moved_to_kwonly} positional-or-keyword!"
                 )
 
     # 2. `@overload` <-> concrete `def` parameter mismatch (`BUG-SW-174b`, `rich_3052`)
@@ -101,8 +155,15 @@ def _check_api_and_template_contracts(
             continue
         is_m = "." in qn
         ov_union: set[str] = set()
+        ov_posonly: set[str] = set()
+        ov_pos_or_kw: set[str] = set()
+        ov_kwonly: set[str] = set()
         for ov_fn in c_ovs:
-            ov_union |= _all_explicit_params(ov_fn, is_m)
+            ov_prof = _param_profile(ov_fn, is_m)
+            ov_posonly.update(ov_prof["posonly"])
+            ov_pos_or_kw.update(ov_prof["pos_or_kw"])
+            ov_kwonly.update(ov_prof["all_kwonly"])
+            ov_union |= set(ov_prof["all_pos"]) | ov_prof["all_kwonly"]
         impl_explicit = _all_explicit_params(c_impl, is_m)
         b_ovs, b_impl = b_ov.get(qn, ([], None))
         b_ov_union: set[str] = set()
@@ -115,8 +176,15 @@ def _check_api_and_template_contracts(
             f"L{min([ov.lineno, *(getattr(d, 'lineno', ov.lineno) for d in ov.decorator_list)])}-{getattr(ov, 'end_lineno', ov.lineno)}"
             for ov in c_ovs
         ]
-        if c_impl.args.kwarg is None:
-            miss_impl = sorted((ov_union - impl_explicit) - b_missing_impl)
+        has_vararg = c_impl.args.vararg is not None
+        has_kwarg = c_impl.args.kwarg is not None
+        if not has_kwarg:
+            uncovered = {
+                p
+                for p in (ov_union - impl_explicit) - b_missing_impl
+                if not (has_vararg and p in ov_posonly and p not in ov_pos_or_kw and p not in ov_kwonly)
+            }
+            miss_impl = sorted(uncovered)
             if miss_impl:
                 diags.append(
                     f"Line {c_impl.lineno}: '@overload' for '{qn}' ({stub_spans_ov}) declares parameter(s) {miss_impl} missing from concrete 'def {c_impl.name}' (raises TypeError at runtime — add {miss_impl} with defaults to concrete 'def {c_impl.name}' and forward them)!"
@@ -157,6 +225,55 @@ def _check_api_and_template_contracts(
     b_consts = _collect_str_consts(b_tree)
     c_consts = _collect_str_consts(c_tree)
     fmt = string.Formatter()
+
+    def _extract_format_fields(tpl_s: str, depth: int = 0) -> tuple[bool, list[str]]:
+        if depth > 4:
+            return False, []
+        fields: list[str] = []
+        try:
+            parsed = list(fmt.parse(tpl_s))
+        except ValueError:
+            return False, []
+        for _, fn, fspec, _ in parsed:
+            if fn is not None:
+                if fn != "" and any(ch.isspace() or ch in ":;{}'\"" for ch in fn):
+                    return False, []
+                fields.append(fn)
+                if fspec and ("{" in fspec or "}" in fspec):
+                    ok_sub, sub_fields = _extract_format_fields(fspec, depth + 1)
+                    if not ok_sub:
+                        return False, []
+                    fields.extend(sub_fields)
+        return True, fields
+
+    def _collect_format_call_kwargs(f_txt: str, qn_leaf: str, fname: str) -> tuple[bool, bool, set[str]]:
+        """Inspect AST `.format(...)` calls in `f_txt` for `qn_leaf`, returning `(found_call, has_splat, kw_names)`."""
+        try:
+            f_tree = ast.parse(f_txt, filename=fname)
+        except (SyntaxError, RecursionError):
+            return False, False, set()
+        direct_calls: list[ast.Call] = []
+        fallback_calls: list[ast.Call] = []
+        for nd in ast.walk(f_tree):
+            if isinstance(nd, ast.Call) and isinstance(nd.func, ast.Attribute) and nd.func.attr == "format":
+                recv = nd.func.value
+                if (isinstance(recv, ast.Name) and recv.id == qn_leaf) or (
+                    isinstance(recv, ast.Attribute) and recv.attr == qn_leaf
+                ):
+                    direct_calls.append(nd)
+                else:
+                    fallback_calls.append(nd)
+        target_calls = direct_calls if direct_calls else fallback_calls
+        if not target_calls:
+            return False, False, set()
+        kw_names: set[str] = set()
+        for cl in target_calls:
+            for kw in cl.keywords:
+                if kw.arg is None:
+                    return True, True, kw_names
+                kw_names.add(kw.arg)
+        return True, False, kw_names
+
     for qn, (c_val, c_lno) in c_consts.items():
         if qn not in b_consts:
             continue
@@ -167,56 +284,48 @@ def _check_api_and_template_contracts(
             diags.append(
                 f"Line {c_lno}: String constant '{qn}' collapsed multi-line text into literal '\\\\n' escape characters (0 real newlines) — write real multi-line text via ['replace_span', ...]!"
             )
-        try:
-            b_parsed = list(fmt.parse(b_val))
-            b_fnames = [fn for _, fn, _, _ in b_parsed if fn is not None]
-            has_clean_tpl = bool(b_fnames) and all(
-                bool(fn) and not any(ch.isspace() or ch in ":;{}'\"" for ch in fn)
-                for fn in b_fnames
-            )
-        except ValueError:
-            has_clean_tpl = False
+        b_ok_fmt, b_fnames = _extract_format_fields(b_val)
+        has_clean_tpl = b_ok_fmt and bool(b_fnames)
         if has_clean_tpl:
-            bad_brace = False
-            try:
-                c_parsed = list(fmt.parse(c_val))
-                for _, fn, _, _ in c_parsed:
-                    if fn is not None and (not fn or any(ch.isspace() or ch in ":;{}'\"" for ch in fn)):
-                        bad_brace = True
-                        break
-            except ValueError:
-                bad_brace = True
+            c_ok_fmt, c_fnames = _extract_format_fields(c_val)
+            bad_brace = not c_ok_fmt
             if bad_brace:
                 diags.append(
                     f"Line {c_lno}: String template '{qn}' has unescaped '{{' or '}}' braces breaking .format() (escape literal CSS/dict braces as '{{{{' and '}}}}')!"
                 )
             elif repo_root is not None:
-                # BUG-SW-187a: Catch invented `.format()` placeholders (`{style_number}` in `rich_3043`) not passed by any repo `.format(...)` caller!
+                # BUG-SW-187a: Catch invented `.format()` placeholders (`{style_number}` or nested `{name:{width}}`) not passed by any repo `.format(...)` caller!
                 b_roots = {fn.split(".")[0].split("[")[0] for fn in b_fnames if fn}
-                c_roots = {fn.split(".")[0].split("[")[0] for _, fn, _, _ in c_parsed if fn is not None and fn}
+                c_roots = {fn.split(".")[0].split("[")[0] for fn in c_fnames if fn}
                 added_roots = sorted(r for r in (c_roots - b_roots) if not r.isdigit())
                 if added_roots:
                     qn_leaf = qn.rsplit(".", 1)[-1]
                     pkg_top_f = Path(filename).parts[0] if len(Path(filename).parts) >= 2 else ""
                     scan_rt_f = (repo_root / pkg_top_f) if pkg_top_f and (repo_root / pkg_top_f).is_dir() else repo_root
-                    caller_files_txt: list[str] = []
+                    found_any_fmt_call = False
                     has_splat_fmt = False
+                    passed_kws: set[str] = set()
                     for py_f in scan_rt_f.rglob("*.py"):
                         try:
                             if any(pt in SKIP_DIRS for pt in py_f.parts) or py_f.stat().st_size > 800_000:
                                 continue
-                            f_txt = cur_src if py_f.resolve() == (repo_root / filename).resolve() else py_f.read_text(encoding="utf-8", errors="replace")
+                            f_txt = (
+                                cur_src
+                                if py_f.resolve() == (repo_root / filename).resolve()
+                                else py_f.read_text(encoding="utf-8", errors="replace")
+                            )
                         except OSError:
                             continue
                         if qn_leaf in f_txt and ".format(" in f_txt:
-                            if ".format(**" in f_txt:
+                            found_call, is_splat, kws = _collect_format_call_kwargs(f_txt, qn_leaf, str(py_f))
+                            if is_splat:
                                 has_splat_fmt = True
                                 break
-                            caller_files_txt.append(f_txt)
-                    if caller_files_txt and not has_splat_fmt:
-                        unbound_roots = [
-                            r_nm for r_nm in added_roots if not any(re.search(rf"\b{re.escape(r_nm)}\s*=", cf_t) for cf_t in caller_files_txt)
-                        ]
+                            if found_call:
+                                found_any_fmt_call = True
+                                passed_kws.update(kws)
+                    if found_any_fmt_call and not has_splat_fmt:
+                        unbound_roots = [r_nm for r_nm in added_roots if r_nm not in passed_kws]
                         if unbound_roots:
                             diags.append(
                                 f"Line {c_lno}: String template '{qn}' added unknown .format() placeholder(s) {unbound_roots} "
@@ -248,68 +357,82 @@ def _check_api_and_template_contracts(
                     break
 
     # 4. `@dataclass` subclass defines `__hash__` while in-file `@dataclass` base lacks `__hash__` (`BUG-SW-175b`, `fastapi_14372`)
-    dc_classes: dict[str, ast.ClassDef] = {}
-    for top in _iter_block_defs(c_tree.body):
-        if isinstance(top, ast.ClassDef):
-            is_dc = any(
-                (isinstance(d, ast.Name) and d.id == "dataclass")
-                or (isinstance(d, ast.Call) and isinstance(d.func, ast.Name) and d.func.id == "dataclass")
-                or (isinstance(d, ast.Attribute) and d.attr == "dataclass")
-                for d in top.decorator_list
+    #    & `__post_init__` converts field(s) via `tuple(...)`/`frozenset(...)` while `__hash__` is still `None` (`BUG-SW-183a`), counterfactual vs `b_tree`
+    def _is_dataclass_node(cls_n: ast.ClassDef) -> bool:
+        return any(
+            (isinstance(d, ast.Name) and d.id == "dataclass")
+            or (isinstance(d, ast.Attribute) and d.attr == "dataclass")
+            or (
+                isinstance(d, ast.Call)
+                and (
+                    (isinstance(d.func, ast.Name) and d.func.id == "dataclass")
+                    or (isinstance(d.func, ast.Attribute) and d.func.attr == "dataclass")
+                )
             )
-            if is_dc:
-                dc_classes[top.name] = top
-    for cls_nm, cls_node in dc_classes.items():
-        has_own_hash = any(
-            isinstance(m, ast.FunctionDef) and m.name == "__hash__" for m in cls_node.body
+            for d in cls_n.decorator_list
         )
-        if not has_own_hash:
-            continue
-        for b_expr in cls_node.bases:
-            if isinstance(b_expr, ast.Name) and b_expr.id in dc_classes:
-                base_dc = dc_classes[b_expr.id]
-                base_has_hash = any(
-                    isinstance(m, ast.FunctionDef) and m.name == "__hash__" for m in base_dc.body
-                )
-                base_frozen = any(
-                    isinstance(d, ast.Call)
-                    and any(kw.arg in ("frozen", "unsafe_hash") and isinstance(kw.value, ast.Constant) and kw.value.value is True for kw in d.keywords)
-                    for d in base_dc.decorator_list
-                )
-                if not base_has_hash and not base_frozen:
-                    diags.append(
-                        f"Line {cls_node.lineno}: Subclass '{cls_nm}' defines __hash__, but base @dataclass '{base_dc.name}' (line {base_dc.lineno}) still lacks __hash__ (and convert any mutable list/Sequence fields via tuple(...) before hashing)!"
-                    )
 
-    # BUG-SW-183a: `@dataclass` `__post_init__` converts field(s) via `tuple(...)`/`frozenset(...)` while `__hash__` is still `None` (`fastapi_14372`)
     def _dc_is_hash_enabled(dc_n: ast.ClassDef) -> bool:
         if any(isinstance(m, ast.FunctionDef) and m.name == "__hash__" for m in dc_n.body):
             return True
-        return any(
-            isinstance(d, ast.Call)
-            and any(kw.arg in ("frozen", "unsafe_hash") and isinstance(kw.value, ast.Constant) and kw.value.value is True for kw in d.keywords)
-            for d in dc_n.decorator_list
-        )
+        for d in dc_n.decorator_list:
+            if isinstance(d, ast.Call) and (
+                (isinstance(d.func, ast.Name) and d.func.id == "dataclass")
+                or (isinstance(d.func, ast.Attribute) and d.func.attr == "dataclass")
+            ):
+                for kw in d.keywords:
+                    if kw.arg in ("frozen", "unsafe_hash") and isinstance(kw.value, ast.Constant) and kw.value.value is True:
+                        return True
+                    if kw.arg == "eq" and isinstance(kw.value, ast.Constant) and kw.value.value is False:
+                        return True
+        return False
 
-    for cls_nm, cls_node in dc_classes.items():
-        post_inits = [m for m in cls_node.body if isinstance(m, ast.FunctionDef) and m.name == "__post_init__"]
-        if not post_inits:
-            continue
-        converts_to_imm = any(
-            isinstance(c_n, ast.Call) and isinstance(c_n.func, ast.Name) and c_n.func.id in ("tuple", "frozenset")
-            for c_n in ast.walk(post_inits[0])
-        )
-        if not converts_to_imm:
-            continue
-        unhash_targets: list[str] = []
-        if not _dc_is_hash_enabled(cls_node):
-            unhash_targets.append(cls_nm)
-        for b_expr in cls_node.bases:
-            if isinstance(b_expr, ast.Name) and b_expr.id in dc_classes and not _dc_is_hash_enabled(dc_classes[b_expr.id]):
-                unhash_targets.append(b_expr.id)
-        if unhash_targets:
+    def _collect_dc_hash_violations(
+        tree: ast.Module,
+    ) -> tuple[dict[tuple[str, str], tuple[int, int]], dict[str, tuple[int, list[str]]]]:
+        dc_classes: dict[str, ast.ClassDef] = {}
+        for top in _iter_block_defs(tree.body):
+            if isinstance(top, ast.ClassDef) and _is_dataclass_node(top):
+                dc_classes[top.name] = top
+        sub_hash_bad: dict[tuple[str, str], tuple[int, int]] = {}
+        postinit_bad: dict[str, tuple[int, list[str]]] = {}
+        for cls_nm, cls_node in dc_classes.items():
+            has_own_hash = any(isinstance(m, ast.FunctionDef) and m.name == "__hash__" for m in cls_node.body)
+            if has_own_hash:
+                for b_expr in cls_node.bases:
+                    if isinstance(b_expr, ast.Name) and b_expr.id in dc_classes:
+                        base_dc = dc_classes[b_expr.id]
+                        if not _dc_is_hash_enabled(base_dc):
+                            sub_hash_bad[(cls_nm, base_dc.name)] = (cls_node.lineno, base_dc.lineno)
+            post_inits = [m for m in cls_node.body if isinstance(m, ast.FunctionDef) and m.name == "__post_init__"]
+            if post_inits:
+                converts_to_imm = any(
+                    isinstance(c_n, ast.Call) and isinstance(c_n.func, ast.Name) and c_n.func.id in ("tuple", "frozenset")
+                    for c_n in ast.walk(post_inits[0])
+                )
+                if converts_to_imm:
+                    unhash_targets: list[str] = []
+                    if not _dc_is_hash_enabled(cls_node):
+                        unhash_targets.append(cls_nm)
+                    for b_expr in cls_node.bases:
+                        if isinstance(b_expr, ast.Name) and b_expr.id in dc_classes and not _dc_is_hash_enabled(dc_classes[b_expr.id]):
+                            unhash_targets.append(b_expr.id)
+                    if unhash_targets:
+                        postinit_bad[cls_nm] = (cls_node.lineno, unhash_targets)
+        return sub_hash_bad, postinit_bad
+
+    b_sub_hash_bad, b_postinit_bad = _collect_dc_hash_violations(b_tree)
+    c_sub_hash_bad, c_postinit_bad = _collect_dc_hash_violations(c_tree)
+    for (cls_nm, base_nm), (cls_lno, base_lno) in c_sub_hash_bad.items():
+        if (cls_nm, base_nm) not in b_sub_hash_bad:
             diags.append(
-                f"Line {cls_node.lineno}: @dataclass '{cls_nm}.__post_init__' converts field(s) to tuple/frozenset, "
+                f"Line {cls_lno}: Subclass '{cls_nm}' defines __hash__, but base @dataclass '{base_nm}' (line {base_lno}) still lacks __hash__ (and convert any mutable list/Sequence fields via tuple(...) before hashing)!"
+            )
+    for cls_nm, (cls_lno, unhash_targets) in c_postinit_bad.items():
+        b_targets = set(b_postinit_bad.get(cls_nm, (0, []))[1])
+        if set(unhash_targets) - b_targets:
+            diags.append(
+                f"Line {cls_lno}: @dataclass '{cls_nm}.__post_init__' converts field(s) to tuple/frozenset, "
                 f"but @dataclass {unhash_targets} still sets __hash__ = None by default (raises TypeError: unhashable type)! "
                 f"Add unsafe_hash=True (or frozen=True or def __hash__) on ALL of {unhash_targets}!"
             )
@@ -427,11 +550,16 @@ def _check_api_and_template_contracts(
         mp_u: dict[str, ast.FunctionDef | ast.AsyncFunctionDef] = {}
         for nd_u in _iter_block_defs(tr_u.body):
             if isinstance(nd_u, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                mp_u[nd_u.name] = nd_u
+                role_u = _accessor_role(nd_u)
+                key_u = f"{nd_u.name}@{role_u}" if role_u else nd_u.name
+                mp_u[key_u] = nd_u
             elif isinstance(nd_u, ast.ClassDef):
                 for sub_u in _iter_block_defs(nd_u.body):
                     if isinstance(sub_u, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                        mp_u[f"{nd_u.name}.{sub_u.name}"] = sub_u
+                        role_u = _accessor_role(sub_u)
+                        base_u = f"{nd_u.name}.{sub_u.name}"
+                        key_u = f"{base_u}@{role_u}" if role_u else base_u
+                        mp_u[key_u] = sub_u
         return mp_u
 
     def _is_stub_or_overload_fn(fn_u: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
@@ -605,7 +733,12 @@ def _check_api_and_template_contracts(
     c_fn_map_205 = _concrete_fn_map_u(c_tree)
     for qn_205, c_f205 in c_fn_map_205.items():
         b_f205 = b_fn_map_205.get(qn_205)
-        if b_f205 is None or ast.dump(b_f205) == ast.dump(c_f205):
+        if b_f205 is None:
+            continue
+        try:
+            if ast.dump(b_f205) == ast.dump(c_f205):
+                continue
+        except RecursionError:
             continue
         uses_issub = any(
             isinstance(cl_s, ast.Call)

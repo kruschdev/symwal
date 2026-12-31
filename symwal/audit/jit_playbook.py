@@ -5,6 +5,7 @@ import hashlib
 import os
 import re
 import stat
+import sys
 from collections import OrderedDict, defaultdict
 from pathlib import Path
 from typing import Any
@@ -26,19 +27,31 @@ from symwal.graph.ast_cache import (
 from symwal.graph.spans import _get_cached_docstring_ranges
 
 _cached_ast = _CachedAstProxy()
+_PY_VER = f"{sys.version_info.major}.{sys.version_info.minor}"
+_JIT_SCHEMA_V = 2
+_PLUG_SCHEMA_V = 2
 _PLUG_SCAN_CACHE_MAX = 128
-_PLUG_SCAN_CACHE: OrderedDict[str, list[tuple[str, str, int]]] = OrderedDict()
+_PLUG_SCAN_CACHE: OrderedDict[str, list[tuple[str, list[tuple[str, str, int]], int]]] = OrderedDict()
+
+
+def _safe_unparse(node: ast.AST) -> str | None:
+    if not hasattr(ast, "unparse"):
+        return None
+    try:
+        return ast.unparse(node).strip()
+    except (RecursionError, ValueError):
+        return None
 
 
 def _get_cached_file_jit_summary(raw_bytes: bytes, rel: str) -> dict[str, Any] | None:
     digest = hashlib.blake2b(raw_bytes, digest_size=16).digest()
-    mem_key = (digest, rel)
+    mem_key = (digest, f"py{_PY_VER}:s{_JIT_SCHEMA_V}:{rel}")
     hit = _JIT_FILE_SUMMARY_CACHE.get(mem_key)
     if hit is not None:
         _JIT_FILE_SUMMARY_CACHE.move_to_end(mem_key)
         return hit
-    rel_hash = hashlib.blake2b(rel.encode("utf-8"), digest_size=6).hexdigest()
-    disk_key = f"jitf:v1:{digest.hex()}:{rel_hash}"
+    rel_hash = hashlib.blake2b(os.fsencode(rel), digest_size=6).hexdigest()
+    disk_key = f"jitf:v1:py{_PY_VER}:s{_JIT_SCHEMA_V}:{digest.hex()}:{rel_hash}"
     disk_hit = _repo_jit_cache_get(disk_key)
     if isinstance(disk_hit, dict):
         _lru_put(_JIT_FILE_SUMMARY_CACHE, mem_key, disk_hit, max_size=_JIT_FILE_CACHE_MAX)
@@ -113,7 +126,11 @@ def _get_cached_file_jit_summary(raw_bytes: bytes, rel: str) -> dict[str, Any] |
     file_templates: list[list[Any]] = []
     file_tuples: list[list[Any]] = []
     seen_file_tpls: set[str] = set()
-    for node in _cached_ast.walk(tree):
+    try:
+        walked_nodes = _cached_ast.walk(tree)
+    except RecursionError:
+        walked_nodes = ()
+    for node in walked_nodes:
         if isinstance(node, ast.Attribute) and node.attr == "_hash":
             has_hash_attr = True
         elif isinstance(node, ast.arg) and node.arg in ("case_sensitive", "choices"):
@@ -129,25 +146,25 @@ def _get_cached_file_jit_summary(raw_bytes: bytes, rel: str) -> dict[str, Any] |
             and isinstance(node.args[1], ast.Tuple)
             and len(node.args[1].elts) >= 2
         ):
-            fn_nm = ast.unparse(node.func)
-            if any(k in fn_nm for k in ("isinstance", "issubclass")):
-                tup_s = ast.unparse(node.args[1])
-                if len(tup_s) <= 140:
+            fn_nm = _safe_unparse(node.func)
+            if fn_nm and any(k in fn_nm for k in ("isinstance", "issubclass")):
+                tup_s = _safe_unparse(node.args[1])
+                if tup_s is not None and len(tup_s) <= 140:
                     lno = int(getattr(node, "lineno", 0) or 0)
                     file_tuples.append([lno, f"{rel}:{lno}: {fn_nm}(..., {tup_s})"])
         elif isinstance(node, ast.Raise) and isinstance(node.exc, ast.Call):
-            exc_fn = ast.unparse(node.exc.func) if hasattr(ast, "unparse") else ""
-            if node.exc.args and hasattr(ast, "unparse"):
-                arg0 = " ".join(ast.unparse(node.exc.args[0]).split())
-                if ("'" in arg0 or '"' in arg0) and len(arg0) <= 185:
+            exc_fn = _safe_unparse(node.exc.func) or ""
+            if node.exc.args:
+                arg0 = _safe_unparse(node.exc.args[0])
+                if arg0 is not None and ("'" in arg0 or '"' in arg0) and len(arg0) <= 185:
                     lno = int(getattr(node, "lineno", 0) or 0)
                     tpl = f"{rel}:{lno or '?'}: raise {exc_fn}({arg0})"
                     if tpl not in seen_file_tpls:
                         seen_file_tpls.add(tpl)
                         file_templates.append([lno, tpl])
-        elif isinstance(node, ast.Assert) and node.msg is not None and hasattr(ast, "unparse"):
-            amsg = " ".join(ast.unparse(node.msg).split())
-            if len(amsg) <= 185:
+        elif isinstance(node, ast.Assert) and node.msg is not None:
+            amsg = _safe_unparse(node.msg)
+            if amsg is not None and len(amsg) <= 185:
                 lno = int(getattr(node, "lineno", 0) or 0)
                 tpl = f"{rel}:{lno or '?'}: assert ..., {amsg}"
                 if tpl not in seen_file_tpls:
@@ -262,12 +279,25 @@ def extract_jit_ast_playbook(
     silent_sub_notes: list[str] = []
 
     resolved_root = repo_root.resolve()
-    for rel in prioritized_rels:
-        p = (resolved_root / rel).resolve()
+    canonical_clean_rels: list[str] = []
+    for r_c in clean_rels[:6]:
+        try:
+            p_c = (resolved_root / r_c).resolve()
+            if p_c.is_relative_to(resolved_root):
+                canonical_clean_rels.append(p_c.relative_to(resolved_root).as_posix())
+        except OSError:
+            continue
+
+    for raw_rel in prioritized_rels:
+        try:
+            p = (resolved_root / raw_rel).resolve()
+        except OSError:
+            continue
         if not p.is_relative_to(resolved_root):
             continue
         if not p.is_file():
             continue
+        rel = p.relative_to(resolved_root).as_posix()
         try:
             raw_bytes = p.read_bytes()
         except OSError:
@@ -282,41 +312,58 @@ def extract_jit_ast_playbook(
             if len(parts) >= 3:
                 topic = parts[1]
                 base_stem = re.sub(r"(_an)?(_py3\d+)?$", "", p.stem)
-                t_dir = repo_root / "tests" / "test_tutorial" / f"test_{topic}"
-                if t_dir.is_dir():
+                t_dir = resolved_root / "tests" / "test_tutorial" / f"test_{topic}"
+                try:
+                    t_dir_ok = t_dir.is_dir() and t_dir.resolve().is_relative_to(resolved_root)
+                except OSError:
+                    t_dir_ok = False
+                if t_dir_ok:
                     for tm in sorted(t_dir.glob(f"*{base_stem}*.py")):
-                        t_rel = tm.relative_to(repo_root).as_posix()
+                        try:
+                            tm_res = tm.resolve()
+                            if not tm_res.is_relative_to(resolved_root) or not tm_res.is_file():
+                                continue
+                            t_rel = tm_res.relative_to(resolved_root).as_posix()
+                        except (ValueError, OSError):
+                            continue
                         if t_rel not in tutorial_tests:
                             tutorial_tests.append(t_rel)
                         if len(tutorial_assertions) < 8:
                             try:
-                                t_tree = _cached_ast.parse(tm.read_text(encoding="utf-8", errors="replace"), filename=t_rel)
+                                t_tree = _cached_ast.parse(tm_res.read_text(encoding="utf-8", errors="replace"), filename=t_rel)
                                 for tnode in _cached_ast.walk(t_tree):
-                                    if isinstance(tnode, ast.Assert) and hasattr(ast, "unparse") and len(tutorial_assertions) < 8:
-                                        a_txt = " ".join(ast.unparse(tnode).split())
-                                        if len(a_txt) <= 180:
+                                    if isinstance(tnode, ast.Assert) and len(tutorial_assertions) < 8:
+                                        a_txt = _safe_unparse(tnode)
+                                        if a_txt is not None and len(a_txt) <= 180:
                                             entry_a = f"{t_rel}:{getattr(tnode, 'lineno', '?')}: {a_txt}"
                                             if entry_a not in tutorial_assertions:
                                                 tutorial_assertions.append(entry_a)
                             except Exception:
                                 pass
             # Reverse link `docs_src/**/<file>.py` -> English `docs/en/**/*.md` include directives (`BUG-SW-156`, `fastapi_14487`)
-            en_docs_root = repo_root / "docs" / "en"
-            if en_docs_root.is_dir() and len(linked_en_docs) < 6:
+            en_docs_root = resolved_root / "docs" / "en"
+            try:
+                en_docs_ok = en_docs_root.is_dir() and en_docs_root.resolve().is_relative_to(resolved_root)
+            except OSError:
+                en_docs_ok = False
+            if en_docs_ok and len(linked_en_docs) < 6:
                 for md_f in sorted(en_docs_root.rglob("*.md")):
                     try:
-                        md_txt = md_f.read_text(encoding="utf-8", errors="replace")
-                    except OSError:
+                        md_res = md_f.resolve()
+                        if not md_res.is_relative_to(resolved_root) or not md_res.is_file():
+                            continue
+                        md_rel = md_res.relative_to(resolved_root).as_posix()
+                        md_txt = md_res.read_text(encoding="utf-8", errors="replace")
+                    except (ValueError, OSError):
                         continue
                     if rel not in md_txt:
                         continue
-                    md_rel = md_f.relative_to(repo_root).as_posix()
                     for md_lno, md_ln in enumerate(md_txt.splitlines(), 1):
                         if rel in md_ln:
                             entry_md = f"{md_rel}:{md_lno}: {md_ln.strip()[:140]}"
                             if entry_md not in linked_en_docs and len(linked_en_docs) < 6:
                                 linked_en_docs.append(entry_md)
-            sibs = _find_unedited_sibling_variants(repo_root, [rel])
+            sibs = _find_unedited_sibling_variants(resolved_root, [rel])
             if sibs or tutorial_tests:
                 _add_guard(
                     f"Tutorial family in {rel}: satisfy linked_tutorial_test_assertions verbatim, and update all sibling variants {sibs[:6]} in 1 atomic python3 -c loop to save tool calls."
@@ -324,7 +371,7 @@ def extract_jit_ast_playbook(
 
         # 2. Exact AST Docstring Forbidden Spans & `Annotated[..., Doc("""...""")]` detection (consolidated once at end per `BUG-SW-139`)
         doc_ranges = [(int(r[0]), int(r[1]), int(r[2])) for r in summary.get("doc_ranges", ())]
-        mids = target_mids.get(rel) or []
+        mids = target_mids.get(raw_rel) or target_mids.get(rel) or []
         if summary.get("has_fastapi_doc"):
             has_any_fastapi_doc = True
             has_any_docstrings = True
@@ -393,10 +440,6 @@ def extract_jit_ast_playbook(
             _add_guard(
                 f"{rel} has pre-existing undefined symbol(s) via symtable (potential runtime NameError): {pre_summary}."
             )
-            first_pre_lno = int(sorted_pre[0][2])
-            if (rel, first_pre_lno) not in silent_sub_targets:
-                silent_sub_targets.append((rel, first_pre_lno))
-                silent_sub_notes.append(f"{rel} -> {pre_summary}")
         # 3b. Dynamic plugin/module swallow scanner (`BUG-SW-108` + `BUG-SW-218`): if `rel` swallows broad `Exception` and lives next to a `modules/`/`plugins/`/`handlers/` subpackage, scan priority sibling modules first even in >240-file packages (`PyBot` 637K lines)!
         rel_parts_jit = Path(rel).parts
         if summary.get("has_broad_except") and len(rel_parts_jit) >= 2:
@@ -437,44 +480,69 @@ def extract_jit_ast_playbook(
             cand_records.sort(key=lambda rec: (rec[0], rec[1]))
             cand_records = cand_records[:120]
             fp_hasher = hashlib.blake2b(digest_size=16)
-            for _prio, m_rel, _target_str, m_ns, sz in cand_records:
-                fp_hasher.update(f"{m_rel}:{m_ns}:{sz}\n".encode())
-            plug_key = f"plug:v4:{workspace_hash(resolved_root)}:{safe_pkg}:{fp_hasher.hexdigest()}"
-            cached_plugs: list[tuple[str, str, int]] | None = _PLUG_SCAN_CACHE.get(plug_key)
+            cand_raw_bytes: dict[str, bytes] = {}
+            for _prio, m_rel, target_str, m_ns, sz in cand_records:
+                try:
+                    with open(target_str, "rb") as fh_b:
+                        m_raw = fh_b.read()
+                except OSError:
+                    continue
+                cand_raw_bytes[m_rel] = m_raw
+                c_dig = hashlib.blake2b(m_raw, digest_size=8).digest()
+                fp_hasher.update(os.fsencode(m_rel))
+                fp_hasher.update(b"\x00")
+                fp_hasher.update(c_dig)
+                fp_hasher.update(f":{m_ns}:{sz}\n".encode("ascii"))
+            plug_key = (
+                f"plug:v4:py{_PY_VER}:s{_PLUG_SCHEMA_V}:{workspace_hash(resolved_root)}:{safe_pkg}:{fp_hasher.hexdigest()}"
+            )
+            cached_plugs: list[tuple[str, list[tuple[str, str, int]], int]] | None = _PLUG_SCAN_CACHE.get(plug_key)
             if cached_plugs is not None:
                 _PLUG_SCAN_CACHE.move_to_end(plug_key)
             else:
                 disk_hit = _repo_jit_cache_get(plug_key)
                 if isinstance(disk_hit, list):
-                    cached_plugs = [
-                        (str(x[0]), str(x[1]), int(x[2]))
-                        for x in disk_hit
-                        if isinstance(x, list) and len(x) == 3
-                    ]
+                    parsed_plugs: list[tuple[str, list[tuple[str, str, int]], int]] = []
+                    for x in disk_hit:
+                        if isinstance(x, list) and len(x) == 3 and isinstance(x[1], list):
+                            raw_u = [
+                                (str(u[0]), str(u[1]), int(u[2]))
+                                for u in x[1]
+                                if isinstance(u, list) and len(u) == 3
+                            ]
+                            parsed_plugs.append((str(x[0]), raw_u, int(x[2])))
+                    cached_plugs = parsed_plugs
                     _lru_put(_PLUG_SCAN_CACHE, plug_key, cached_plugs, max_size=_PLUG_SCAN_CACHE_MAX)
             if cached_plugs is None:
                 cached_plugs = []
-                for _prio, m_rel, target_str, _m_ns, _sz in cand_records:
+                for _prio, m_rel, _target_str, _m_ns, _sz in cand_records:
                     if len(cached_plugs) >= 4:
                         break
-                    try:
-                        with open(target_str, encoding="utf-8", errors="replace") as fh:
-                            m_src = fh.read()
-                    except OSError:
+                    m_raw_opt = cand_raw_bytes.get(m_rel)
+                    if m_raw_opt is None:
                         continue
+                    m_src = m_raw_opt.decode("utf-8", errors="replace")
                     m_undef = _unresolved_globals_with_scope_lines(m_src, m_rel)
                     if 1 <= len(m_undef) <= 4:
                         sorted_u = sorted(m_undef.items(), key=lambda kv: kv[1][1])[:3]
                         first_lno_u = int(sorted_u[0][1][1])
-                        m_items = [
-                            f"{nm}@L{lno}" + (f"(in {sc})" if sc and sc != "top" else "") + _resolve_undefined_import_hint(repo_root, nm)
-                            for nm, (sc, lno) in sorted_u
-                        ]
-                        cached_plugs.append((m_rel, "; ".join(m_items), first_lno_u))
+                        raw_u_list = [(nm, sc, int(lno)) for nm, (sc, lno) in sorted_u]
+                        cached_plugs.append((m_rel, raw_u_list, first_lno_u))
                 _lru_put(_PLUG_SCAN_CACHE, plug_key, cached_plugs, max_size=_PLUG_SCAN_CACHE_MAX)
-                _repo_jit_cache_put(plug_key, "plug_scan", [[a, b, int(c)] for a, b, c in cached_plugs])
-            for m_rel, m_summary, m_first_lno in cached_plugs:
-                if m_rel not in clean_rels[:6]:
+                _repo_jit_cache_put(
+                    plug_key,
+                    "plug_scan",
+                    [[a, [[nm, sc, int(lno)] for nm, sc, lno in b], int(c)] for a, b, c in cached_plugs],
+                )
+            for m_rel, raw_u_list, m_first_lno in cached_plugs:
+                m_items = [
+                    f"{nm}@L{lno}"
+                    + (f"(in {sc})" if sc and sc != "top" else "")
+                    + _resolve_undefined_import_hint(repo_root, nm)
+                    for nm, sc, lno in raw_u_list
+                ]
+                m_summary = "; ".join(m_items)
+                if m_rel not in canonical_clean_rels:
                     plug_msg = (
                         f"Plugin module {m_rel} (dispatched behind broad except) has pre-existing undefined symbol(s) via symtable (silent runtime NameError!): {m_summary}."
                     )
