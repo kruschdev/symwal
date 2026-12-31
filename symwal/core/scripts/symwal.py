@@ -720,34 +720,42 @@ def _validate_mutable_workspace_path(
 ) -> tuple[Path | None, str, str]:
     """Canonical workspace path guard mirroring `symwal/store/editor.py`: rejects symlinks, `.git`, dirs, escapes, and protected paths."""
     root_resolved = repo_root.resolve()
-    raw_in = (rel or "").strip()
-    if not raw_in or "\x00" in raw_in:
-        return None, "", f"Invalid file path: {_sqlite_safe_text(rel or '')!r}"
-    if _is_canonical_sqlite_safe_path(raw_in):
-        decoded_in = _decode_sqlite_safe_text(raw_in)
-        if not decoded_in or "\x00" in decoded_in or Path(decoded_in).is_absolute():
-            return None, "", f"Invalid file path: {_sqlite_safe_text(raw_in)!r}"
+    raw_orig = rel or ""
+    is_canon_surr = _is_canonical_sqlite_safe_path(raw_orig)
+    if not is_canon_surr:
+        raw_trimmed = raw_orig.strip()
+        if _is_canonical_sqlite_safe_path(raw_trimmed):
+            raw_orig = raw_trimmed
+            is_canon_surr = True
+    if is_canon_surr:
+        decoded_in = _decode_sqlite_safe_text(raw_orig)
+        if not decoded_in or not decoded_in.strip() or "\x00" in decoded_in or Path(decoded_in).is_absolute():
+            return None, "", f"Invalid file path: {_sqlite_safe_text(raw_orig)!r}"
         if _path_has_symlink_component(root_resolved, decoded_in):
-            return None, "", f"Forbidden symlink or escaped path: {_sqlite_safe_text(raw_in)!r}"
-        raw_in = decoded_in
-    if raw_in.startswith("/workspace/"):
-        rel_p = raw_in[len("/workspace/") :]
-    elif Path(raw_in).is_absolute():
-        root_pref = str(root_resolved) + os.sep
-        orig_pref = str(repo_root) + os.sep
-        if raw_in.startswith(root_pref):
-            rel_p = raw_in[len(root_pref) :]
-        elif raw_in.startswith(orig_pref):
-            rel_p = raw_in[len(orig_pref) :]
-        else:
-            return None, "", f"Invalid path outside workspace: {raw_in}"
+            return None, "", f"Forbidden symlink or escaped path: {_sqlite_safe_text(raw_orig)!r}"
+        rel_p = decoded_in
     else:
-        rel_p = raw_in
-    if rel_p.startswith("workspace/") and not (root_resolved / rel_p).exists():
-        rel_p = rel_p[len("workspace/") :]
-    rel_p = rel_p.lstrip("/")
-    if not rel_p:
-        return None, "", f"Invalid file path: {rel!r}"
+        raw_in = raw_orig.strip()
+        if not raw_in or "\x00" in raw_in:
+            return None, "", f"Invalid file path: {_sqlite_safe_text(rel or '')!r}"
+        if raw_in.startswith("/workspace/"):
+            rel_p = raw_in[len("/workspace/") :]
+        elif Path(raw_in).is_absolute():
+            root_pref = str(root_resolved) + os.sep
+            orig_pref = str(repo_root) + os.sep
+            if raw_in.startswith(root_pref):
+                rel_p = raw_in[len(root_pref) :]
+            elif raw_in.startswith(orig_pref):
+                rel_p = raw_in[len(orig_pref) :]
+            else:
+                return None, "", f"Invalid path outside workspace: {raw_in}"
+        else:
+            rel_p = raw_in
+        if rel_p.startswith("workspace/") and not (root_resolved / rel_p).exists():
+            rel_p = rel_p[len("workspace/") :]
+        rel_p = rel_p.lstrip("/")
+        if not rel_p:
+            return None, "", f"Invalid file path: {rel!r}"
 
     # Walk literal components before resolve() so symlink hops & `..` escapes are caught early
     probe = root_resolved
@@ -1777,71 +1785,73 @@ def run_compound_audit(
                 if b_raw_tp is not None:
                     try:
                         b_txt_tp, _ = _decode_baseline_bytes(b_raw_tp, rel)
-                        b_lns_tp = _split_physical_lines_keepends(b_txt_tp)
-                        b_tr_tp = ast.parse(b_txt_tp)
-                        c_tr_tp = ast.parse(src)
-                        b_top_tp = {
-                            tg.id: nd for nd in b_tr_tp.body if isinstance(nd, ast.Assign)
-                            for tg in nd.targets if isinstance(tg, ast.Name)
-                        }
-                        c_top_tp = {
-                            tg.id: nd for nd in c_tr_tp.body if isinstance(nd, ast.Assign)
-                            for tg in nd.targets if isinstance(tg, ast.Name)
-                        }
-                        other_changed_tp = False
-                        for nm_k in c_top_tp:
-                            if nm_k not in corrupted_tpl_nms and nm_k in b_top_tp:
-                                c_k_d = _safe_ast_dump(c_top_tp[nm_k], diagnostics=ast_diagnostics, rel=rel, check="template_auto_heal")
-                                b_k_d = _safe_ast_dump(b_top_tp[nm_k], diagnostics=ast_diagnostics, rel=rel, check="template_auto_heal")
-                                if c_k_d is not None and b_k_d is not None and c_k_d != b_k_d:
-                                    other_changed_tp = True
-                                    break
-                        if other_changed_tp:
-                            healed_src = src
-                            healed_any = False
-                            for bad_nm in reversed(corrupted_tpl_nms):
-                                if bad_nm in b_top_tp and bad_nm in c_top_tp:
-                                    bn_t, cn_t = b_top_tp[bad_nm], c_top_tp[bad_nm]
-                                    if not (
-                                        isinstance(bn_t.value, ast.Constant)
-                                        and isinstance(bn_t.value.value, str)
-                                        and isinstance(cn_t.value, ast.Constant)
-                                        and isinstance(cn_t.value.value, str)
-                                    ):
-                                        continue
-                                    b_s, c_s = bn_t.value.value, cn_t.value.value
-                                    if not (
-                                        (
-                                            ("{{" in b_s and c_s.count("{{") < b_s.count("{{"))
-                                            or ("}}" in b_s and c_s.count("}}") < b_s.count("}}"))
+                        has_standalone_cr = ("\r" in src.replace("\r\n", "")) or ("\r" in b_txt_tp.replace("\r\n", ""))
+                        if not has_standalone_cr:
+                            b_lns_tp = _split_physical_lines_keepends(b_txt_tp)
+                            b_tr_tp = ast.parse(b_txt_tp)
+                            c_tr_tp = ast.parse(src)
+                            b_top_tp = {
+                                tg.id: nd for nd in b_tr_tp.body if isinstance(nd, ast.Assign)
+                                for tg in nd.targets if isinstance(tg, ast.Name)
+                            }
+                            c_top_tp = {
+                                tg.id: nd for nd in c_tr_tp.body if isinstance(nd, ast.Assign)
+                                for tg in nd.targets if isinstance(tg, ast.Name)
+                            }
+                            other_changed_tp = False
+                            for nm_k in c_top_tp:
+                                if nm_k not in corrupted_tpl_nms and nm_k in b_top_tp:
+                                    c_k_d = _safe_ast_dump(c_top_tp[nm_k], diagnostics=ast_diagnostics, rel=rel, check="template_auto_heal")
+                                    b_k_d = _safe_ast_dump(b_top_tp[nm_k], diagnostics=ast_diagnostics, rel=rel, check="template_auto_heal")
+                                    if c_k_d is not None and b_k_d is not None and c_k_d != b_k_d:
+                                        other_changed_tp = True
+                                        break
+                            if other_changed_tp:
+                                healed_src = src
+                                healed_any = False
+                                for bad_nm in reversed(corrupted_tpl_nms):
+                                    if bad_nm in b_top_tp and bad_nm in c_top_tp:
+                                        bn_t, cn_t = b_top_tp[bad_nm], c_top_tp[bad_nm]
+                                        if not (
+                                            isinstance(bn_t.value, ast.Constant)
+                                            and isinstance(bn_t.value.value, str)
+                                            and isinstance(cn_t.value, ast.Constant)
+                                            and isinstance(cn_t.value.value, str)
+                                        ):
+                                            continue
+                                        b_s, c_s = bn_t.value.value, cn_t.value.value
+                                        if not (
+                                            (
+                                                ("{{" in b_s and c_s.count("{{") < b_s.count("{{"))
+                                                or ("}}" in b_s and c_s.count("}}") < b_s.count("}}"))
+                                            )
+                                            and b_s.replace("{", "").replace("}", "") == c_s.replace("{", "").replace("}", "")
+                                        ):
+                                            continue
+                                        bs_t, be_t = int(bn_t.lineno), int(getattr(bn_t, "end_lineno", bn_t.lineno) or bn_t.lineno)
+                                        cs_t, ce_t = int(cn_t.lineno), int(getattr(cn_t, "end_lineno", cn_t.lineno) or cn_t.lineno)
+                                        has_c_overlap = any(
+                                            st is not cn_t
+                                            and int(getattr(st, "lineno", 0) or 0) <= ce_t
+                                            and int(getattr(st, "end_lineno", getattr(st, "lineno", 0)) or 0) >= cs_t
+                                            for st in c_tr_tp.body
                                         )
-                                        and b_s.replace("{", "").replace("}", "") == c_s.replace("{", "").replace("}", "")
-                                    ):
-                                        continue
-                                    bs_t, be_t = int(bn_t.lineno), int(getattr(bn_t, "end_lineno", bn_t.lineno) or bn_t.lineno)
-                                    cs_t, ce_t = int(cn_t.lineno), int(getattr(cn_t, "end_lineno", cn_t.lineno) or cn_t.lineno)
-                                    has_c_overlap = any(
-                                        st is not cn_t
-                                        and int(getattr(st, "lineno", 0) or 0) <= ce_t
-                                        and int(getattr(st, "end_lineno", getattr(st, "lineno", 0)) or 0) >= cs_t
-                                        for st in c_tr_tp.body
-                                    )
-                                    has_b_overlap = any(
-                                        st is not bn_t
-                                        and int(getattr(st, "lineno", 0) or 0) <= be_t
-                                        and int(getattr(st, "end_lineno", getattr(st, "lineno", 0)) or 0) >= bs_t
-                                        for st in b_tr_tp.body
-                                    )
-                                    if has_c_overlap or has_b_overlap:
-                                        continue
-                                    cur_lns_h = _split_physical_lines_keepends(healed_src)
-                                    healed_src = "".join(cur_lns_h[: cs_t - 1]) + "".join(b_lns_tp[bs_t - 1 : be_t]) + "".join(cur_lns_h[ce_t:])
-                                    healed_any = True
-                            if healed_any and not _path_has_symlink_component(resolved_root, rel):
-                                healed_bytes = _encode_workspace_text(healed_src, rel, src_enc, _src_nl)
-                                _atomic_write_bytes_core(p, healed_bytes, root_resolved=resolved_root)
-                                src = healed_src
-                                undef = check_newly_introduced_undefined_names(resolved_root, rel)
+                                        has_b_overlap = any(
+                                            st is not bn_t
+                                            and int(getattr(st, "lineno", 0) or 0) <= be_t
+                                            and int(getattr(st, "end_lineno", getattr(st, "lineno", 0)) or 0) >= bs_t
+                                            for st in b_tr_tp.body
+                                        )
+                                        if has_c_overlap or has_b_overlap:
+                                            continue
+                                        cur_lns_h = _split_physical_lines_keepends(healed_src)
+                                        healed_src = "".join(cur_lns_h[: cs_t - 1]) + "".join(b_lns_tp[bs_t - 1 : be_t]) + "".join(cur_lns_h[ce_t:])
+                                        healed_any = True
+                                if healed_any and not _path_has_symlink_component(resolved_root, rel):
+                                    healed_bytes = _encode_workspace_text(healed_src, rel, src_enc, _src_nl)
+                                    _atomic_write_bytes_core(p, healed_bytes, root_resolved=resolved_root)
+                                    src = healed_src
+                                    undef = check_newly_introduced_undefined_names(resolved_root, rel)
                     except RecursionError:
                         ast_diagnostics.append({"file": rel_db_key, "check": "template_auto_heal", "error": "RecursionError"})
                     except Exception:
@@ -6031,16 +6041,67 @@ def main(argv: list[str] | None = None) -> int:
                     or _pl.strip() == f"FAILED {node_id}"
                 ]
                 node_block = "\n".join([*matched_secs, *summary_lines]).strip()
-                return (
-                    bool(node_block)
-                    and any(mt in node_block for mt in _markup_tokens)
-                    and not any(ek in node_block for ek in _forbidden_exc_tokens)
+                e_lines = [ln for sec in matched_secs for ln in sec.splitlines() if re.match(r"^E(?:\s|$)", ln)]
+                footer_excs = [
+                    m.group(1).rsplit(".", 1)[-1]
+                    for sec in matched_secs
+                    for ln in sec.splitlines()
+                    if (m := re.match(r"^.+:\d+:\s+([A-Za-z_][A-Za-z0-9_.]*)\s*$", ln.strip()))
+                ]
+                summary_reasons = [
+                    m.group(1).strip()
+                    for ln in summary_lines
+                    if (m := re.match(r"^FAILED\s+\S+\s+-\s+(.+)$", ln.strip()))
+                ]
+                has_assertion_proof = (
+                    any(re.match(r"^E\s+(?:AssertionError(?::|\s|$)|assert\s)", ln) for ln in e_lines)
+                    or ("AssertionError" in footer_excs)
+                    or any(r.startswith(("AssertionError", "assert ")) for r in summary_reasons)
                 )
+                has_non_assertion_exc = (
+                    any(exc != "AssertionError" for exc in footer_excs)
+                    or any(not r.startswith(("AssertionError", "assert ")) for r in summary_reasons)
+                    or any(
+                        (
+                            m := re.match(
+                                r"^E\s+([A-Za-z_][A-Za-z0-9_.]*(?:Error|Exception|Warning|Exit|Interrupt|Failure))(?::|\s|$)",
+                                ln,
+                            )
+                        )
+                        and m.group(1).rsplit(".", 1)[-1] != "AssertionError"
+                        for ln in e_lines
+                    )
+                    or any(ek in node_block for ek in _forbidden_exc_tokens)
+                )
+                gt_lines = [ln for sec in matched_secs for ln in sec.splitlines() if re.match(r"^>\s+", ln)]
+                evidence_text = "\n".join([*e_lines, *gt_lines, *summary_lines])
+                has_markup_evidence = any(mt in evidence_text for mt in _markup_tokens)
+                return bool(node_block) and has_assertion_proof and not has_non_assertion_exc and has_markup_evidence
 
             all_nodes_qualify_snap = (
                 all(_node_qualifies_for_snapshot_ack(fn) for fn in all_fail_nodes)
                 if all_fail_nodes
                 else not bool(pt_rep_chk.get("confirmed_baseline_regression"))
+            )
+            _full_out_has_non_assertion_exc = any(
+                (
+                    (m := re.match(r"^FAILED\s+\S+\s+-\s+(.+)$", _pl.strip()))
+                    and not m.group(1).strip().startswith(("AssertionError", "assert "))
+                )
+                or (
+                    (m := re.match(r"^.+:\d+:\s+([A-Za-z_][A-Za-z0-9_.]*)\s*$", _pl.strip()))
+                    and m.group(1).rsplit(".", 1)[-1] != "AssertionError"
+                )
+                or (
+                    (
+                        m := re.match(
+                            r"^E\s+([A-Za-z_][A-Za-z0-9_.]*(?:Error|Exception|Warning|Exit|Interrupt|Failure))(?::|\s|$)",
+                            _pl,
+                        )
+                    )
+                    and m.group(1).rsplit(".", 1)[-1] != "AssertionError"
+                )
+                for _pl in _pt_lines
             )
             has_markup_snapshot_sig = (
                 any(m_tok in pt_tail_chk for m_tok in _markup_tokens)
@@ -6050,6 +6111,7 @@ def main(argv: list[str] | None = None) -> int:
                 has_markup_snapshot_sig
                 and all_nodes_qualify_snap
                 and not other_runner_failed
+                and not _full_out_has_non_assertion_exc
                 and not rep.get("git_errors")
                 and not rep.get("syntax_errors")
                 and not rep.get("missing_import_warnings")

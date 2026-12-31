@@ -2520,3 +2520,178 @@ def test_r05_l4_3_canonical_surr_prefix_resolution_and_response_serialization(
     r_miss = json.loads(capsys.readouterr().out)
     assert r_miss["ok"] is False, r_miss
     assert (ws / "__symwal_surr__" / "pkg" / "missing_%FF.txt").read_text(encoding="utf-8") == "literal_only\n"
+
+
+# =============================================================================
+# R06 Lens 4 Regression Tests (L4-1 through L4-3)
+# =============================================================================
+
+
+def test_r06_l4_1_canonical_surr_workspace_no_redirect_and_trailing_space_preserved(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """L4-1: Canonical `__symwal_surr__/` paths never strip `workspace/` or trailing spaces."""
+    hl = _load_symwal()
+    ws = _setup_workspace(
+        tmp_path,
+        monkeypatch,
+        "repo_r06_l4_1",
+        {"pkg/__init__.py": ""},
+    )
+    pkg_a_txt = ws / "pkg" / os.fsdecode(b"a_\xff.txt")
+    pkg_a_bare = ws / "pkg" / os.fsdecode(b"a_\xff")
+    pkg_a_space = ws / "pkg" / os.fsdecode(b"a_\xff ")
+    try:
+        pkg_a_txt.write_bytes(b"real_pkg_txt\n")
+        pkg_a_bare.write_bytes(b"bare_target\n")
+        pkg_a_space.write_bytes(b"trailing_space_target\n")
+    except OSError:
+        pytest.skip("Filesystem does not permit non-UTF-8 filenames")
+    subprocess.run(["git", "add", "-A"], cwd=ws, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "add non-utf8 files"], cwd=ws, check=True)
+    subprocess.run(["git", "tag", "-f", "_swegemma_baseline"], cwd=ws, check=True)
+
+    # 1. `__symwal_surr__/workspace/pkg/a_%FF.txt` MUST NOT redirect to `pkg/a_\xff.txt`
+    hl.main(["--", "edit_file", "__symwal_surr__/workspace/pkg/a_%FF.txt", "real_pkg_txt", "hijacked"])
+    r_edit_ws = json.loads(capsys.readouterr().out)
+    assert r_edit_ws["ok"] is False, r_edit_ws
+    assert pkg_a_txt.read_bytes() == b"real_pkg_txt\n"
+
+    hl.main(["--", "replace_span", "__symwal_surr__/workspace/pkg/a_%FF.txt:1-1", "hijacked"])
+    r_sp_ws = json.loads(capsys.readouterr().out)
+    assert r_sp_ws["ok"] is False, r_sp_ws
+    assert pkg_a_txt.read_bytes() == b"real_pkg_txt\n"
+
+    hl.main(["--", "write_file", "__symwal_surr__/workspace/pkg/a_%FF.txt", "ws_scoped\n"])
+    r_wf_ws = json.loads(capsys.readouterr().out)
+    assert r_wf_ws["ok"] is True, r_wf_ws
+    assert r_wf_ws["filepath"] == "__symwal_surr__/workspace/pkg/a_%FF.txt"
+    assert pkg_a_txt.read_bytes() == b"real_pkg_txt\n"
+    assert (ws / "workspace" / "pkg" / os.fsdecode(b"a_\xff.txt")).read_bytes() == b"ws_scoped\n"
+
+    # 2. Canonical trailing-space key `__symwal_surr__/pkg/a_%FF ` edits exact trailing-space file, never `pkg/a_\xff`
+    trail_key = "__symwal_surr__/pkg/a_%FF "
+    hl.main(["--", "edit_file", trail_key, "trailing_space_target", "edited_space_1"])
+    r_ts1 = json.loads(capsys.readouterr().out)
+    assert r_ts1["ok"] is True, r_ts1
+    assert r_ts1["filepath"] == trail_key
+    assert pkg_a_space.read_bytes() == b"edited_space_1\n"
+    assert pkg_a_bare.read_bytes() == b"bare_target\n"
+
+    hl.main(["--", "replace_span", f"{trail_key}:1-1", "edited_space_2"])
+    r_ts2 = json.loads(capsys.readouterr().out)
+    assert r_ts2["ok"] is True, r_ts2
+    assert r_ts2["filepath"] == trail_key
+    assert pkg_a_space.read_bytes() == b"edited_space_2\n"
+    assert pkg_a_bare.read_bytes() == b"bare_target\n"
+
+    hl.main(["--", "write_file", trail_key, "edited_space_3\n"])
+    r_ts3 = json.loads(capsys.readouterr().out)
+    assert r_ts3["ok"] is True, r_ts3
+    assert r_ts3["filepath"] == trail_key
+    assert pkg_a_space.read_bytes() == b"edited_space_3\n"
+    assert pkg_a_bare.read_bytes() == b"bare_target\n"
+
+
+def test_r06_l4_2_template_auto_heal_skips_standalone_cr_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """L4-2: BUG-SW-223 template auto-heal must skip files with standalone CR so sibling edits are never clobbered."""
+    hl = _load_symwal()
+    base_bytes = b'SVG_FMT = "body {{ color: red; }} {title}"\rOTHER = 1\n'
+    edited_bytes = b'SVG_FMT = "body { color: red; } {title}"\rOTHER = 2\n'
+    ws = _setup_workspace(
+        tmp_path,
+        monkeypatch,
+        "repo_r06_l4_2",
+        {
+            "pkg/__init__.py": "",
+            "pkg/cr_tpl.py": base_bytes,
+        },
+    )
+    (ws / "pkg" / "cr_tpl.py").write_bytes(edited_bytes)
+
+    conn, _ = hl.open_db(ws)
+    with contextlib.closing(conn):
+        rep = hl.run_compound_audit(conn, ws)
+
+    assert (ws / "pkg" / "cr_tpl.py").read_bytes() == edited_bytes
+    assert rep["ok"] is False, rep
+    warns = rep["missing_import_warnings"].get("pkg/cr_tpl.py", [])
+    assert any("unescaped '{' or '}' braces" in w for w in warns), rep
+
+
+def test_r06_l4_3_ack_snapshot_rejects_passing_html_context_and_unlisted_exceptions(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """L4-3: `--ack-snapshot` requires markup on failure-evidence lines, positive AssertionError proof, and zero non-AssertionError exceptions."""
+    hl = _load_symwal()
+
+    # (a) Passing `assert HTML == "<html>..."` above failing `assert VAL == 1` with `VAL = 99`
+    #     must stay ok=False and MUST NOT advertise `--ack-snapshot`!
+    ws_ctx = _setup_workspace(
+        tmp_path,
+        monkeypatch,
+        "repo_r06_l4_3_ctx",
+        {
+            "pkg/__init__.py": "",
+            "pkg/view.py": 'HTML = "<html><body>ok</body></html>"\nVAL = 1\n',
+            "tests/test_view.py": (
+                "from pkg.view import HTML, VAL\n"
+                "def test_view():\n"
+                '    assert HTML == "<html><body>ok</body></html>"\n'
+                "    assert VAL == 1\n"
+            ),
+        },
+    )
+    (ws_ctx / "pkg" / "view.py").write_text('HTML = "<html><body>ok</body></html>"\nVAL = 99\n', encoding="utf-8")
+
+    hl.main(["--", "audit", "tests/test_view.py"])
+    ctx_no_ack = json.loads(capsys.readouterr().out)
+    assert ctx_no_ack["ok"] is False, ctx_no_ack
+    assert "--ack-snapshot" not in json.dumps(ctx_no_ack), ctx_no_ack
+
+    hl.main(["--", "audit", "tests/test_view.py", "--ack-snapshot"])
+    ctx_ack = json.loads(capsys.readouterr().out)
+    assert ctx_ack["ok"] is False, ctx_ack
+    assert ctx_ack["verdict"] != "READY_TO_SUBMIT", ctx_ack
+    assert not ctx_ack.get("pytest_result", {}).get("acknowledged_pre_pr_snapshot_drift"), ctx_ack
+    assert "--ack-snapshot" not in json.dumps(ctx_ack), ctx_ack
+
+    # (b) `FileNotFoundError` raised inside `assert Path("missing").read_text() == "<html></html>"` stays ok=False
+    ws_fnf = _setup_workspace(
+        tmp_path,
+        monkeypatch,
+        "repo_r06_l4_3_fnf",
+        {
+            "pkg/__init__.py": "",
+            "pkg/loader.py": 'TARGET = "present.html"\n',
+            "present.html": "<html></html>",
+            "tests/test_loader.py": (
+                "from pathlib import Path\n"
+                "from pkg.loader import TARGET\n"
+                "def test_load():\n"
+                '    assert Path(TARGET).read_text() == "<html></html>"\n'
+            ),
+        },
+    )
+    (ws_fnf / "pkg" / "loader.py").write_text('TARGET = "missing"\n', encoding="utf-8")
+
+    hl.main(["--", "audit", "tests/test_loader.py", "--ack-snapshot"])
+    fnf_ack = json.loads(capsys.readouterr().out)
+    assert fnf_ack["ok"] is False, fnf_ack
+    assert fnf_ack["verdict"] != "READY_TO_SUBMIT", fnf_ack
+    assert not fnf_ack.get("pytest_result", {}).get("acknowledged_pre_pr_snapshot_drift"), fnf_ack
+    assert "--ack-snapshot" not in json.dumps(fnf_ack), fnf_ack
+
+    # (c) Genuine HTML assertion failure still unlocks `READY_TO_SUBMIT` on `--ack-snapshot`
+    monkeypatch.chdir(ws_ctx)
+    tmp_ctx = tmp_path / "tmp_repo_r06_l4_3_ctx"
+    monkeypatch.setenv("TMPDIR", str(tmp_ctx))
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_ctx))
+    (ws_ctx / "pkg" / "view.py").write_text('HTML = "<html><body>updated</body></html>"\nVAL = 1\n', encoding="utf-8")
+    hl.main(["--", "audit", "tests/test_view.py", "--ack-snapshot"])
+    good_ack = json.loads(capsys.readouterr().out)
+    assert good_ack["ok"] is True, good_ack
+    assert good_ack["verdict"] == "READY_TO_SUBMIT", good_ack
+    assert good_ack.get("pytest_result", {}).get("acknowledged_pre_pr_snapshot_drift") is True, good_ack
