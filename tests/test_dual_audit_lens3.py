@@ -2,12 +2,20 @@
 
 from __future__ import annotations
 
+import ast
 import os
 import stat
 import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
+from symwal.audit import (
+    _did_pytest_pass_at_baseline_detailed,
+    _extract_pytest_fail_node_id,
+    _find_baseline_regression_nodes_detailed,
+)
 from symwal.audit import baseline as baseline_mod
 from symwal.audit import class_checks as class_checks_mod
 from symwal.audit import contracts as contracts_mod
@@ -400,11 +408,12 @@ def test_baseline_node_parsing_parametrized_spaces_parent_child_and_skipped(tmp_
 
 
 def test_recursion_error_and_surrogate_posix_filenames(tmp_path: Path, monkeypatch) -> None:
-    deep_expr = "(" * 400 + "1" + ")" * 400
+    deep_expr = " + ".join(["1"] * 400)
     deep_add = " + ".join(["1"] * 450)
     deep_src = f"def f(x):\n    y = {deep_add}\n    raise ValueError({deep_expr})\n"
+    assert ast.parse(deep_src, filename="deep.py") is not None
 
-    # Force low recursion limit temporarily or construct deep BinOp AST
+    # Force RecursionError inside ast.unparse cleanly on valid parseable deep binary-op AST
     ws = tmp_path / "repo_f4"
     (ws / "pkg").mkdir(parents=True)
     surr_name = os.fsdecode(b"mod_\xff.py")
@@ -414,12 +423,20 @@ def test_recursion_error_and_surrogate_posix_filenames(tmp_path: Path, monkeypat
     pb = jit_playbook_mod.extract_jit_ast_playbook(ws, [f"pkg/{surr_name}:1-3"])
     assert isinstance(pb, dict)
 
-    # Simulate RecursionError inside ast.unparse / ast.dump / _scan_expr cleanly
+    # Simulate RecursionError inside ast.unparse and assert mock was actually invoked
     orig_unparse = jit_playbook_mod.ast.unparse
-    monkeypatch.setattr(jit_playbook_mod.ast, "unparse", lambda _n: (_ for _ in ()).throw(RecursionError("deep")))
+    unparse_calls = 0
+
+    def _boom_unparse(_node):
+        nonlocal unparse_calls
+        unparse_calls += 1
+        raise RecursionError("deep")
+
+    monkeypatch.setattr(jit_playbook_mod.ast, "unparse", _boom_unparse)
     ast_cache._JIT_FILE_SUMMARY_CACHE.clear()
     pb2 = jit_playbook_mod.extract_jit_ast_playbook(ws, [f"pkg/{surr_name}:1-3"])
     assert isinstance(pb2, dict)
+    assert unparse_calls > 0
     monkeypatch.setattr(jit_playbook_mod.ast, "unparse", orig_unparse)
 
     # Deeply chained binary expression must not crash class_checks, contracts, or baseline noop classifier
@@ -665,10 +682,9 @@ def test_symtable_exports_scope_shadowing_hasattr_dotted_src_and_baseline_snapsh
     (ws / "src" / "mypkg").mkdir(parents=True)
     _init_git_repo(ws)
 
-    # Module export inventory: TypeAlias (3.12+), tuple/starred targets, exclude bare AnnAssign
+    # Module export inventory: tuple/starred targets, exclude bare AnnAssign (unconditional 3.10-3.14), plus PEP 695 TypeAlias (3.12+)
     helper_p = ws / "src" / "mypkg" / "helper.py"
     helper_p.write_text(
-        "type MyAlias = list[int]\n"
         "first, *rest = [1, 2, 3]\n"
         "bare_only: int\n"
         "old_fn = lambda: 1\n",
@@ -676,8 +692,13 @@ def test_symtable_exports_scope_shadowing_hasattr_dotted_src_and_baseline_snapsh
     )
     exports = symtable_checks_mod._module_exported_names(helper_p)
     assert exports is not None
-    assert {"MyAlias", "first", "rest", "old_fn"} <= exports
+    assert {"first", "rest", "old_fn"} <= exports
     assert "bare_only" not in exports
+    if sys.version_info >= (3, 12):
+        alias_p = ws / "src" / "mypkg" / "aliases.py"
+        alias_p.write_text("type MyAlias = list[int]\n", encoding="utf-8")
+        alias_exports = symtable_checks_mod._module_exported_names(alias_p)
+        assert alias_exports is not None and "MyAlias" in alias_exports
 
     # Dotted `import mypkg.helper` under `src/` + lexical shadowing
     consumer_p = ws / "src" / "mypkg" / "consumer.py"
@@ -695,7 +716,7 @@ def test_symtable_exports_scope_shadowing_hasattr_dotted_src_and_baseline_snapsh
     assert symtable_checks_mod._unresolved_local_module_attrs(ws, consumer_p.read_text(encoding="utf-8"), "src/mypkg/consumer.py") == {}
 
     # Remove `old_fn` from `helper.py` AND touch `consumer.py`: baseline snapshot of `helper.py` had `old_fn`, so broken call MUST be caught!
-    helper_p.write_text("type MyAlias = list[int]\nfirst, *rest = [1, 2, 3]\n", encoding="utf-8")
+    helper_p.write_text("first, *rest = [1, 2, 3]\n", encoding="utf-8")
     consumer_p.write_text(consumer_p.read_text(encoding="utf-8") + "\n# touched\n", encoding="utf-8")
     warns = symtable_checks_mod.check_newly_introduced_undefined_names(ws, "src/mypkg/consumer.py")
     assert any("old_fn" in w for w in warns), warns
@@ -876,7 +897,9 @@ def test_class_checks_self_attrs_property_arity_and_doc_calls(tmp_path: Path) ->
 # ---------------------------------------------------------------------------
 
 
-def test_jit_playbook_canonical_rel_containment_content_hash_whitespace_and_dispatcher(tmp_path: Path) -> None:
+def test_jit_playbook_canonical_rel_containment_content_hash_whitespace_and_dispatcher(
+    tmp_path: Path, monkeypatch
+) -> None:
     ws = tmp_path / "myrepo"
     (ws / "pkg" / "modules").mkdir(parents=True)
     (ws / "docs_src" / "demo").mkdir(parents=True)
@@ -909,10 +932,21 @@ def test_jit_playbook_canonical_rel_containment_content_hash_whitespace_and_disp
     pb2 = jit_playbook_mod.extract_jit_ast_playbook(ws, ["pkg/runner.py:1-5"])
     assert "bbb_missing" in str(pb2.get("CRITICAL_SILENT_IMPORT_ROOT_CAUSE", ""))
 
-    # Add repo module `bbb_missing.py` -> on-demand hint resolution surfaces it even on cached plugin scan!
-    (ws / "pkg" / "bbb_missing.py").write_text("pass\n", encoding="utf-8")
+    # Add hint provider OUTSIDE scanned `pkg/` package -> confirms `_PLUG_SCAN_CACHE` HIT while resolving hint on demand!
+    (ws / "shared_hints").mkdir(parents=True)
+    (ws / "shared_hints" / "bbb_missing.py").write_text("pass\n", encoding="utf-8")
+    plug_undef_calls: list[str] = []
+    orig_undef = jit_playbook_mod._unresolved_globals_with_scope_lines
+
+    def _spy_undef(src_arg: str, rel_arg: str, **kw):
+        plug_undef_calls.append(rel_arg)
+        return orig_undef(src_arg, rel_arg, **kw)
+
+    monkeypatch.setattr(jit_playbook_mod, "_unresolved_globals_with_scope_lines", _spy_undef)
     pb3 = jit_playbook_mod.extract_jit_ast_playbook(ws, ["pkg/runner.py:1-5"])
-    assert "from pkg import bbb_missing" in str(pb3.get("CRITICAL_SILENT_IMPORT_ROOT_CAUSE", ""))
+    assert "pkg/modules/plug.py" not in plug_undef_calls, "Expected plugin scan cache hit!"
+    assert "from shared_hints import bbb_missing" in str(pb3.get("CRITICAL_SILENT_IMPORT_ROOT_CAUSE", ""))
+    monkeypatch.setattr(jit_playbook_mod, "_unresolved_globals_with_scope_lines", orig_undef)
 
     # 3. Standalone file WITHOUT broad `except` must NOT emit CRITICAL_SILENT_IMPORT_ROOT_CAUSE
     (ws / "pkg" / "standalone.py").write_text("def solo():\n    return solo_missing()\n", encoding="utf-8")
@@ -997,3 +1031,650 @@ def test_baseline_lib_src_deps_cache_symlink_twin_and_noop_classification(tmp_pa
     # Plain non-runtime dataclass annotation change is STILL detected as no-op
     dc_noop = "from dataclasses import dataclass\n@dataclass\nclass C:\n    x: float = 1\n"
     assert "DataclassAnnotationNoOpWarning" in baseline_mod._classify_runtime_noop_py_edit(dc_b, dc_noop, "dc.py")
+
+
+# ---------------------------------------------------------------------------
+# Dual-Audit R02 Lens 3 Regression Tests
+# ---------------------------------------------------------------------------
+
+
+def test_r02_baseline_atomic_swap_premutation_restore_error_and_git_modes(tmp_path: Path, monkeypatch) -> None:
+    # 1. `_atomic_write_bytes` never truncates existing file on write/replace OSError and cleans up temp file
+    target_f = tmp_path / "atomic_target.py"
+    target_f.write_bytes(b"ORIGINAL_INTACT = True\n")
+    orig_replace = os.replace
+
+    def _boom_replace(src, dst):
+        if Path(dst) == target_f:
+            raise OSError("simulated atomic replace failure")
+        return orig_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", _boom_replace)
+    with pytest.raises(OSError, match="simulated atomic replace failure"):
+        baseline_mod._atomic_write_bytes(target_f, b"TRUNCATED", mode=0o644)
+    assert target_f.read_bytes() == b"ORIGINAL_INTACT = True\n"
+    assert list(tmp_path.glob(".symwal_tmp_*")) == []
+    monkeypatch.setattr(os, "replace", orig_replace)
+
+    # 2. Baseline `120000` symlink + `100755` executable mode materialization & exact worktree restoration
+    ws = tmp_path / "repo_r02_modes"
+    (ws / "pkg").mkdir(parents=True)
+    (ws / "tests").mkdir(parents=True)
+    _init_git_repo(ws)
+
+    (ws / "pkg" / "__init__.py").write_text("", encoding="utf-8")
+    (ws / "pkg" / "real_mod.py").write_text("VALUE = 7\n", encoding="utf-8")
+    (ws / "pkg" / "link_mod.py").symlink_to("real_mod.py")
+    exec_p = ws / "pkg" / "tool_exec.py"
+    exec_p.write_text("#!/usr/bin/env python3\nEXEC_VAL = 1\n", encoding="utf-8")
+    os.chmod(exec_p, 0o755)
+    (ws / "tests" / "test_modes.py").write_text(
+        "import os, stat\n"
+        "from pathlib import Path\n"
+        "from pkg.link_mod import VALUE\n"
+        "from pkg.tool_exec import EXEC_VAL\n\n"
+        "def test_baseline_modes():\n"
+        "    root = Path(__file__).resolve().parents[1]\n"
+        "    lp = root / 'pkg' / 'link_mod.py'\n"
+        "    ep = root / 'pkg' / 'tool_exec.py'\n"
+        "    assert lp.is_symlink() and os.readlink(lp) == 'real_mod.py'\n"
+        "    assert stat.S_IMODE(ep.stat().st_mode) == 0o755\n"
+        "    assert VALUE == 7 and EXEC_VAL == 1\n",
+        encoding="utf-8",
+    )
+    _commit_all(ws)
+
+    # Worktree replaces symlink with regular file and removes exec bit from tool_exec.py
+    (ws / "pkg" / "link_mod.py").unlink()
+    (ws / "pkg" / "link_mod.py").write_text("VALUE = 999\n", encoding="utf-8")
+    os.chmod(ws / "pkg" / "link_mod.py", 0o640)
+    exec_p.write_text("EXEC_VAL = 2\n", encoding="utf-8")
+    os.chmod(exec_p, 0o644)
+
+    pt_env = {**os.environ, "PYTHONPATH": str(ws)}
+    pt_cache = str(tmp_path / "pt_cache_r02_modes")
+    assert (
+        baseline_mod._did_pytest_pass_at_baseline(
+            ws,
+            "_swegemma_baseline",
+            ["pkg/link_mod.py", "pkg/tool_exec.py"],
+            [],
+            ["tests/test_modes.py"],
+            pt_env,
+            pt_cache,
+            clean_scratch=False,
+        )
+        is True
+    )
+    # Worktree restored exactly (regular file with 0o640 + regular file with 0o644; real_mod.py untouched)
+    assert not (ws / "pkg" / "link_mod.py").is_symlink()
+    assert (ws / "pkg" / "link_mod.py").read_text(encoding="utf-8") == "VALUE = 999\n"
+    assert stat.S_IMODE((ws / "pkg" / "link_mod.py").stat().st_mode) == 0o640
+    assert exec_p.read_text(encoding="utf-8") == "EXEC_VAL = 2\n"
+    assert stat.S_IMODE(exec_p.stat().st_mode) == 0o644
+    assert (ws / "pkg" / "real_mod.py").read_text(encoding="utf-8") == "VALUE = 7\n"
+
+    # 3. Mid-swap OSError AFTER unlinking symlink target still restores due to pre-mutation ownership
+    orig_symlink = os.symlink
+
+    def _boom_symlink(src, dst, *a, **kw):
+        if Path(dst) == (ws / "pkg" / "link_mod.py").resolve():
+            raise OSError("simulated symlink creation failure")
+        return orig_symlink(src, dst, *a, **kw)
+
+    monkeypatch.setattr(os, "symlink", _boom_symlink)
+    ok_sw, root_res, saved_e, del_t, sw_state = baseline_mod._snapshot_and_swap_to_baseline(
+        ws, "_swegemma_baseline", ["pkg/tool_exec.py", "pkg/link_mod.py"], []
+    )
+    assert ok_sw is False
+    assert "pkg/link_mod.py" in sw_state and sw_state["pkg/link_mod.py"] == ("symlink", None)
+    monkeypatch.setattr(os, "symlink", orig_symlink)
+    baseline_mod._restore_worktree_snapshot(root_res, saved_e, del_t, sw_state)
+    assert (ws / "pkg" / "link_mod.py").read_text(encoding="utf-8") == "VALUE = 999\n"
+    assert exec_p.read_text(encoding="utf-8") == "EXEC_VAL = 2\n"
+
+    # 4. Restore failure on one file still restores remaining files independently AND propagates OSError (never returns PASS!)
+    orig_atomic = baseline_mod._atomic_write_bytes
+    in_restore_phase = False
+
+    def _fail_restore_first(path: Path, data: bytes, mode: int | None = None) -> None:
+        if in_restore_phase and path.name == "link_mod.py":
+            raise OSError("disk read-only during restore")
+        orig_atomic(path, data, mode=mode)
+
+    orig_restore = baseline_mod._restore_worktree_snapshot
+
+    def _wrap_restore(*args, **kwargs):
+        nonlocal in_restore_phase
+        in_restore_phase = True
+        try:
+            return orig_restore(*args, **kwargs)
+        finally:
+            in_restore_phase = False
+
+    monkeypatch.setattr(baseline_mod, "_atomic_write_bytes", _fail_restore_first)
+    monkeypatch.setattr(baseline_mod, "_restore_worktree_snapshot", _wrap_restore)
+    with pytest.raises(OSError, match="Failed to restore baseline worktree snapshot"):
+        baseline_mod._did_pytest_pass_at_baseline(
+            ws,
+            "_swegemma_baseline",
+            ["pkg/link_mod.py", "pkg/tool_exec.py"],
+            [],
+            ["tests/test_modes.py"],
+            pt_env,
+            pt_cache,
+            clean_scratch=False,
+        )
+    # Despite `link_mod.py` failing restore, `tool_exec.py` was STILL restored independently!
+    assert exec_p.read_text(encoding="utf-8") == "EXEC_VAL = 2\n"
+
+
+def test_r02_pytest_node_id_parser_parent_param_and_detailed_inconclusive(tmp_path: Path, monkeypatch) -> None:
+    # 1. Shared `_extract_pytest_fail_node_id` handles balanced brackets with ` - ` and spaces
+    assert (
+        _extract_pytest_fail_node_id("FAILED tests/test_hyph.py::test_expr[1 - 2] - AssertionError: assert 1 == 2")
+        == "tests/test_hyph.py::test_expr[1 - 2]"
+    )
+    assert _extract_pytest_fail_node_id("FAILED t.py::test[a b] - AssertionError") == "t.py::test[a b]"
+    assert (
+        _extract_pytest_fail_node_id("ERROR tests/test_e.py::test_x[k - v] - RuntimeError: boom")
+        == "tests/test_e.py::test_x[k - v]"
+    )
+    assert _extract_pytest_fail_node_id("FAILED tests/test_plain.py::test_ok") == "tests/test_plain.py::test_ok"
+    assert _extract_pytest_fail_node_id("ERROR collecting tests/test_e.py") is None
+    assert _extract_pytest_fail_node_id("1 failed in 0.02s") is None
+
+    # 2. Parent function node matches parametrized baseline failure + explicit inconclusive status
+    ws = tmp_path / "repo_r02_nodes"
+    (ws / "pkg").mkdir(parents=True)
+    (ws / "tests").mkdir(parents=True)
+    _init_git_repo(ws)
+
+    (ws / "pkg" / "m.py").write_text("X = 1\n", encoding="utf-8")
+    (ws / "tests" / "test_hyph.py").write_text(
+        "import pytest\n"
+        "from pkg.m import X\n\n"
+        "@pytest.mark.parametrize('expr', ['1 - 2', '3 - 4'])\n"
+        "def test_expr(expr):\n"
+        "    if expr == '1 - 2':\n"
+        "        assert False, 'preexisting hyphen failure'\n"
+        "    assert X == 1\n\n"
+        "@pytest.mark.skip(reason='skipped only')\n"
+        "def test_skip():\n"
+        "    assert True\n",
+        encoding="utf-8",
+    )
+    _commit_all(ws)
+    (ws / "pkg" / "m.py").write_text("X = 2\n", encoding="utf-8")
+
+    pt_env = {**os.environ, "PYTHONPATH": str(ws)}
+    pt_cache = str(tmp_path / "pt_cache_r02_nodes")
+
+    # Hyphenated parametrized ID + unparametrized parent node both recognized as pre-existing baseline failures
+    regs_det, inc_det = _find_baseline_regression_nodes_detailed(
+        ws,
+        "_swegemma_baseline",
+        ["pkg/m.py"],
+        [],
+        [
+            "tests/test_hyph.py::test_expr[1 - 2]",
+            "tests/test_hyph.py::test_expr[3 - 4]",
+            "tests/test_hyph.py::test_expr",
+        ],
+        pt_env,
+        pt_cache,
+        clean_scratch=False,
+    )
+    assert inc_det is False
+    assert regs_det == ["tests/test_hyph.py::test_expr[3 - 4]"]
+
+    # Detailed pass/fail/inconclusive statuses
+    assert (
+        _did_pytest_pass_at_baseline_detailed(
+            ws,
+            "_swegemma_baseline",
+            ["pkg/m.py"],
+            [],
+            ["tests/test_hyph.py::test_expr[3 - 4]"],
+            pt_env,
+            pt_cache,
+            clean_scratch=False,
+        )
+        == "passed"
+    )
+    assert (
+        _did_pytest_pass_at_baseline_detailed(
+            ws,
+            "_swegemma_baseline",
+            ["pkg/m.py"],
+            [],
+            ["tests/test_hyph.py::test_expr[1 - 2]"],
+            pt_env,
+            pt_cache,
+            clean_scratch=False,
+        )
+        == "failed"
+    )
+    assert (
+        _did_pytest_pass_at_baseline_detailed(
+            ws,
+            "_swegemma_baseline",
+            ["pkg/m.py"],
+            [],
+            ["tests/test_hyph.py::test_skip"],
+            pt_env,
+            pt_cache,
+            clean_scratch=False,
+        )
+        == "inconclusive"
+    )
+    # Skipped-only baseline is inconclusive in `_find_baseline_regression_nodes_detailed`
+    regs_skip, inc_skip = _find_baseline_regression_nodes_detailed(
+        ws,
+        "_swegemma_baseline",
+        ["pkg/m.py"],
+        [],
+        ["tests/test_hyph.py::test_skip"],
+        pt_env,
+        pt_cache,
+        clean_scratch=False,
+    )
+    assert (regs_skip, inc_skip) == ([], True)
+
+    # Timeout -> inconclusive
+    orig_run = subprocess.run
+
+    def _timeout_pt(cmd, *args, **kwargs):
+        if isinstance(cmd, list) and "pytest" in cmd:
+            raise subprocess.TimeoutExpired(cmd, 16)
+        return orig_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", _timeout_pt)
+    assert _find_baseline_regression_nodes_detailed(
+        ws, "_swegemma_baseline", ["pkg/m.py"], [], ["tests/test_hyph.py::test_expr[1 - 2]"], pt_env, pt_cache, clean_scratch=False
+    ) == ([], True)
+    assert (
+        _did_pytest_pass_at_baseline_detailed(
+            ws, "_swegemma_baseline", ["pkg/m.py"], [], ["tests/test_hyph.py::test_expr[3 - 4]"], pt_env, pt_cache, clean_scratch=False
+        )
+        == "inconclusive"
+    )
+
+
+def test_r02_noop_import_relative_to_use_ordering() -> None:
+    # Moving `from math import cos as f` from AFTER `x = f(0)` to BEFORE `x = f(0)` changes runtime result!
+    base_src = (
+        "from math import sin as f\n"
+        "x = f(0)\n"
+        "from math import cos as f\n"
+    )
+    cur_src = (
+        "from math import sin as f\n"
+        "from math import cos as f\n"
+        "x = f(0)\n"
+    )
+    assert baseline_mod._classify_runtime_noop_py_edit(base_src, cur_src, "trig.py") == ""
+
+    # Duplicate import inside the SAME contiguous import segment is STILL a no-op
+    dup_base = "import os\nx = os.getcwd()\n"
+    dup_cur = "import os\nimport os\nx = os.getcwd()\n"
+    assert "ImportOnlyNoOpWarning" in baseline_mod._classify_runtime_noop_py_edit(dup_base, dup_cur, "dup.py")
+
+
+def test_r02_contracts_param_transitions_variadic_overload_and_format_grammar(tmp_path: Path) -> None:
+    # 1. Check 1: Both directions of parameter-kind transitions
+    # pos_or_kw -> posonly (no **kwargs) breaks keyword callers
+    d_posonly = contracts_mod._check_api_and_template_contracts(
+        "def f(x):\n    return x\n", "def f(x, /):\n    return x\n", "m.py"
+    )
+    assert any("positional-only" in d for d in d_posonly), d_posonly
+
+    # optional pos_or_kw -> posonly WITH **kwargs is safe
+    assert (
+        contracts_mod._check_api_and_template_contracts(
+            "def f(x=1):\n    return x\n", "def f(x=1, /, **kwargs):\n    return x\n", "m.py"
+        )
+        == []
+    )
+
+    # posonly -> kwonly (no *args) breaks positional callers
+    d_kwonly = contracts_mod._check_api_and_template_contracts(
+        "def f(x=1, /):\n    return x\n", "def f(*, x=1):\n    return x\n", "m.py"
+    )
+    assert any("keyword-only" in d for d in d_kwonly), d_kwonly
+
+    # optional posonly -> kwonly WITH *args is safe
+    assert (
+        contracts_mod._check_api_and_template_contracts(
+            "def f(x=1, /):\n    return x\n", "def f(*args, x=1):\n    return x\n", "m.py"
+        )
+        == []
+    )
+
+    # 2. Check 2: Replacing `def f(*args)` with `def f()` or `def f(**kwargs)` on pos-only overload IS caught!
+    ov_base = (
+        "from typing import overload\n"
+        "@overload\n"
+        "def f(x: int, /) -> int: ...\n"
+        "def f(*args):\n"
+        "    return args[0]\n"
+    )
+    ov_empty = ov_base.replace("def f(*args):\n    return args[0]", "def f():\n    return 0")
+    ov_kwonly = ov_base.replace("def f(*args):\n    return args[0]", "def f(**kwargs):\n    return 0")
+    d_ov_empty = contracts_mod._check_api_and_template_contracts(ov_base, ov_empty, "ov.py")
+    d_ov_kw = contracts_mod._check_api_and_template_contracts(ov_base, ov_kwonly, "ov.py")
+    assert any("@overload" in d and "x" in d for d in d_ov_empty), d_ov_empty
+    assert any("@overload" in d and "x" in d for d in d_ov_kw), d_ov_kw
+
+    # 3. Check 3: Format grammar accepts `{0[first name]}`, `{[name]}`, `{}`, `{name:{width}}`, rejects CSS/broken braces,
+    # ignores empty positional root `""`, and evaluates matching `.format(...)` call sites independently!
+    ws = tmp_path / "repo_r02_fmt"
+    (ws / "pkg").mkdir(parents=True)
+
+    # Valid space-in-index `{0[first name]}` and automatic positional `{[name]}` -> zero warnings (no spurious `""` root!)
+    b_idx = 'TPL = "hi {0}"\ndef r():\n    return TPL.format({"first name": "A", "name": "B"})\n'
+    c_idx = 'TPL = "hi {0[first name]} {[name]}"\ndef r():\n    return TPL.format({"first name": "A", "name": "B"})\n'
+    (ws / "pkg" / "idx.py").write_text(c_idx, encoding="utf-8")
+    assert contracts_mod._check_api_and_template_contracts(b_idx, c_idx, "pkg/idx.py", repo_root=ws) == []
+
+    # Unescaped CSS braces still flagged
+    d_css = contracts_mod._check_api_and_template_contracts(
+        'CSS = "<style>.a {{ color: {fg}; }}</style>"\n',
+        'CSS = "<style>.a { color: {fg}; }</style>"\n',
+        "pkg/css.py",
+    )
+    assert any("unescaped" in d for d in d_css), d_css
+    d_css_tight = contracts_mod._check_api_and_template_contracts(
+        'CSS = "<style>.a {{color:{fg};}}</style>"\n',
+        'CSS = "<style>.a {color:red;}</style>"\n',
+        "pkg/css.py",
+    )
+    assert any("unescaped" in d for d in d_css_tight), d_css_tight
+
+    # Unrelated `'other {}'.format(2)` in same file does NOT trigger spurious missing-key warning for `UNREL_TPL`
+    b_unrel = 'UNREL_TPL = "hello {name}"\ndef r():\n    _ = UNREL_TPL\n    return "other {}".format(2)\n'
+    c_unrel = 'UNREL_TPL = "hello {name} {extra}"\ndef r():\n    _ = UNREL_TPL\n    return "other {}".format(2)\n'
+    (ws / "pkg" / "unrel.py").write_text(c_unrel, encoding="utf-8")
+    assert contracts_mod._check_api_and_template_contracts(b_unrel, c_unrel, "pkg/unrel.py", repo_root=ws) == []
+
+    # Per-call-site independence: one valid call (or **splat call) must NOT hide a second broken call site!
+    b_two = (
+        'TWO_TPL = "hello {name}"\n'
+        "def ok_caller(d):\n"
+        '    _ = TWO_TPL.format(**d)\n'
+        '    return TWO_TPL.format(name="a", extra=1)\n'
+        "def broken_caller():\n"
+        '    return TWO_TPL.format(name="b")\n'
+    )
+    c_two = b_two.replace('"hello {name}"', '"hello {name} {extra}"')
+    (ws / "pkg" / "two.py").write_text(c_two, encoding="utf-8")
+    d_two = contracts_mod._check_api_and_template_contracts(b_two, c_two, "pkg/two.py", repo_root=ws)
+    assert any("extra" in d and "KeyError" in d for d in d_two), d_two
+
+
+def test_r02_symtable_iterative_tc_global_rbw_annotate_submod_evict_hasattr_and_wildcard_cache(
+    tmp_path: Path, monkeypatch
+) -> None:
+    # 1. 1,200-term TYPE_CHECKING expression never raises RecursionError & catches runtime load
+    deep_tc = (
+        "from typing import TYPE_CHECKING\n"
+        "if TYPE_CHECKING:\n"
+        "    import thing\n\n"
+        f"def f():\n    return {' + '.join(['1'] * 1200)} + thing.val\n"
+    )
+    u_deep = symtable_checks_mod._unresolved_globals_with_scope_lines(deep_tc, "deep_tc.py")
+    assert "thing" in u_deep, u_deep
+
+    # 2. Module-level, class-body, and wrapper nodes (`withitem`, `match_case`, `comprehension`) catch TYPE_CHECKING runtime loads
+    mod_tc = (
+        "from typing import TYPE_CHECKING\n"
+        "if TYPE_CHECKING:\n"
+        "    import thing\n"
+        "thing.run()\n"
+    )
+    assert "thing" in symtable_checks_mod._unresolved_globals_with_scope_lines(mod_tc, "mod_tc.py")
+
+    cls_tc = (
+        "from typing import TYPE_CHECKING\n"
+        "if TYPE_CHECKING:\n"
+        "    import thing\n"
+        "class C:\n"
+        "    val = thing.run()\n"
+    )
+    assert "thing" in symtable_checks_mod._unresolved_globals_with_scope_lines(cls_tc, "cls_tc.py")
+
+    cls_ann_ok = (
+        "from typing import TYPE_CHECKING\n"
+        "if TYPE_CHECKING:\n"
+        "    import thing\n"
+        "class C:\n"
+        "    x: thing.T\n"
+    )
+    assert symtable_checks_mod._unresolved_globals_with_scope_lines(cls_ann_ok, "cls_ann.py") == {}
+
+    wrap_tc = (
+        "from typing import TYPE_CHECKING\n"
+        "if TYPE_CHECKING:\n"
+        "    import thing_with\n"
+        "    import thing_match\n"
+        "    import thing_comp\n\n"
+        "def f(x):\n"
+        "    with thing_with.open():\n"
+        "        pass\n"
+        "    match x:\n"
+        "        case _ if thing_match.ok(x):\n"
+        "            pass\n"
+        "    return [y for y in thing_comp.items()]\n"
+    )
+    u_wrap = symtable_checks_mod._unresolved_globals_with_scope_lines(wrap_tc, "wrap_tc.py")
+    assert {"thing_with", "thing_match", "thing_comp"} <= set(u_wrap), u_wrap
+
+    # 3. Explicit `global x` read-before-write and augmented assignment caught; write-before-read clean
+    glob_rbw = (
+        "def bad_rbw():\n"
+        "    global gx\n"
+        "    print(gx)\n"
+        "    gx = 3\n\n"
+        "def bad_aug():\n"
+        "    global gy\n"
+        "    gy += 1\n\n"
+        "def ok_wbr():\n"
+        "    global gz\n"
+        "    gz = 3\n"
+        "    return gz\n"
+    )
+    u_glob = symtable_checks_mod._unresolved_globals_with_scope_lines(glob_rbw, "glob_rbw.py")
+    assert "gx" in u_glob and "gy" in u_glob and "gz" not in u_glob, u_glob
+
+    # 4. Explicit `__annotate__` IS caught while PEP 649 annotations remain clean
+    ann_src = "def f():\n    return __annotate__\n"
+    assert "__annotate__" in symtable_checks_mod._unresolved_globals_with_scope_lines(ann_src, "ann.py")
+
+    # 5. Bound submodules, import rebinding eviction, class-body isolation, hasattr probes/guards, and baseline dep git timeout
+    ws = tmp_path / "repo_r02_sym"
+    (ws / "pkg").mkdir(parents=True)
+    _init_git_repo(ws)
+    (ws / "pkg" / "__init__.py").write_text("", encoding="utf-8")
+    (ws / "pkg" / "helper.py").write_text("EXPORTED = 1\n", encoding="utf-8")
+    (ws / "pkg" / "consumer.py").write_text(
+        "import pkg\n"
+        "import pkg.helper\n"
+        "from pkg import helper as h\n\n"
+        "mod = pkg.helper\n\n"
+        "def ok_hasattr():\n"
+        "    if hasattr(h, 'maybe_opt'):\n"
+        "        return h.maybe_opt\n"
+        "    return h.EXPORTED\n\n"
+        "def ok_evict():\n"
+        "    from external_pkg import h\n"
+        "    return h.anything_goes\n\n"
+        "class Isolated:\n"
+        "    h = object()\n"
+        "    x = h.cls_only_ok\n"
+        "    def m(self):\n"
+        "        return h.missing_in_method\n",
+        encoding="utf-8",
+    )
+    _commit_all(ws)
+
+    loc_bad = symtable_checks_mod._unresolved_local_module_attrs(
+        ws, (ws / "pkg" / "consumer.py").read_text(encoding="utf-8"), "pkg/consumer.py"
+    )
+    assert ("pkg", "helper") not in loc_bad
+    assert ("h", "maybe_opt") not in loc_bad
+    assert ("h", "anything_goes") not in loc_bad
+    assert ("h", "cls_only_ok") not in loc_bad
+    assert ("h", "missing_in_method") in loc_bad
+
+    # Baseline git timeout on dependency `pkg/helper.py` suppresses unreliable counterfactual local-module findings!
+    (ws / "pkg" / "consumer.py").write_text(
+        (ws / "pkg" / "consumer.py").read_text(encoding="utf-8") + "\n# touch\n", encoding="utf-8"
+    )
+    orig_run = subprocess.run
+
+    def _timeout_dep_git_show(cmd, *args, **kwargs):
+        if isinstance(cmd, list) and cmd[:2] == ["git", "show"] and any("helper.py" in str(a) for a in cmd):
+            raise subprocess.TimeoutExpired(cmd, 15)
+        return orig_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", _timeout_dep_git_show)
+    dep_warns = symtable_checks_mod.check_newly_introduced_undefined_names(ws, "pkg/consumer.py")
+    assert not any("missing_in_method" in w for w in dep_warns), dep_warns
+    monkeypatch.setattr(subprocess, "run", orig_run)
+
+    # Stdlib: `hasattr(types, 'TypeAliasType')` probe exempt, `import datetime as os` evicts `os`, class-body isolation
+    std_src = (
+        "import os\n"
+        "import types\n\n"
+        "def ok_probe():\n"
+        "    if hasattr(types, 'TypeAliasType'):\n"
+        "        return types.TypeAliasType\n"
+        "    return None\n\n"
+        "def ok_rebind():\n"
+        "    import datetime as os\n"
+        "    return os.date(2025, 1, 1)\n\n"
+        "class C:\n"
+        "    os = object()\n"
+        "    x = os.custom_cls_attr\n"
+        "    def m(self):\n"
+        "        return os.bad_in_method\n\n"
+        "class D:\n"
+        "    import types as t_cls\n"
+        "    def m(self):\n"
+        "        return t_cls.not_in_method_scope\n"
+    )
+    std_bad = symtable_checks_mod._unresolved_stdlib_module_attrs(std_src, "std_r02.py")
+    assert ("types", "TypeAliasType") not in std_bad
+    assert ("os", "date") not in std_bad
+    assert ("os", "custom_cls_attr") not in std_bad
+    assert ("t_cls", "not_in_method_scope") not in std_bad
+    assert ("os", "bad_in_method") in std_bad
+
+    # 6. Local wildcard import in `jit_playbook.py`: passes `repo_root` and bypasses persistent cache when `helper.py` drops export
+    ws_wild = tmp_path / "repo_r02_wild"
+    (ws_wild / "pkg").mkdir(parents=True)
+    (ws_wild / "pkg" / "__init__.py").write_text("", encoding="utf-8")
+    (ws_wild / "pkg" / "helper.py").write_text("KEEP = 1\nDROP_ME = 2\n", encoding="utf-8")
+    (ws_wild / "pkg" / "use_wild.py").write_text(
+        "from .helper import *\n\ndef run():\n    return KEEP + DROP_ME\n",
+        encoding="utf-8",
+    )
+    ast_cache._UNDEF_GLOBALS_CACHE.clear()
+    ast_cache._JIT_FILE_SUMMARY_CACHE.clear()
+    pb_clean = jit_playbook_mod.extract_jit_ast_playbook(ws_wild, ["pkg/use_wild.py:1-4"])
+    assert not any("DROP_ME" in g for g in pb_clean.get("jit_ast_guards", []))
+
+    # Remove `DROP_ME` from `helper.py` WITHOUT editing `use_wild.py` -> must NOT be masked by cached clean result!
+    (ws_wild / "pkg" / "helper.py").write_text("KEEP = 1\n", encoding="utf-8")
+    pb_broken = jit_playbook_mod.extract_jit_ast_playbook(ws_wild, ["pkg/use_wild.py:1-4"])
+    assert any("DROP_ME" in g for g in pb_broken.get("jit_ast_guards", [])), pb_broken
+
+
+def test_r02_class_checks_short_circuit_matchas_lambda_targets_try_finally_and_doc_scopes() -> None:
+    src = (
+        "def sc_walrus_ok(v):\n"
+        "    if v and (x := v.strip()):\n"
+        "        return x\n"
+        "    return ''\n\n"
+        "def sc_walrus_bad(v):\n"
+        "    if v and (x := v.strip()):\n"
+        "        return ''\n"
+        "    return x\n\n"
+        "def sc_not_walrus_ok(v):\n"
+        "    if not (v and (x := v.strip())):\n"
+        "        return ''\n"
+        "    return x\n\n"
+        "def match_as_wild(v):\n"
+        "    match v:\n"
+        "        case _ as x:\n"
+        "            res = x\n"
+        "    return res\n\n"
+        "def deferred_lambda_ok():\n"
+        "    cb = lambda: late_val\n"
+        "    late_val = 42\n"
+        "    return cb()\n\n"
+        "def eager_lambda_default_bad():\n"
+        "    cb = lambda a=early_val: a\n"
+        "    early_val = 42\n"
+        "    return cb()\n\n"
+        "def assign_sub_target_bad():\n"
+        "    arr[0] = 1\n"
+        "    arr = [0]\n"
+        "    return arr\n\n"
+        "def assign_attr_target_bad():\n"
+        "    obj.attr = 1\n"
+        "    obj = object()\n"
+        "    return obj\n\n"
+        "def try_term_finally_bad():\n"
+        "    try:\n"
+        "        res = 1\n"
+        "    except ValueError:\n"
+        "        return 0\n"
+        "    finally:\n"
+        "        print(res)\n"
+        "    return res\n\n"
+        "def except_as_deleted_bad():\n"
+        "    err = None\n"
+        "    try:\n"
+        "        risky()\n"
+        "    except ValueError as err:\n"
+        "        pass\n"
+        "    return err\n"
+    )
+    prof = class_checks_mod._fn_local_init_profile(src, "r02_flow.py")
+    assert "x" in prof["sc_walrus_ok"][0]
+    assert "x" not in prof["sc_walrus_bad"][0]
+    assert "x" in prof["sc_not_walrus_ok"][0]
+    assert "res" in prof["match_as_wild"][0]
+    assert "late_val" in prof["deferred_lambda_ok"][0]
+    assert "early_val" not in prof["eager_lambda_default_bad"][0]
+    assert "arr" not in prof["assign_sub_target_bad"][0]
+    assert "obj" not in prof["assign_attr_target_bad"][0]
+    assert "res" not in prof["try_term_finally_bad"][0]
+    assert "err" not in prof["except_as_deleted_bad"][0]
+
+    # Lexical-scope `Doc()` binding resolution
+    doc_scope_src = (
+        "from typing_extensions import Doc\n\n"
+        "def shadowed_param(Doc):\n"
+        "    return Doc()\n\n"
+        "def shadowed_local_fn():\n"
+        "    def Doc():\n"
+        "        return 1\n"
+        "    return Doc()\n\n"
+        "class C:\n"
+        "    Doc = lambda: 1\n"
+        "    x = Doc()\n"
+        "    def real_bug_in_method(self):\n"
+        "        return Doc()\n"
+    )
+    assert class_checks_mod._zero_arg_doc_calls(doc_scope_src, "doc_scope.py") == [15]
+
+    doc_no_leak_src = (
+        "def a():\n"
+        "    from typing_extensions import Doc\n"
+        "    return Doc('ok')\n\n"
+        "def b():\n"
+        "    return Doc()\n"
+    )
+    assert class_checks_mod._zero_arg_doc_calls(doc_no_leak_src, "doc_noleak.py") == []

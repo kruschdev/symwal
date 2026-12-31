@@ -139,56 +139,75 @@ def _check_api_and_template_contracts(
                 )
             moved_to_kwonly = [
                 p
-                for p in b_prof["pos_or_kw"]
+                for p in b_prof["all_pos"]
                 if p in c_prof["all_kwonly"]
-                and p not in c_prof["all_pos_or_kw"]
+                and p not in c_prof["all_pos"]
                 and (p in c_prof["req_kwonly"] or not c_prof["has_vararg"])
             ]
             if moved_to_kwonly:
                 diags.append(
                     f"Line {c_lno}: '{qn}' changed positional parameter(s) {moved_to_kwonly} to keyword-only (breaks existing positional callers) — keep {moved_to_kwonly} positional-or-keyword!"
                 )
+            c_req_posonly = set(c_prof["posonly"][: c_prof["req_posonly_count"]])
+            moved_to_posonly = [
+                p
+                for p in (*b_prof["pos_or_kw"], *b_prof["all_kwonly"])
+                if p in c_prof["posonly"]
+                and p not in c_prof["all_pos_or_kw"]
+                and p not in c_prof["all_kwonly"]
+                and (p in c_req_posonly or not c_prof["has_kwarg"])
+            ]
+            if moved_to_posonly:
+                diags.append(
+                    f"Line {c_lno}: '{qn}' changed keyword-accepting parameter(s) {moved_to_posonly} to positional-only (breaks existing keyword callers) — keep {moved_to_posonly} positional-or-keyword!"
+                )
 
     # 2. `@overload` <-> concrete `def` parameter mismatch (`BUG-SW-174b`, `rich_3052`)
-    for qn, (c_ovs, c_impl) in c_ov.items():
-        if c_impl is None:
-            continue
-        is_m = "." in qn
+    def _uncovered_overload_params(
+        ovs: list[ast.FunctionDef | ast.AsyncFunctionDef],
+        impl: ast.FunctionDef | ast.AsyncFunctionDef | None,
+        is_m: bool,
+    ) -> tuple[set[str], set[str], set[str]]:
         ov_union: set[str] = set()
         ov_posonly: set[str] = set()
         ov_pos_or_kw: set[str] = set()
         ov_kwonly: set[str] = set()
-        for ov_fn in c_ovs:
+        for ov_fn in ovs:
             ov_prof = _param_profile(ov_fn, is_m)
             ov_posonly.update(ov_prof["posonly"])
             ov_pos_or_kw.update(ov_prof["pos_or_kw"])
             ov_kwonly.update(ov_prof["all_kwonly"])
             ov_union |= set(ov_prof["all_pos"]) | ov_prof["all_kwonly"]
-        impl_explicit = _all_explicit_params(c_impl, is_m)
+        if impl is None:
+            return ov_union, set(), set()
+        impl_explicit = _all_explicit_params(impl, is_m)
+        has_vararg = impl.args.vararg is not None
+        has_kwarg = impl.args.kwarg is not None
+        uncovered: set[str] = set()
+        for p in ov_union - impl_explicit:
+            needs_pos = p in ov_posonly
+            needs_kw = (p in ov_pos_or_kw) or (p in ov_kwonly)
+            if (needs_pos and not has_vararg) or (needs_kw and not has_kwarg):
+                uncovered.add(p)
+        return ov_union, impl_explicit, uncovered
+
+    for qn, (c_ovs, c_impl) in c_ov.items():
+        if c_impl is None:
+            continue
+        is_m = "." in qn
+        ov_union, impl_explicit, c_uncovered = _uncovered_overload_params(c_ovs, c_impl, is_m)
         b_ovs, b_impl = b_ov.get(qn, ([], None))
-        b_ov_union: set[str] = set()
-        for bov_fn in b_ovs:
-            b_ov_union |= _all_explicit_params(bov_fn, is_m)
-        b_impl_explicit = _all_explicit_params(b_impl, is_m) if b_impl is not None else set()
-        b_missing_impl = b_ov_union - b_impl_explicit
+        _b_ov_union, b_impl_explicit, b_uncovered = _uncovered_overload_params(b_ovs, b_impl, is_m)
 
         stub_spans_ov = [
             f"L{min([ov.lineno, *(getattr(d, 'lineno', ov.lineno) for d in ov.decorator_list)])}-{getattr(ov, 'end_lineno', ov.lineno)}"
             for ov in c_ovs
         ]
-        has_vararg = c_impl.args.vararg is not None
-        has_kwarg = c_impl.args.kwarg is not None
-        if not has_kwarg:
-            uncovered = {
-                p
-                for p in (ov_union - impl_explicit) - b_missing_impl
-                if not (has_vararg and p in ov_posonly and p not in ov_pos_or_kw and p not in ov_kwonly)
-            }
-            miss_impl = sorted(uncovered)
-            if miss_impl:
-                diags.append(
-                    f"Line {c_impl.lineno}: '@overload' for '{qn}' ({stub_spans_ov}) declares parameter(s) {miss_impl} missing from concrete 'def {c_impl.name}' (raises TypeError at runtime — add {miss_impl} with defaults to concrete 'def {c_impl.name}' and forward them)!"
-                )
+        miss_impl = sorted(c_uncovered - b_uncovered)
+        if miss_impl:
+            diags.append(
+                f"Line {c_impl.lineno}: '@overload' for '{qn}' ({stub_spans_ov}) declares parameter(s) {miss_impl} missing from concrete 'def {c_impl.name}' (raises TypeError at runtime — add {miss_impl} with defaults to concrete 'def {c_impl.name}' and forward them)!"
+            )
         added_on_impl = (impl_explicit - b_impl_explicit) if b_impl is not None else set()
         miss_ov = sorted(added_on_impl - ov_union)
         if miss_ov:
@@ -226,53 +245,86 @@ def _check_api_and_template_contracts(
     c_consts = _collect_str_consts(c_tree)
     fmt = string.Formatter()
 
-    def _extract_format_fields(tpl_s: str, depth: int = 0) -> tuple[bool, list[str]]:
+    def _parse_format_field_name(fn: str) -> tuple[bool, str]:
+        """Validate PEP 3101 `field_name` grammar and return `(ok, named_root)` (`""` for positional)."""
+        if fn == "":
+            return True, ""
+        idx = 0
+        n = len(fn)
+        while idx < n and fn[idx] not in ".[":
+            idx += 1
+        root = fn[:idx]
+        if root and not (root.isdigit() or root.isidentifier()):
+            return False, ""
+        while idx < n:
+            ch = fn[idx]
+            if ch == ".":
+                nxt = idx + 1
+                while nxt < n and fn[nxt] not in ".[":
+                    nxt += 1
+                attr = fn[idx + 1 : nxt]
+                if not attr or not attr.isidentifier():
+                    return False, ""
+                idx = nxt
+            elif ch == "[":
+                close = fn.find("]", idx + 1)
+                if close == -1 or close == idx + 1:
+                    return False, ""
+                idx_seg = fn[idx + 1 : close]
+                if "\n" in idx_seg or "{" in idx_seg or "}" in idx_seg:
+                    return False, ""
+                idx = close + 1
+            else:
+                return False, ""
+        return True, ("" if root.isdigit() else root)
+
+    def _extract_format_fields(tpl_s: str, depth: int = 0) -> tuple[bool, bool, list[str]]:
         if depth > 4:
-            return False, []
-        fields: list[str] = []
+            return False, False, []
+        has_any_field = False
+        named_roots: list[str] = []
         try:
             parsed = list(fmt.parse(tpl_s))
         except ValueError:
-            return False, []
-        for _, fn, fspec, _ in parsed:
+            return False, False, []
+        for _, fn, fspec, conv in parsed:
             if fn is not None:
-                if fn != "" and any(ch.isspace() or ch in ":;{}'\"" for ch in fn):
-                    return False, []
-                fields.append(fn)
-                if fspec and ("{" in fspec or "}" in fspec):
-                    ok_sub, sub_fields = _extract_format_fields(fspec, depth + 1)
-                    if not ok_sub:
-                        return False, []
-                    fields.extend(sub_fields)
-        return True, fields
+                has_any_field = True
+                if conv is not None and conv not in ("r", "s", "a"):
+                    return False, False, []
+                ok_fn, root_nm = _parse_format_field_name(fn)
+                if not ok_fn:
+                    return False, False, []
+                if root_nm:
+                    named_roots.append(root_nm)
+                if fspec:
+                    # Reject unescaped CSS declaration blocks like `{color:red;}` while allowing fill char `;` before alignment (`;>10`)
+                    if ";" in fspec and not (len(fspec) >= 2 and fspec[0] == ";" and fspec[1] in "<>=^"):
+                        return False, False, []
+                    if "{" in fspec or "}" in fspec:
+                        ok_sub, _sub_has, sub_roots = _extract_format_fields(fspec, depth + 1)
+                        if not ok_sub:
+                            return False, False, []
+                        named_roots.extend(sub_roots)
+        return True, has_any_field, named_roots
 
-    def _collect_format_call_kwargs(f_txt: str, qn_leaf: str, fname: str) -> tuple[bool, bool, set[str]]:
-        """Inspect AST `.format(...)` calls in `f_txt` for `qn_leaf`, returning `(found_call, has_splat, kw_names)`."""
+    def _collect_format_call_sites(f_txt: str, qn_leaf: str, fname: str) -> list[tuple[bool, set[str]]]:
+        """Inspect AST `.format(...)` calls on receivers matching `qn_leaf`, returning per-site `(has_splat, kw_names)`."""
         try:
             f_tree = ast.parse(f_txt, filename=fname)
         except (SyntaxError, RecursionError):
-            return False, False, set()
-        direct_calls: list[ast.Call] = []
-        fallback_calls: list[ast.Call] = []
+            return []
+        sites: list[tuple[bool, set[str]]] = []
         for nd in ast.walk(f_tree):
             if isinstance(nd, ast.Call) and isinstance(nd.func, ast.Attribute) and nd.func.attr == "format":
                 recv = nd.func.value
                 if (isinstance(recv, ast.Name) and recv.id == qn_leaf) or (
                     isinstance(recv, ast.Attribute) and recv.attr == qn_leaf
                 ):
-                    direct_calls.append(nd)
-                else:
-                    fallback_calls.append(nd)
-        target_calls = direct_calls if direct_calls else fallback_calls
-        if not target_calls:
-            return False, False, set()
-        kw_names: set[str] = set()
-        for cl in target_calls:
-            for kw in cl.keywords:
-                if kw.arg is None:
-                    return True, True, kw_names
-                kw_names.add(kw.arg)
-        return True, False, kw_names
+                    has_splat = any(kw.arg is None for kw in nd.keywords)
+                    kws = {kw.arg for kw in nd.keywords if kw.arg is not None}
+                    sites.append((has_splat, kws))
+        return sites
 
     for qn, (c_val, c_lno) in c_consts.items():
         if qn not in b_consts:
@@ -284,27 +336,25 @@ def _check_api_and_template_contracts(
             diags.append(
                 f"Line {c_lno}: String constant '{qn}' collapsed multi-line text into literal '\\\\n' escape characters (0 real newlines) — write real multi-line text via ['replace_span', ...]!"
             )
-        b_ok_fmt, b_fnames = _extract_format_fields(b_val)
-        has_clean_tpl = b_ok_fmt and bool(b_fnames)
+        b_ok_fmt, b_has_fields, b_named = _extract_format_fields(b_val)
+        has_clean_tpl = b_ok_fmt and b_has_fields
         if has_clean_tpl:
-            c_ok_fmt, c_fnames = _extract_format_fields(c_val)
+            c_ok_fmt, _c_has_fields, c_named = _extract_format_fields(c_val)
             bad_brace = not c_ok_fmt
             if bad_brace:
                 diags.append(
                     f"Line {c_lno}: String template '{qn}' has unescaped '{{' or '}}' braces breaking .format() (escape literal CSS/dict braces as '{{{{' and '}}}}')!"
                 )
             elif repo_root is not None:
-                # BUG-SW-187a: Catch invented `.format()` placeholders (`{style_number}` or nested `{name:{width}}`) not passed by any repo `.format(...)` caller!
-                b_roots = {fn.split(".")[0].split("[")[0] for fn in b_fnames if fn}
-                c_roots = {fn.split(".")[0].split("[")[0] for fn in c_fnames if fn}
-                added_roots = sorted(r for r in (c_roots - b_roots) if not r.isdigit())
+                # BUG-SW-187a: Catch invented `.format()` placeholders (`{style_number}` or nested `{name:{width}}`) not passed by a matching `.format(...)` call site!
+                b_roots = set(b_named)
+                c_roots = set(c_named)
+                added_roots = sorted(c_roots - b_roots)
                 if added_roots:
                     qn_leaf = qn.rsplit(".", 1)[-1]
                     pkg_top_f = Path(filename).parts[0] if len(Path(filename).parts) >= 2 else ""
                     scan_rt_f = (repo_root / pkg_top_f) if pkg_top_f and (repo_root / pkg_top_f).is_dir() else repo_root
-                    found_any_fmt_call = False
-                    has_splat_fmt = False
-                    passed_kws: set[str] = set()
+                    broken_roots: set[str] = set()
                     for py_f in scan_rt_f.rglob("*.py"):
                         try:
                             if any(pt in SKIP_DIRS for pt in py_f.parts) or py_f.stat().st_size > 800_000:
@@ -317,20 +367,18 @@ def _check_api_and_template_contracts(
                         except OSError:
                             continue
                         if qn_leaf in f_txt and ".format(" in f_txt:
-                            found_call, is_splat, kws = _collect_format_call_kwargs(f_txt, qn_leaf, str(py_f))
-                            if is_splat:
-                                has_splat_fmt = True
-                                break
-                            if found_call:
-                                found_any_fmt_call = True
-                                passed_kws.update(kws)
-                    if found_any_fmt_call and not has_splat_fmt:
-                        unbound_roots = [r_nm for r_nm in added_roots if r_nm not in passed_kws]
-                        if unbound_roots:
-                            diags.append(
-                                f"Line {c_lno}: String template '{qn}' added unknown .format() placeholder(s) {unbound_roots} "
-                                f"(existing placeholders: {sorted(b_roots)}), which raises KeyError at runtime because no .format(...) caller passes {unbound_roots}!"
-                            )
+                            for is_splat, site_kws in _collect_format_call_sites(f_txt, qn_leaf, str(py_f)):
+                                if is_splat:
+                                    continue
+                                for r_nm in added_roots:
+                                    if r_nm not in site_kws:
+                                        broken_roots.add(r_nm)
+                    if broken_roots:
+                        unbound_roots = sorted(broken_roots)
+                        diags.append(
+                            f"Line {c_lno}: String template '{qn}' added unknown .format() placeholder(s) {unbound_roots} "
+                            f"(existing placeholders: {sorted(b_roots)}), which raises KeyError at runtime because a .format(...) caller does not pass {unbound_roots}!"
+                        )
         # BUG-SW-178a: Counterfactual unclosed HTML/XML `<tag` detector (`<html\n<head>` or `<code{code}</code>`, `rich_3043`)
         if re.search(r"</[A-Za-z][A-Za-z0-9]*>", b_val):
             _neut_rx = re.compile(r"<!--.*?-->|<!DOCTYPE[^>]*>|\{\{|\}\}|\{[^{}]*\}", re.DOTALL | re.IGNORECASE)

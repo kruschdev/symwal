@@ -139,12 +139,18 @@ def _read_git_blob_text(repo_root: Path, base_ref: str, rel: str) -> tuple[str, 
     return "error", ""
 
 
+_WILDCARD_IMP_STR_RE = re.compile(r"\bimport(?:\s|\\\r?\n)+\*")
+
+
 def _resolve_local_module_rel(
     root_res: Path,
     mod_parts: list[str],
     cur_dir: Path | None = None,
     level: int = 0,
     base_ref: str | None = None,
+    *,
+    _git_errors: list[str] | None = None,
+    _git_blob_cache: dict[str, tuple[str, str]] | None = None,
 ) -> tuple[str, Path | None] | None:
     """Resolve a local repo module (including `src/` and `lib/` roots) to `(rel_posix, abs_path_or_none)`."""
     if not mod_parts and level == 0:
@@ -172,9 +178,18 @@ def _resolve_local_module_rel(
 
     for cand_rel in rel_candidates:
         if base_ref is not None:
-            status, _ = _read_git_blob_text(root_res, base_ref, cand_rel)
+            if _git_blob_cache is not None and cand_rel in _git_blob_cache:
+                status, _ = _git_blob_cache[cand_rel]
+            else:
+                status, text = _read_git_blob_text(root_res, base_ref, cand_rel)
+                if _git_blob_cache is not None:
+                    _git_blob_cache[cand_rel] = (status, text)
             if status == "ok":
                 return cand_rel, None
+            if status == "error":
+                if _git_errors is not None:
+                    _git_errors.append(cand_rel)
+                return None
         else:
             try:
                 cand = (root_res / cand_rel).resolve()
@@ -234,17 +249,35 @@ def _module_wildcard_exports(
     rel: str,
     imp_node: ast.ImportFrom,
     base_ref: str | None = None,
+    *,
+    _git_errors: list[str] | None = None,
 ) -> set[str] | None:
     """Resolve `from <local_mod> import *` exports statically; return `None` for third-party/dynamic modules."""
     root_res = repo_root.resolve()
     cur_dir = (root_res / rel).resolve().parent if rel and not os.path.isabs(rel) else Path(rel).resolve().parent
     mod_parts = imp_node.module.split(".") if imp_node.module else []
-    resolved = _resolve_local_module_rel(root_res, mod_parts, cur_dir=cur_dir, level=imp_node.level, base_ref=base_ref)
+    git_blob_cache: dict[str, tuple[str, str]] = {}
+    resolved = _resolve_local_module_rel(
+        root_res,
+        mod_parts,
+        cur_dir=cur_dir,
+        level=imp_node.level,
+        base_ref=base_ref,
+        _git_errors=_git_errors,
+        _git_blob_cache=git_blob_cache,
+    )
     if resolved is None:
         return None
     mod_rel, abs_p = resolved
     if base_ref is not None:
-        status, mod_src = _read_git_blob_text(root_res, base_ref, mod_rel)
+        if mod_rel in git_blob_cache:
+            status, mod_src = git_blob_cache[mod_rel]
+        else:
+            status, mod_src = _read_git_blob_text(root_res, base_ref, mod_rel)
+        if status == "error":
+            if _git_errors is not None:
+                _git_errors.append(mod_rel)
+            return None
         if status != "ok":
             return None
     else:
@@ -280,6 +313,7 @@ def _unresolved_globals_by_scope(
     *,
     repo_root: Path | None = None,
     base_ref: str | None = None,
+    _git_errors: list[str] | None = None,
 ) -> dict[tuple[str, str], tuple[str, int]]:
     """Return `(scope_qualname, sym_name) -> (scope_display_name, exact_load_lineno)` for unresolved global/free names."""
     fn_str = str(filename)
@@ -305,7 +339,7 @@ def _unresolved_globals_by_scope(
         if eff_root is None:
             return {}
         for wn in wildcard_nodes:
-            exp = _module_wildcard_exports(eff_root, eff_rel, wn, base_ref=base_ref)
+            exp = _module_wildcard_exports(eff_root, eff_rel, wn, base_ref=base_ref, _git_errors=_git_errors)
             if exp is None:
                 return {}
             wildcard_imports.update(exp)
@@ -315,10 +349,14 @@ def _unresolved_globals_by_scope(
     except Exception:
         return {}
 
-    has_explicit_cond_ann = any(
-        isinstance(n, ast.Name) and n.id == "__conditional_annotations__"
-        for n in _cached_ast.walk(tree)
-    )
+    has_explicit_cond_ann = False
+    has_explicit_annotate = False
+    for n in _cached_ast.walk(tree):
+        if isinstance(n, ast.Name):
+            if n.id == "__conditional_annotations__":
+                has_explicit_cond_ann = True
+            elif n.id == "__annotate__":
+                has_explicit_annotate = True
 
     module_all_defined: set[str] = set(BUILTIN_NAMES) | wildcard_imports
     for sym in top_st.get_symbols():
@@ -476,56 +514,248 @@ def _unresolved_globals_by_scope(
 
     _index_ast_scopes(tree.body, "")
 
-    def _runtime_load_lines_in_fn(fn_node: ast.AST, sname: str) -> list[int]:
-        """Collect runtime `Name(Load)` line numbers for `sname` in `fn_node.body`, skipping nested defs and `if TYPE_CHECKING:` blocks."""
+    def _iter_expr_load_lines(root: ast.AST | None, sname: str) -> list[int]:
+        """Iteratively collect `Name(Load)` line numbers for `sname` under `root` (including comprehensions/lambdas/patterns)."""
+        if root is None:
+            return []
+        found: list[int] = []
+        stack: list[ast.AST] = [root]
+        try:
+            while stack:
+                cur = stack.pop()
+                if isinstance(cur, ast.Name):
+                    if isinstance(cur.ctx, ast.Load) and cur.id == sname:
+                        found.append(int(getattr(cur, "lineno", 0) or 0))
+                    continue
+                children = list(ast.iter_child_nodes(cur))
+                if children:
+                    stack.extend(reversed(children))
+        except RecursionError:
+            return found
+        return found
+
+    def _runtime_load_lines_in_stmts(stmts: list[ast.stmt], sname: str) -> list[int]:
+        """Iteratively collect runtime `Name(Load)` lines for `sname` in `stmts`, skipping nested def/class bodies, annotations, and `if TYPE_CHECKING:` blocks."""
         lines_found: list[int] = []
-
-        def _walk_expr(ex: ast.AST | None) -> None:
-            if ex is None:
-                return
-            if isinstance(ex, ast.Name) and isinstance(ex.ctx, ast.Load) and ex.id == sname:
-                lines_found.append(int(getattr(ex, "lineno", 0) or 0))
-                return
-            for ch in ast.iter_child_nodes(ex):
-                _walk_expr(ch)
-
-        def _walk_stmts(stmts: list[ast.stmt]) -> None:
-            for st in stmts:
-                if isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+        try_types: tuple[type[ast.AST], ...] = (ast.Try, ast.TryStar) if hasattr(ast, "TryStar") else (ast.Try,)
+        stmt_stack: list[ast.stmt] = list(reversed(stmts))
+        try:
+            while stmt_stack:
+                st = stmt_stack.pop()
+                if isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    for dec in st.decorator_list:
+                        lines_found.extend(_iter_expr_load_lines(dec, sname))
+                    for dflt in st.args.defaults:
+                        lines_found.extend(_iter_expr_load_lines(dflt, sname))
+                    for kdflt in st.args.kw_defaults:
+                        if kdflt is not None:
+                            lines_found.extend(_iter_expr_load_lines(kdflt, sname))
+                    continue
+                if isinstance(st, ast.ClassDef):
+                    for dec in st.decorator_list:
+                        lines_found.extend(_iter_expr_load_lines(dec, sname))
+                    for base in st.bases:
+                        lines_found.extend(_iter_expr_load_lines(base, sname))
+                    for kw in st.keywords:
+                        lines_found.extend(_iter_expr_load_lines(kw.value, sname))
                     continue
                 if isinstance(st, ast.If):
                     tc_kind = _classify_type_checking_if(st)
                     if tc_kind == "pos":
-                        _walk_stmts(st.orelse)
+                        stmt_stack.extend(reversed(st.orelse))
                         continue
                     if tc_kind == "neg":
-                        _walk_stmts(st.body)
+                        stmt_stack.extend(reversed(st.body))
                         continue
-                    _walk_expr(st.test)
-                    _walk_stmts(st.body)
-                    _walk_stmts(st.orelse)
+                    lines_found.extend(_iter_expr_load_lines(st.test, sname))
+                    stmt_stack.extend(reversed(st.orelse))
+                    stmt_stack.extend(reversed(st.body))
                     continue
                 if isinstance(st, ast.AnnAssign):
                     if st.value is not None:
-                        _walk_expr(st.value)
+                        lines_found.extend(_iter_expr_load_lines(st.target, sname))
+                        lines_found.extend(_iter_expr_load_lines(st.value, sname))
+                    continue
+                if isinstance(st, (ast.With, ast.AsyncWith)):
+                    for item in st.items:
+                        lines_found.extend(_iter_expr_load_lines(item.context_expr, sname))
+                        if item.optional_vars is not None:
+                            lines_found.extend(_iter_expr_load_lines(item.optional_vars, sname))
+                    stmt_stack.extend(reversed(st.body))
+                    continue
+                if isinstance(st, ast.Match):
+                    lines_found.extend(_iter_expr_load_lines(st.subject, sname))
+                    for case in reversed(st.cases):
+                        stmt_stack.extend(reversed(case.body))
+                    for case in st.cases:
+                        lines_found.extend(_iter_expr_load_lines(case.pattern, sname))
+                        if case.guard is not None:
+                            lines_found.extend(_iter_expr_load_lines(case.guard, sname))
+                    continue
+                if isinstance(st, try_types):
+                    stmt_stack.extend(reversed(st.finalbody))
+                    stmt_stack.extend(reversed(st.orelse))
+                    for h in reversed(st.handlers):
+                        stmt_stack.extend(reversed(h.body))
+                    for h in st.handlers:
+                        if h.type is not None:
+                            lines_found.extend(_iter_expr_load_lines(h.type, sname))
+                    stmt_stack.extend(reversed(st.body))
+                    continue
+                if isinstance(st, (ast.For, ast.AsyncFor)):
+                    lines_found.extend(_iter_expr_load_lines(st.iter, sname))
+                    lines_found.extend(_iter_expr_load_lines(st.target, sname))
+                    stmt_stack.extend(reversed(st.orelse))
+                    stmt_stack.extend(reversed(st.body))
+                    continue
+                if isinstance(st, ast.While):
+                    lines_found.extend(_iter_expr_load_lines(st.test, sname))
+                    stmt_stack.extend(reversed(st.orelse))
+                    stmt_stack.extend(reversed(st.body))
                     continue
                 for ch in ast.iter_child_nodes(st):
                     if isinstance(ch, ast.stmt):
-                        _walk_stmts([ch])
-                    elif isinstance(ch, ast.ExceptHandler):
-                        _walk_expr(ch.type)
-                        _walk_stmts(ch.body)
-                    elif hasattr(ch, "body") and isinstance(ch.body, list):
-                        if hasattr(ch, "guard") and ch.guard is not None:
-                            _walk_expr(ch.guard)
-                        _walk_stmts(ch.body)
+                        stmt_stack.append(ch)
                     elif isinstance(ch, ast.expr):
-                        _walk_expr(ch)
+                        lines_found.extend(_iter_expr_load_lines(ch, sname))
+        except RecursionError:
+            return lines_found
+        return lines_found
 
+    def _runtime_load_lines_in_fn(fn_node: ast.AST, sname: str) -> list[int]:
+        """Collect runtime `Name(Load)` line numbers for `sname` in `fn_node.body`, skipping nested defs and `if TYPE_CHECKING:` blocks."""
         fn_body = getattr(fn_node, "body", None)
         if isinstance(fn_body, list):
-            _walk_stmts(fn_body)
-        return lines_found
+            return _runtime_load_lines_in_stmts(fn_body, sname)
+        return []
+
+    def _global_read_before_write_lines(scope_node: ast.AST, sname: str) -> list[int]:
+        """Return load/aug-assign lines where explicit `global <sname>` is read before being unconditionally written in `scope_node`."""
+        body = getattr(scope_node, "body", None)
+        if not isinstance(body, list):
+            return []
+        try_types: tuple[type[ast.AST], ...] = (ast.Try, ast.TryStar) if hasattr(ast, "TryStar") else (ast.Try,)
+        bad_lines: list[int] = []
+
+        def _check_expr(ex: ast.AST | None, written: bool) -> bool:
+            if ex is None:
+                return written
+            if not written:
+                bad_lines.extend(_iter_expr_load_lines(ex, sname))
+            return written
+
+        def _flow(stmts: list[ast.stmt], written: bool) -> bool:
+            cur = written
+            for st in stmts:
+                if isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    for dec in st.decorator_list:
+                        _check_expr(dec, cur)
+                    for dflt in st.args.defaults:
+                        _check_expr(dflt, cur)
+                    for kdflt in st.args.kw_defaults:
+                        if kdflt is not None:
+                            _check_expr(kdflt, cur)
+                    continue
+                if isinstance(st, ast.ClassDef):
+                    for dec in st.decorator_list:
+                        _check_expr(dec, cur)
+                    for base in st.bases:
+                        _check_expr(base, cur)
+                    for kw in st.keywords:
+                        _check_expr(kw.value, cur)
+                    continue
+                if isinstance(st, ast.Assign):
+                    _check_expr(st.value, cur)
+                    for tg in st.targets:
+                        # Subscript/attr targets like `x[0] = 1` read `x`
+                        if not cur and not isinstance(tg, ast.Name):
+                            _check_expr(tg, cur)
+                        if sname in _extract_assign_targets(tg):
+                            cur = True
+                elif isinstance(st, ast.AnnAssign):
+                    if st.value is not None:
+                        _check_expr(st.value, cur)
+                        if not cur and not isinstance(st.target, ast.Name):
+                            _check_expr(st.target, cur)
+                        if sname in _extract_assign_targets(st.target):
+                            cur = True
+                elif isinstance(st, ast.AugAssign):
+                    if isinstance(st.target, ast.Name) and st.target.id == sname:
+                        if not cur:
+                            bad_lines.append(int(getattr(st, "lineno", 0) or 0))
+                        _check_expr(st.value, cur)
+                        cur = True
+                    else:
+                        _check_expr(st.target, cur)
+                        _check_expr(st.value, cur)
+                elif isinstance(st, ast.Delete):
+                    for tg in st.targets:
+                        if isinstance(tg, ast.Name) and tg.id == sname:
+                            cur = False
+                        else:
+                            _check_expr(tg, cur)
+                elif isinstance(st, ast.If):
+                    _check_expr(st.test, cur)
+                    w_t = _flow(st.body, cur)
+                    w_e = _flow(st.orelse, cur) if st.orelse else cur
+                    t_term = _stmts_terminate(st.body)
+                    e_term = _stmts_terminate(st.orelse) if st.orelse else False
+                    if t_term and not e_term:
+                        cur = w_e
+                    elif e_term and not t_term:
+                        cur = w_t
+                    elif not (t_term and e_term):
+                        cur = w_t and w_e
+                elif isinstance(st, (ast.For, ast.AsyncFor)):
+                    _check_expr(st.iter, cur)
+                    _flow(st.body, cur or (sname in _extract_assign_targets(st.target)))
+                    if st.orelse:
+                        _flow(st.orelse, cur)
+                elif isinstance(st, ast.While):
+                    _check_expr(st.test, cur)
+                    _flow(st.body, cur)
+                    if st.orelse:
+                        _flow(st.orelse, cur)
+                elif isinstance(st, (ast.With, ast.AsyncWith)):
+                    for item in st.items:
+                        _check_expr(item.context_expr, cur)
+                        if item.optional_vars is not None and sname in _extract_assign_targets(item.optional_vars):
+                            cur = True
+                    cur = _flow(st.body, cur)
+                elif isinstance(st, try_types):
+                    w_try = _flow(st.body, cur)
+                    h_outs: list[bool] = []
+                    for h in st.handlers:
+                        if h.type is not None:
+                            _check_expr(h.type, cur)
+                        h_w = _flow(h.body, cur or (h.name == sname))
+                        if not _stmts_terminate(h.body):
+                            h_outs.append(h_w)
+                    if st.orelse and not _stmts_terminate(st.body):
+                        w_try = _flow(st.orelse, w_try)
+                    cands = ([] if _stmts_terminate(st.body) else [w_try]) + h_outs
+                    if cands:
+                        cur = all(cands)
+                    if st.finalbody:
+                        cur = _flow(st.finalbody, cur)
+                elif isinstance(st, ast.Match):
+                    _check_expr(st.subject, cur)
+                    for case in st.cases:
+                        c_w = cur or (sname in _extract_pattern_targets(case.pattern))
+                        if case.guard is not None:
+                            _check_expr(case.guard, c_w)
+                        _flow(case.body, c_w)
+                else:
+                    for ch in ast.iter_child_nodes(st):
+                        if isinstance(ch, ast.expr):
+                            _check_expr(ch, cur)
+            return cur
+
+        try:
+            _flow(body, False)
+        except RecursionError:
+            return bad_lines
+        return bad_lines
 
     _IGNORED_DUNDERS = {
         "_",
@@ -541,11 +771,11 @@ def _unresolved_globals_by_scope(
         "__path__",
         "__class__",
         "__classdict__",
-        "__annotate__",
         "__all__",
         "__debug__",
     }
-    unresolved_scopes: dict[tuple[str, str], tuple[str, int, bool]] = {}
+    # mode in {"normal", "tc_only", "global_rbw"}
+    unresolved_scopes: dict[tuple[str, str], tuple[str, int, str]] = {}
 
     def _walk_st(table: symtable.SymbolTable, enclosing_defs: set[str], parent_qn: str) -> None:
         tbl_type = table.get_type()
@@ -572,7 +802,7 @@ def _unresolved_globals_by_scope(
                 elif not is_module_scope:
                     local_defs.add(sym.get_name())
 
-        allowed_mod = module_runtime_defined if (is_fn_scope and not in_tc) else module_all_defined
+        allowed_mod = module_runtime_defined if ((is_fn_scope or is_class_scope) and not in_tc) else module_all_defined
 
         for sym in table.get_symbols():
             sname = sym.get_name()
@@ -580,30 +810,51 @@ def _unresolved_globals_by_scope(
                 sname.startswith(".")
                 or sname in _IGNORED_DUNDERS
                 or (sname == "__conditional_annotations__" and not has_explicit_cond_ann)
+                or (sname == "__annotate__" and not has_explicit_annotate)
                 or bool(re.match(r"^_[A-Za-z0-9]+__", sname))
             ):
                 continue
-            if not (sym.is_referenced() and (sym.is_global() or sym.is_free())):
-                continue
             if sym.is_declared_global():
                 # Explicit `global x` resolves exclusively against module bindings + builtins, NOT enclosing function locals!
-                is_missing = sname not in allowed_mod and not sym.is_assigned()
-            else:
-                is_missing = sname not in allowed_mod and sname not in local_defs
-            if is_missing:
-                is_tc_only_hit = is_fn_scope and not in_tc and (sname in mod_tc_only)
-                unresolved_scopes.setdefault((cur_qn, sname), (tbl_name, tbl_lno, is_tc_only_hit))
+                if sname not in allowed_mod:
+                    if sym.is_referenced() and not sym.is_assigned():
+                        mode = (
+                            "tc_only"
+                            if ((is_fn_scope or is_class_scope) and not in_tc and sname in (mod_tc_only | mod_bare_ann_only))
+                            else "normal"
+                        )
+                        unresolved_scopes.setdefault((cur_qn, sname), (tbl_name, tbl_lno, mode))
+                    elif sym.is_assigned():
+                        # Assigned inside this scope (including `x += 1` where symtable sets is_assigned without is_referenced): verify no read-before-write
+                        unresolved_scopes.setdefault((cur_qn, sname), (tbl_name, tbl_lno, "global_rbw"))
+                continue
+            if not (sym.is_referenced() and (sym.is_global() or sym.is_free())):
+                continue
+            if sname not in allowed_mod and sname not in local_defs:
+                mode = (
+                    "tc_only"
+                    if ((is_fn_scope or is_class_scope) and not in_tc and sname in (mod_tc_only | mod_bare_ann_only))
+                    else "normal"
+                )
+                unresolved_scopes.setdefault((cur_qn, sname), (tbl_name, tbl_lno, mode))
 
         for child in table.get_children():
             child_defs = (local_defs | class_defs) if (is_class_scope and child.get_type() == "annotation") else local_defs
             _walk_st(child, child_defs, cur_qn)
 
     _walk_st(top_st, set(), "")
+
+    # Also enforce `TYPE_CHECKING`-only and bare-annotation-only runtime checks on module-level executable expressions!
+    for sname in sorted(mod_tc_only | mod_bare_ann_only):
+        mod_rt_loads = _runtime_load_lines_in_stmts(tree.body, sname)
+        if mod_rt_loads:
+            unresolved_scopes.setdefault(("top", sname), ("top", min(mod_rt_loads), "normal"))
+
     if not unresolved_scopes:
         return {}
 
     resolved: dict[tuple[str, str], tuple[str, int]] = {}
-    for (sc_qn, sname), (sc_name, sc_lno, is_tc_only_hit) in unresolved_scopes.items():
+    for (sc_qn, sname), (sc_name, sc_lno, mode) in unresolved_scopes.items():
         best_lno = 0
         matched: list[tuple[str, str, int, int, ast.AST]] = []
         if sc_qn != "top":
@@ -612,12 +863,21 @@ def _unresolved_globals_by_scope(
                 matched = [sn for sn in scope_nodes if sn[1] == sc_name and (sn[2] - 2 <= sc_lno <= sn[3] + 1)]
             if not matched:
                 matched = [sn for sn in scope_nodes if sn[0] == sc_qn or sn[1] == sc_name]
-        if is_tc_only_hit and matched:
+        if mode == "global_rbw":
+            if not matched:
+                continue
+            rbw_lines = _global_read_before_write_lines(matched[0][4], sname)
+            if not rbw_lines:
+                continue
+            best_lno = min(rbw_lines)
+        elif mode == "tc_only" and matched:
             rt_loads = _runtime_load_lines_in_fn(matched[0][4], sname)
             if not rt_loads:
-                # Only referenced inside an `if TYPE_CHECKING:` branch inside this function -> valid!
+                # Only referenced inside an `if TYPE_CHECKING:` branch or annotation inside this scope -> valid!
                 continue
             best_lno = min(rt_loads)
+        elif sc_qn == "top" and sname in (mod_tc_only | mod_bare_ann_only):
+            best_lno = sc_lno
         elif matched:
             for _, _, _, _, snode in matched:
                 loads = [
@@ -653,7 +913,8 @@ def _unresolved_globals_with_scope_lines(
 ) -> dict[str, tuple[str, int]]:
     """Return `symbol_name -> (scope_name, exact_load_lineno)` for unresolved global/free names (`BUG-SW-04`, `BUG-SW-42`)."""
     fn_str = str(filename)
-    use_cache = repo_root is None
+    has_wildcard_imp = bool(_WILDCARD_IMP_STR_RE.search(src))
+    use_cache = not has_wildcard_imp
     digest = hashlib.blake2b(src.encode("utf-8", errors="replace"), digest_size=16).digest()
     fn_hash = hashlib.blake2b(os.fsencode(fn_str), digest_size=8).hexdigest()
     mem_key = (digest, f"py{_PY_VER}:s{_UNDEF_SCHEMA_V}:{fn_str}")
@@ -851,8 +1112,9 @@ def _unresolved_local_module_attrs(
     rel: str,
     *,
     base_ref: str | None = None,
+    _git_errors: list[str] | None = None,
 ) -> dict[tuple[str, str], tuple[str, int]]:
-    """Detect `params.Json` (`AttributeError` on imported local repo module) with lexical-scope shadowing, dotted `import pkg.helper`, and `src/`/`lib/` support."""
+    """Detect `params.Json` (`AttributeError` on imported local repo module) with lexical-scope shadowing, dotted `import pkg.helper`, `hasattr` guards, and `src/`/`lib/` support."""
     try:
         tree = ast.parse(src, filename=rel)
     except (SyntaxError, RecursionError):
@@ -860,47 +1122,89 @@ def _unresolved_local_module_attrs(
     root_res = repo_root.resolve()
     cur_dir = (root_res / rel).resolve().parent
     exports_cache: dict[str, set[str] | None] = {}
+    git_blob_cache: dict[str, tuple[str, str]] = {}
 
     def _load_exports(mod_rel: str, abs_p: Path | None) -> set[str] | None:
         if mod_rel in exports_cache:
             return exports_cache[mod_rel]
         if base_ref is not None:
-            status, mod_src = _read_git_blob_text(root_res, base_ref, mod_rel)
+            if mod_rel in git_blob_cache:
+                status, mod_src = git_blob_cache[mod_rel]
+            else:
+                status, mod_src = _read_git_blob_text(root_res, base_ref, mod_rel)
+                git_blob_cache[mod_rel] = (status, mod_src)
+            if status == "error" and _git_errors is not None:
+                _git_errors.append(mod_rel)
             exp = _module_exported_names_from_src(mod_src, filename=mod_rel) if status == "ok" else None
         else:
             exp = _module_exported_names(abs_p) if abs_p is not None else None
         exports_cache[mod_rel] = exp
         return exp
 
+    def _evict_root(chain_map: dict[tuple[str, ...], tuple[str, set[str]]], root_nm: str) -> None:
+        for k in [k for k in chain_map if k[0] == root_nm]:
+            del chain_map[k]
+
     def _bind_import_node(
         node: ast.Import | ast.ImportFrom,
         chain_map: dict[tuple[str, ...], tuple[str, set[str]]],
+        bound_submods: set[tuple[str, ...]],
     ) -> None:
-        if isinstance(node, ast.ImportFrom) and (node.module or node.level >= 1):
+        if isinstance(node, ast.ImportFrom):
             base_parts = node.module.split(".") if node.module else []
             for al in node.names:
                 if al.name == "*":
                     continue
-                resolved = _resolve_local_module_rel(
-                    root_res, [*base_parts, al.name], cur_dir=cur_dir, level=node.level, base_ref=base_ref
-                )
-                if resolved is not None:
-                    mod_rel, abs_p = resolved
-                    exp = _load_exports(mod_rel, abs_p)
-                    if exp is not None:
-                        chain_map[(al.asname or al.name,)] = (mod_rel, exp)
+                bound = al.asname or al.name
+                _evict_root(chain_map, bound)
+                if node.module or node.level >= 1:
+                    resolved = _resolve_local_module_rel(
+                        root_res,
+                        [*base_parts, al.name],
+                        cur_dir=cur_dir,
+                        level=node.level,
+                        base_ref=base_ref,
+                        _git_errors=_git_errors,
+                        _git_blob_cache=git_blob_cache,
+                    )
+                    if resolved is not None:
+                        mod_rel, abs_p = resolved
+                        exp = _load_exports(mod_rel, abs_p)
+                        if exp is not None:
+                            chain_map[(bound,)] = (mod_rel, exp)
         elif isinstance(node, ast.Import):
             for al in node.names:
                 parts = [pt for pt in al.name.split(".") if pt]
                 if not parts:
                     continue
-                resolved = _resolve_local_module_rel(root_res, parts, cur_dir=cur_dir, level=0, base_ref=base_ref)
-                if resolved is not None:
-                    mod_rel, abs_p = resolved
-                    exp = _load_exports(mod_rel, abs_p)
-                    if exp is not None:
-                        key = (al.asname,) if al.asname else tuple(parts)
-                        chain_map[key] = (mod_rel, exp)
+                resolved = _resolve_local_module_rel(
+                    root_res,
+                    parts,
+                    cur_dir=cur_dir,
+                    level=0,
+                    base_ref=base_ref,
+                    _git_errors=_git_errors,
+                    _git_blob_cache=git_blob_cache,
+                )
+                if al.asname:
+                    _evict_root(chain_map, al.asname)
+                    if resolved is not None:
+                        mod_rel, abs_p = resolved
+                        exp = _load_exports(mod_rel, abs_p)
+                        if exp is not None:
+                            chain_map[(al.asname,)] = (mod_rel, exp)
+                else:
+                    key = tuple(parts)
+                    if resolved is not None:
+                        bound_submods.add(key)
+                        mod_rel, abs_p = resolved
+                        exp = _load_exports(mod_rel, abs_p)
+                        if exp is not None:
+                            chain_map[key] = (mod_rel, exp)
+                        else:
+                            chain_map.pop(key, None)
+                    else:
+                        _evict_root(chain_map, parts[0])
 
     bad: dict[tuple[str, str], tuple[str, int]] = {}
 
@@ -912,29 +1216,65 @@ def _unresolved_local_module_attrs(
             return dict(chain_map)
         return {k: v for k, v in chain_map.items() if k[0] not in shadowed}
 
-    def _scan_expr(expr: ast.AST | None, chain_map: dict[tuple[str, ...], tuple[str, set[str]]]) -> None:
+    def _drop_guarded(
+        guarded: set[tuple[tuple[str, ...], str]],
+        shadowed: set[str],
+    ) -> set[tuple[tuple[str, ...], str]]:
+        if not shadowed:
+            return set(guarded)
+        return {g for g in guarded if g[0][0] not in shadowed}
+
+    def _scan_expr(
+        expr: ast.AST | None,
+        chain_map: dict[tuple[str, ...], tuple[str, set[str]]],
+        bound_submods: set[tuple[str, ...]],
+        guarded: set[tuple[tuple[str, ...], str]],
+        in_attr_try: bool,
+    ) -> None:
         if expr is None or not chain_map:
             return
         if isinstance(expr, ast.Lambda):
             for dflt in expr.args.defaults:
-                _scan_expr(dflt, chain_map)
+                _scan_expr(dflt, chain_map, bound_submods, guarded, in_attr_try)
             for kdflt in expr.args.kw_defaults:
                 if kdflt is not None:
-                    _scan_expr(kdflt, chain_map)
-            _scan_expr(expr.body, _drop_shadowed(chain_map, _fn_param_names(expr.args)))
+                    _scan_expr(kdflt, chain_map, bound_submods, guarded, in_attr_try)
+            lam_p = _fn_param_names(expr.args)
+            _scan_expr(expr.body, _drop_shadowed(chain_map, lam_p), bound_submods, _drop_guarded(guarded, lam_p), in_attr_try)
             return
         if isinstance(expr, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
             cur_map = dict(chain_map)
+            cur_g = set(guarded)
             for gen in expr.generators:
-                _scan_expr(gen.iter, cur_map)
-                cur_map = _drop_shadowed(cur_map, _extract_assign_targets(gen.target))
+                _scan_expr(gen.iter, cur_map, bound_submods, cur_g, in_attr_try)
+                t_nms = _extract_assign_targets(gen.target)
+                cur_map = _drop_shadowed(cur_map, t_nms)
+                cur_g = _drop_guarded(cur_g, t_nms)
                 for if_c in gen.ifs:
-                    _scan_expr(if_c, cur_map)
+                    _scan_expr(if_c, cur_map, bound_submods, cur_g, in_attr_try)
+                    pos_g, _, _ = _extract_hasattr_guards(if_c)
+                    cur_g |= pos_g
             if isinstance(expr, ast.DictComp):
-                _scan_expr(expr.key, cur_map)
-                _scan_expr(expr.value, cur_map)
+                _scan_expr(expr.key, cur_map, bound_submods, cur_g, in_attr_try)
+                _scan_expr(expr.value, cur_map, bound_submods, cur_g, in_attr_try)
             else:
-                _scan_expr(expr.elt, cur_map)
+                _scan_expr(expr.elt, cur_map, bound_submods, cur_g, in_attr_try)
+            return
+        if isinstance(expr, ast.IfExp):
+            _scan_expr(expr.test, chain_map, bound_submods, guarded, in_attr_try)
+            pos_g, neg_g, _ = _extract_hasattr_guards(expr.test)
+            _scan_expr(expr.body, chain_map, bound_submods, guarded | pos_g, in_attr_try)
+            _scan_expr(expr.orelse, chain_map, bound_submods, guarded | neg_g, in_attr_try)
+            return
+        if isinstance(expr, ast.BoolOp):
+            cur_g = set(guarded)
+            for val in expr.values:
+                _scan_expr(val, chain_map, bound_submods, cur_g, in_attr_try)
+                pos_g, neg_g, _ = _extract_hasattr_guards(val)
+                if isinstance(expr.op, ast.And):
+                    cur_g |= pos_g
+                elif isinstance(expr.op, ast.Or):
+                    cur_g |= neg_g
             return
         if (
             isinstance(expr, ast.Attribute)
@@ -943,95 +1283,154 @@ def _unresolved_local_module_attrs(
         ):
             chain = _attr_chain(expr.value)
             if chain is not None and chain in chain_map:
-                mod_rel, exp = chain_map[chain]
-                if expr.attr not in exp:
-                    bad.setdefault((".".join(chain), expr.attr), (mod_rel, int(getattr(expr, "lineno", 0) or 0)))
+                if not in_attr_try and (chain, expr.attr) not in guarded:
+                    full_chain = (*chain, expr.attr)
+                    is_bound_submod = (
+                        full_chain in chain_map
+                        or full_chain in bound_submods
+                        or any(
+                            len(k) > len(full_chain) and k[: len(full_chain)] == full_chain
+                            for k in (*chain_map.keys(), *bound_submods)
+                        )
+                    )
+                    if not is_bound_submod:
+                        mod_rel, exp = chain_map[chain]
+                        if expr.attr not in exp:
+                            bad.setdefault((".".join(chain), expr.attr), (mod_rel, int(getattr(expr, "lineno", 0) or 0)))
                 return
         for ch in ast.iter_child_nodes(expr):
-            _scan_expr(ch, chain_map)
+            _scan_expr(ch, chain_map, bound_submods, guarded, in_attr_try)
 
-    def _scan_stmts(stmts: list[ast.stmt], chain_map: dict[tuple[str, ...], tuple[str, set[str]]]) -> None:
+    def _scan_stmts(
+        stmts: list[ast.stmt],
+        chain_map: dict[tuple[str, ...], tuple[str, set[str]]],
+        bound_submods: set[tuple[str, ...]],
+        guarded: set[tuple[tuple[str, ...], str]],
+        in_attr_try: bool,
+        *,
+        outer_env_for_defs: tuple[
+            dict[tuple[str, ...], tuple[str, set[str]]],
+            set[tuple[str, ...]],
+            set[tuple[tuple[str, ...], str]],
+            bool,
+        ]
+        | None = None,
+    ) -> None:
         cur_map = dict(chain_map)
+        cur_submods = set(bound_submods)
+        cur_g = set(guarded)
         # First bind imports visible in this block's immediate control flow
         for st in _iter_block_defs(stmts):
             if isinstance(st, (ast.Import, ast.ImportFrom)):
-                _bind_import_node(st, cur_map)
+                _bind_import_node(st, cur_map, cur_submods)
         for st in stmts:
             if isinstance(st, (ast.Import, ast.ImportFrom)):
-                _bind_import_node(st, cur_map)
+                _bind_import_node(st, cur_map, cur_submods)
             elif isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 for dec in st.decorator_list:
-                    _scan_expr(dec, cur_map)
+                    _scan_expr(dec, cur_map, cur_submods, cur_g, in_attr_try)
                 for dflt in st.args.defaults:
-                    _scan_expr(dflt, cur_map)
+                    _scan_expr(dflt, cur_map, cur_submods, cur_g, in_attr_try)
                 for kdflt in st.args.kw_defaults:
                     if kdflt is not None:
-                        _scan_expr(kdflt, cur_map)
+                        _scan_expr(kdflt, cur_map, cur_submods, cur_g, in_attr_try)
+                base_map, base_sub, base_g, base_try = (
+                    outer_env_for_defs if outer_env_for_defs is not None else (cur_map, cur_submods, cur_g, in_attr_try)
+                )
                 shadowed = _fn_param_names(st.args) | _collect_local_non_import_binds(st.body)
-                fn_map = _drop_shadowed(cur_map, shadowed)
-                _scan_stmts(st.body, fn_map)
+                fn_map = _drop_shadowed(base_map, shadowed)
+                fn_g = _drop_guarded(base_g, shadowed)
+                _scan_stmts(st.body, fn_map, base_sub, fn_g, base_try)
             elif isinstance(st, ast.ClassDef):
                 for dec in st.decorator_list:
-                    _scan_expr(dec, cur_map)
+                    _scan_expr(dec, cur_map, cur_submods, cur_g, in_attr_try)
                 for base in st.bases:
-                    _scan_expr(base, cur_map)
+                    _scan_expr(base, cur_map, cur_submods, cur_g, in_attr_try)
                 for kw in st.keywords:
-                    _scan_expr(kw.value, cur_map)
-                cls_map = _drop_shadowed(cur_map, _collect_local_non_import_binds(st.body))
-                _scan_stmts(st.body, cls_map)
+                    _scan_expr(kw.value, cur_map, cur_submods, cur_g, in_attr_try)
+                base_env = outer_env_for_defs if outer_env_for_defs is not None else (cur_map, cur_submods, cur_g, in_attr_try)
+                cls_shadow = _collect_local_non_import_binds(st.body)
+                cls_map = _drop_shadowed(base_env[0], cls_shadow)
+                cls_g = _drop_guarded(base_env[2], cls_shadow)
+                _scan_stmts(st.body, cls_map, base_env[1], cls_g, base_env[3], outer_env_for_defs=base_env)
             elif isinstance(st, ast.If):
-                _scan_expr(st.test, cur_map)
-                _scan_stmts(st.body, cur_map)
-                _scan_stmts(st.orelse, cur_map)
+                _scan_expr(st.test, cur_map, cur_submods, cur_g, in_attr_try)
+                pos_g, neg_g, _ = _extract_hasattr_guards(st.test)
+                _scan_stmts(st.body, cur_map, cur_submods, cur_g | pos_g, in_attr_try, outer_env_for_defs=outer_env_for_defs)
+                _scan_stmts(st.orelse, cur_map, cur_submods, cur_g | neg_g, in_attr_try, outer_env_for_defs=outer_env_for_defs)
+                if neg_g and _stmts_terminate(st.body) and not st.orelse:
+                    cur_g |= neg_g
+                elif pos_g and _stmts_terminate(st.orelse):
+                    cur_g |= pos_g
             elif isinstance(st, (ast.For, ast.AsyncFor)):
-                _scan_expr(st.iter, cur_map)
-                loop_map = _drop_shadowed(cur_map, _extract_assign_targets(st.target))
-                _scan_stmts(st.body, loop_map)
-                _scan_stmts(st.orelse, cur_map)
+                _scan_expr(st.iter, cur_map, cur_submods, cur_g, in_attr_try)
+                t_nms = _extract_assign_targets(st.target)
+                loop_map = _drop_shadowed(cur_map, t_nms)
+                loop_g = _drop_guarded(cur_g, t_nms)
+                _scan_stmts(st.body, loop_map, cur_submods, loop_g, in_attr_try, outer_env_for_defs=outer_env_for_defs)
+                _scan_stmts(st.orelse, cur_map, cur_submods, cur_g, in_attr_try, outer_env_for_defs=outer_env_for_defs)
             elif isinstance(st, ast.While):
-                _scan_expr(st.test, cur_map)
-                _scan_stmts(st.body, cur_map)
-                _scan_stmts(st.orelse, cur_map)
+                _scan_expr(st.test, cur_map, cur_submods, cur_g, in_attr_try)
+                pos_g, _neg_g, _ = _extract_hasattr_guards(st.test)
+                _scan_stmts(st.body, cur_map, cur_submods, cur_g | pos_g, in_attr_try, outer_env_for_defs=outer_env_for_defs)
+                _scan_stmts(st.orelse, cur_map, cur_submods, cur_g, in_attr_try, outer_env_for_defs=outer_env_for_defs)
             elif isinstance(st, (ast.With, ast.AsyncWith)):
                 w_map = dict(cur_map)
+                w_g = set(cur_g)
                 for it in st.items:
-                    _scan_expr(it.context_expr, w_map)
+                    _scan_expr(it.context_expr, w_map, cur_submods, w_g, in_attr_try)
                     if it.optional_vars is not None:
-                        w_map = _drop_shadowed(w_map, _extract_assign_targets(it.optional_vars))
-                _scan_stmts(st.body, w_map)
+                        t_nms = _extract_assign_targets(it.optional_vars)
+                        w_map = _drop_shadowed(w_map, t_nms)
+                        w_g = _drop_guarded(w_g, t_nms)
+                _scan_stmts(st.body, w_map, cur_submods, w_g, in_attr_try, outer_env_for_defs=outer_env_for_defs)
             elif isinstance(st, (ast.Try, ast.TryStar) if hasattr(ast, "TryStar") else (ast.Try,)):
-                _scan_stmts(st.body, cur_map)
+                catches_attr_err = any(
+                    h.type is None
+                    or any(isinstance(sub, ast.Name) and sub.id == "AttributeError" for sub in ast.walk(h.type))
+                    for h in st.handlers
+                )
+                _scan_stmts(st.body, cur_map, cur_submods, cur_g, in_attr_try or catches_attr_err, outer_env_for_defs=outer_env_for_defs)
                 for h in st.handlers:
                     if h.type is not None:
-                        _scan_expr(h.type, cur_map)
+                        _scan_expr(h.type, cur_map, cur_submods, cur_g, in_attr_try)
                     h_map = _drop_shadowed(cur_map, {h.name}) if h.name else cur_map
-                    _scan_stmts(h.body, h_map)
-                _scan_stmts(st.orelse, cur_map)
-                _scan_stmts(st.finalbody, cur_map)
+                    h_g = _drop_guarded(cur_g, {h.name}) if h.name else cur_g
+                    _scan_stmts(h.body, h_map, cur_submods, h_g, in_attr_try, outer_env_for_defs=outer_env_for_defs)
+                _scan_stmts(st.orelse, cur_map, cur_submods, cur_g, in_attr_try, outer_env_for_defs=outer_env_for_defs)
+                _scan_stmts(st.finalbody, cur_map, cur_submods, cur_g, in_attr_try, outer_env_for_defs=outer_env_for_defs)
             elif isinstance(st, ast.Match):
-                _scan_expr(st.subject, cur_map)
+                _scan_expr(st.subject, cur_map, cur_submods, cur_g, in_attr_try)
                 for case in st.cases:
-                    c_map = _drop_shadowed(cur_map, _extract_pattern_targets(case.pattern))
+                    p_nms = _extract_pattern_targets(case.pattern)
+                    c_map = _drop_shadowed(cur_map, p_nms)
+                    c_g = _drop_guarded(cur_g, p_nms)
                     if case.guard is not None:
-                        _scan_expr(case.guard, c_map)
-                    _scan_stmts(case.body, c_map)
+                        _scan_expr(case.guard, c_map, cur_submods, c_g, in_attr_try)
+                        pos_g, _, _ = _extract_hasattr_guards(case.guard)
+                        c_g |= pos_g
+                    _scan_stmts(case.body, c_map, cur_submods, c_g, in_attr_try, outer_env_for_defs=outer_env_for_defs)
             else:
                 if isinstance(st, ast.Assign):
-                    _scan_expr(st.value, cur_map)
+                    _scan_expr(st.value, cur_map, cur_submods, cur_g, in_attr_try)
                     for tg in st.targets:
-                        cur_map = _drop_shadowed(cur_map, _extract_assign_targets(tg))
+                        t_nms = _extract_assign_targets(tg)
+                        cur_map = _drop_shadowed(cur_map, t_nms)
+                        cur_g = _drop_guarded(cur_g, t_nms)
                 elif isinstance(st, ast.AnnAssign):
-                    _scan_expr(st.annotation, cur_map)
+                    _scan_expr(st.annotation, cur_map, cur_submods, cur_g, in_attr_try)
                     if st.value is not None:
-                        _scan_expr(st.value, cur_map)
-                        cur_map = _drop_shadowed(cur_map, _extract_assign_targets(st.target))
+                        _scan_expr(st.value, cur_map, cur_submods, cur_g, in_attr_try)
+                        t_nms = _extract_assign_targets(st.target)
+                        cur_map = _drop_shadowed(cur_map, t_nms)
+                        cur_g = _drop_guarded(cur_g, t_nms)
                 else:
                     for ch in ast.iter_child_nodes(st):
                         if isinstance(ch, ast.expr):
-                            _scan_expr(ch, cur_map)
+                            _scan_expr(ch, cur_map, cur_submods, cur_g, in_attr_try)
 
     try:
-        _scan_stmts(tree.body, {})
+        _scan_stmts(tree.body, {}, set(), set(), False)
     except RecursionError:
         return {}
     return bad
@@ -1058,10 +1457,12 @@ _SAFE_STDLIB_ATTR_MODULES = (
 )
 
 
-def _extract_hasattr_guards(test: ast.expr) -> tuple[set[tuple[str, str]], set[tuple[str, str]], bool]:
+def _extract_hasattr_guards(
+    test: ast.expr,
+) -> tuple[set[tuple[tuple[str, ...], str]], set[tuple[tuple[str, ...], str]], bool]:
     """Extract `(pos_guards, neg_guards, is_env_guard)` from a boolean condition expression."""
-    pos_g: set[tuple[str, str]] = set()
-    neg_g: set[tuple[str, str]] = set()
+    pos_g: set[tuple[tuple[str, ...], str]] = set()
+    neg_g: set[tuple[tuple[str, ...], str]] = set()
     env_g = False
 
     def _is_env_expr(ex: ast.AST) -> bool:
@@ -1077,17 +1478,18 @@ def _extract_hasattr_guards(test: ast.expr) -> tuple[set[tuple[str, str]], set[t
     if _is_env_expr(test):
         env_g = True
 
-    def _parse_hasattr(call: ast.AST) -> tuple[str, str] | None:
+    def _parse_hasattr(call: ast.AST) -> tuple[tuple[str, ...], str] | None:
         if (
             isinstance(call, ast.Call)
             and isinstance(call.func, ast.Name)
             and call.func.id == "hasattr"
             and len(call.args) >= 2
-            and isinstance(call.args[0], ast.Name)
             and isinstance(call.args[1], ast.Constant)
             and isinstance(call.args[1].value, str)
         ):
-            return (call.args[0].id, call.args[1].value)
+            chain = _attr_chain(call.args[0])
+            if chain is not None:
+                return (chain, call.args[1].value)
         return None
 
     def _walk_cond(ex: ast.expr, negated: bool) -> None:
@@ -1155,13 +1557,23 @@ def _unresolved_stdlib_module_attrs(src: str, filename: str = "<module>") -> dic
 
     bad: dict[tuple[str, str], tuple[str, int, str]] = {}
 
-    def _bind_std_import(node: ast.Import, alias_map: dict[str, tuple[str, object]]) -> None:
+    def _bind_std_import(node: ast.Import | ast.ImportFrom, alias_map: dict[str, tuple[str, object]]) -> None:
+        if isinstance(node, ast.ImportFrom):
+            for al in node.names:
+                if al.name != "*":
+                    alias_map.pop(al.asname or al.name, None)
+            return
         for al in node.names:
+            bound = al.asname if al.asname else al.name.split(".", 1)[0]
             if al.name in safe_set and ("." not in al.name or al.asname):
                 mod_obj = _get_std_mod(al.name)
                 if mod_obj is not None:
-                    bound = al.asname if al.asname else al.name.split(".", 1)[0]
                     alias_map[bound] = (al.name, mod_obj)
+                else:
+                    alias_map.pop(bound, None)
+            else:
+                # Rebinding an alias to a non-safe module (e.g. `import datetime as os`) evicts inherited stdlib binding!
+                alias_map.pop(bound, None)
 
     def _drop_shadowed(
         alias_map: dict[str, tuple[str, object]],
@@ -1171,10 +1583,18 @@ def _unresolved_stdlib_module_attrs(src: str, filename: str = "<module>") -> dic
             return dict(alias_map)
         return {k: v for k, v in alias_map.items() if k not in shadowed}
 
+    def _drop_guarded_std(
+        guarded: set[tuple[tuple[str, ...], str]],
+        shadowed: set[str],
+    ) -> set[tuple[tuple[str, ...], str]]:
+        if not shadowed:
+            return set(guarded)
+        return {g for g in guarded if g[0][0] not in shadowed}
+
     def _scan_expr(
         expr: ast.AST | None,
         alias_map: dict[str, tuple[str, object]],
-        guarded: set[tuple[str, str]],
+        guarded: set[tuple[tuple[str, ...], str]],
         in_env_guard: bool,
     ) -> None:
         if expr is None or not alias_map:
@@ -1185,20 +1605,26 @@ def _unresolved_stdlib_module_attrs(src: str, filename: str = "<module>") -> dic
             for kdflt in expr.args.kw_defaults:
                 if kdflt is not None:
                     _scan_expr(kdflt, alias_map, guarded, in_env_guard)
-            _scan_expr(expr.body, _drop_shadowed(alias_map, _fn_param_names(expr.args)), guarded, in_env_guard)
+            lam_p = _fn_param_names(expr.args)
+            _scan_expr(expr.body, _drop_shadowed(alias_map, lam_p), _drop_guarded_std(guarded, lam_p), in_env_guard)
             return
         if isinstance(expr, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
             cur_map = dict(alias_map)
+            cur_g = set(guarded)
             for gen in expr.generators:
-                _scan_expr(gen.iter, cur_map, guarded, in_env_guard)
-                cur_map = _drop_shadowed(cur_map, _extract_assign_targets(gen.target))
+                _scan_expr(gen.iter, cur_map, cur_g, in_env_guard)
+                t_nms = _extract_assign_targets(gen.target)
+                cur_map = _drop_shadowed(cur_map, t_nms)
+                cur_g = _drop_guarded_std(cur_g, t_nms)
                 for if_c in gen.ifs:
-                    _scan_expr(if_c, cur_map, guarded, in_env_guard)
+                    _scan_expr(if_c, cur_map, cur_g, in_env_guard)
+                    pos_g, _, _ = _extract_hasattr_guards(if_c)
+                    cur_g |= pos_g
             if isinstance(expr, ast.DictComp):
-                _scan_expr(expr.key, cur_map, guarded, in_env_guard)
-                _scan_expr(expr.value, cur_map, guarded, in_env_guard)
+                _scan_expr(expr.key, cur_map, cur_g, in_env_guard)
+                _scan_expr(expr.value, cur_map, cur_g, in_env_guard)
             else:
-                _scan_expr(expr.elt, cur_map, guarded, in_env_guard)
+                _scan_expr(expr.elt, cur_map, cur_g, in_env_guard)
             return
         if isinstance(expr, ast.IfExp):
             _scan_expr(expr.test, alias_map, guarded, in_env_guard)
@@ -1225,7 +1651,7 @@ def _unresolved_stdlib_module_attrs(src: str, filename: str = "<module>") -> dic
             and expr.value.id in alias_map
             and not expr.attr.startswith("_")
         ):
-            if not in_env_guard and (expr.value.id, expr.attr) not in guarded:
+            if not in_env_guard and ((expr.value.id,), expr.attr) not in guarded:
                 mod_nm, mod_obj = alias_map[expr.value.id]
                 if not hasattr(mod_obj, expr.attr):
                     bad.setdefault(
@@ -1236,7 +1662,7 @@ def _unresolved_stdlib_module_attrs(src: str, filename: str = "<module>") -> dic
         if (
             isinstance(expr, ast.Call)
             and isinstance(expr.func, ast.Name)
-            and expr.func.id in ("getattr", "hasattr")
+            and expr.func.id == "getattr"
             and len(expr.args) >= 2
             and isinstance(expr.args[0], ast.Name)
             and expr.args[0].id in alias_map
@@ -1244,7 +1670,7 @@ def _unresolved_stdlib_module_attrs(src: str, filename: str = "<module>") -> dic
             and isinstance(expr.args[1].value, str)
         ):
             attr_nm = expr.args[1].value
-            if attr_nm and not attr_nm.startswith("_") and not in_env_guard:
+            if attr_nm and not attr_nm.startswith("_") and not in_env_guard and ((expr.args[0].id,), attr_nm) not in guarded:
                 mod_nm, mod_obj = alias_map[expr.args[0].id]
                 if not hasattr(mod_obj, attr_nm):
                     peer_home = _find_peer_home(attr_nm, mod_nm)
@@ -1259,23 +1685,25 @@ def _unresolved_stdlib_module_attrs(src: str, filename: str = "<module>") -> dic
     def _scan_stmts(
         stmts: list[ast.stmt],
         alias_map: dict[str, tuple[str, object]],
-        guarded: set[tuple[str, str]],
+        guarded: set[tuple[tuple[str, ...], str]],
         in_env_guard: bool,
+        *,
+        outer_env_for_defs: tuple[
+            dict[str, tuple[str, object]],
+            set[tuple[tuple[str, ...], str]],
+            bool,
+        ]
+        | None = None,
     ) -> None:
         cur_map = dict(alias_map)
         cur_g = set(guarded)
         cur_env = in_env_guard
         for st in _iter_block_defs(stmts):
-            if isinstance(st, ast.Import):
+            if isinstance(st, (ast.Import, ast.ImportFrom)):
                 _bind_std_import(st, cur_map)
         for st in stmts:
-            if isinstance(st, ast.Import):
+            if isinstance(st, (ast.Import, ast.ImportFrom)):
                 _bind_std_import(st, cur_map)
-            elif isinstance(st, ast.ImportFrom):
-                # Rebinding an alias via `from x import os` shadows stdlib `os`
-                for al in st.names:
-                    if al.name != "*":
-                        cur_map.pop(al.asname or al.name, None)
             elif isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 for dec in st.decorator_list:
                     _scan_expr(dec, cur_map, cur_g, cur_env)
@@ -1284,9 +1712,13 @@ def _unresolved_stdlib_module_attrs(src: str, filename: str = "<module>") -> dic
                 for kdflt in st.args.kw_defaults:
                     if kdflt is not None:
                         _scan_expr(kdflt, cur_map, cur_g, cur_env)
+                base_map, base_g, base_env = (
+                    outer_env_for_defs if outer_env_for_defs is not None else (cur_map, cur_g, cur_env)
+                )
                 shadowed = _fn_param_names(st.args) | _collect_local_non_import_binds(st.body)
-                fn_map = _drop_shadowed(cur_map, shadowed)
-                _scan_stmts(st.body, fn_map, cur_g, cur_env)
+                fn_map = _drop_shadowed(base_map, shadowed)
+                fn_g = _drop_guarded_std(base_g, shadowed)
+                _scan_stmts(st.body, fn_map, fn_g, base_env)
             elif isinstance(st, ast.ClassDef):
                 for dec in st.decorator_list:
                     _scan_expr(dec, cur_map, cur_g, cur_env)
@@ -1294,13 +1726,16 @@ def _unresolved_stdlib_module_attrs(src: str, filename: str = "<module>") -> dic
                     _scan_expr(base, cur_map, cur_g, cur_env)
                 for kw in st.keywords:
                     _scan_expr(kw.value, cur_map, cur_g, cur_env)
-                cls_map = _drop_shadowed(cur_map, _collect_local_non_import_binds(st.body))
-                _scan_stmts(st.body, cls_map, cur_g, cur_env)
+                base_env_t = outer_env_for_defs if outer_env_for_defs is not None else (cur_map, cur_g, cur_env)
+                cls_shadow = _collect_local_non_import_binds(st.body)
+                cls_map = _drop_shadowed(base_env_t[0], cls_shadow)
+                cls_g = _drop_guarded_std(base_env_t[1], cls_shadow)
+                _scan_stmts(st.body, cls_map, cls_g, base_env_t[2], outer_env_for_defs=base_env_t)
             elif isinstance(st, ast.If):
                 _scan_expr(st.test, cur_map, cur_g, cur_env)
                 pos_g, neg_g, env_g = _extract_hasattr_guards(st.test)
-                _scan_stmts(st.body, cur_map, cur_g | pos_g, cur_env or env_g)
-                _scan_stmts(st.orelse, cur_map, cur_g | neg_g, cur_env or env_g)
+                _scan_stmts(st.body, cur_map, cur_g | pos_g, cur_env or env_g, outer_env_for_defs=outer_env_for_defs)
+                _scan_stmts(st.orelse, cur_map, cur_g | neg_g, cur_env or env_g, outer_env_for_defs=outer_env_for_defs)
                 # Dominating guard: `if not hasattr(mod, "attr"): return/raise` guards subsequent statements
                 if neg_g and _stmts_terminate(st.body) and not st.orelse:
                     cur_g |= neg_g
@@ -1308,52 +1743,66 @@ def _unresolved_stdlib_module_attrs(src: str, filename: str = "<module>") -> dic
                     cur_g |= pos_g
             elif isinstance(st, (ast.For, ast.AsyncFor)):
                 _scan_expr(st.iter, cur_map, cur_g, cur_env)
-                loop_map = _drop_shadowed(cur_map, _extract_assign_targets(st.target))
-                _scan_stmts(st.body, loop_map, cur_g, cur_env)
-                _scan_stmts(st.orelse, cur_map, cur_g, cur_env)
+                t_nms = _extract_assign_targets(st.target)
+                loop_map = _drop_shadowed(cur_map, t_nms)
+                loop_g = _drop_guarded_std(cur_g, t_nms)
+                _scan_stmts(st.body, loop_map, loop_g, cur_env, outer_env_for_defs=outer_env_for_defs)
+                _scan_stmts(st.orelse, cur_map, cur_g, cur_env, outer_env_for_defs=outer_env_for_defs)
             elif isinstance(st, ast.While):
                 _scan_expr(st.test, cur_map, cur_g, cur_env)
                 pos_g, _neg_g, env_g = _extract_hasattr_guards(st.test)
-                _scan_stmts(st.body, cur_map, cur_g | pos_g, cur_env or env_g)
-                _scan_stmts(st.orelse, cur_map, cur_g, cur_env)
+                _scan_stmts(st.body, cur_map, cur_g | pos_g, cur_env or env_g, outer_env_for_defs=outer_env_for_defs)
+                _scan_stmts(st.orelse, cur_map, cur_g, cur_env, outer_env_for_defs=outer_env_for_defs)
             elif isinstance(st, (ast.With, ast.AsyncWith)):
                 w_map = dict(cur_map)
+                w_g = set(cur_g)
                 for it in st.items:
-                    _scan_expr(it.context_expr, w_map, cur_g, cur_env)
+                    _scan_expr(it.context_expr, w_map, w_g, cur_env)
                     if it.optional_vars is not None:
-                        w_map = _drop_shadowed(w_map, _extract_assign_targets(it.optional_vars))
-                _scan_stmts(st.body, w_map, cur_g, cur_env)
+                        t_nms = _extract_assign_targets(it.optional_vars)
+                        w_map = _drop_shadowed(w_map, t_nms)
+                        w_g = _drop_guarded_std(w_g, t_nms)
+                _scan_stmts(st.body, w_map, w_g, cur_env, outer_env_for_defs=outer_env_for_defs)
             elif isinstance(st, (ast.Try, ast.TryStar) if hasattr(ast, "TryStar") else (ast.Try,)):
                 catches_attr_err = any(
                     h.type is None
                     or any(isinstance(sub, ast.Name) and sub.id == "AttributeError" for sub in ast.walk(h.type))
                     for h in st.handlers
                 )
-                _scan_stmts(st.body, cur_map, cur_g, cur_env or catches_attr_err)
+                _scan_stmts(st.body, cur_map, cur_g, cur_env or catches_attr_err, outer_env_for_defs=outer_env_for_defs)
                 for h in st.handlers:
                     if h.type is not None:
                         _scan_expr(h.type, cur_map, cur_g, cur_env)
                     h_map = _drop_shadowed(cur_map, {h.name}) if h.name else cur_map
-                    _scan_stmts(h.body, h_map, cur_g, cur_env)
-                _scan_stmts(st.orelse, cur_map, cur_g, cur_env)
-                _scan_stmts(st.finalbody, cur_map, cur_g, cur_env)
+                    h_g = _drop_guarded_std(cur_g, {h.name}) if h.name else cur_g
+                    _scan_stmts(h.body, h_map, h_g, cur_env, outer_env_for_defs=outer_env_for_defs)
+                _scan_stmts(st.orelse, cur_map, cur_g, cur_env, outer_env_for_defs=outer_env_for_defs)
+                _scan_stmts(st.finalbody, cur_map, cur_g, cur_env, outer_env_for_defs=outer_env_for_defs)
             elif isinstance(st, ast.Match):
                 _scan_expr(st.subject, cur_map, cur_g, cur_env)
                 for case in st.cases:
-                    c_map = _drop_shadowed(cur_map, _extract_pattern_targets(case.pattern))
+                    p_nms = _extract_pattern_targets(case.pattern)
+                    c_map = _drop_shadowed(cur_map, p_nms)
+                    c_g = _drop_guarded_std(cur_g, p_nms)
                     if case.guard is not None:
-                        _scan_expr(case.guard, c_map, cur_g, cur_env)
-                    _scan_stmts(case.body, c_map, cur_g, cur_env)
+                        _scan_expr(case.guard, c_map, c_g, cur_env)
+                        pos_g, _, _ = _extract_hasattr_guards(case.guard)
+                        c_g |= pos_g
+                    _scan_stmts(case.body, c_map, c_g, cur_env, outer_env_for_defs=outer_env_for_defs)
             else:
                 if isinstance(st, ast.Assign):
                     _scan_expr(st.value, cur_map, cur_g, cur_env)
                     for tg in st.targets:
-                        cur_map = _drop_shadowed(cur_map, _extract_assign_targets(tg))
+                        t_nms = _extract_assign_targets(tg)
+                        cur_map = _drop_shadowed(cur_map, t_nms)
+                        cur_g = _drop_guarded_std(cur_g, t_nms)
                 elif isinstance(st, ast.AnnAssign):
                     _scan_expr(st.annotation, cur_map, cur_g, cur_env)
                     if st.value is not None:
                         _scan_expr(st.value, cur_map, cur_g, cur_env)
-                        cur_map = _drop_shadowed(cur_map, _extract_assign_targets(st.target))
+                        t_nms = _extract_assign_targets(st.target)
+                        cur_map = _drop_shadowed(cur_map, t_nms)
+                        cur_g = _drop_guarded_std(cur_g, t_nms)
                 else:
                     for ch in ast.iter_child_nodes(st):
                         if isinstance(ch, ast.expr):
@@ -1389,11 +1838,17 @@ def check_newly_introduced_undefined_names(repo_root: Path, rel: str) -> list[st
     cur_prop_bad = _invalid_property_arities(cur_src, rel)
     cur_zero_doc = _zero_arg_doc_calls(cur_src, rel)
 
+    base_undef_git_errors: list[str] = []
+    base_mod_git_errors: list[str] = []
     base_undef_by_scope = (
-        _unresolved_globals_by_scope(base_src, rel, repo_root=repo_root, base_ref=base_ref) if base_src else {}
+        _unresolved_globals_by_scope(base_src, rel, repo_root=repo_root, base_ref=base_ref, _git_errors=base_undef_git_errors)
+        if base_src
+        else {}
     )
     base_mod_bad = (
-        set(_unresolved_local_module_attrs(repo_root, base_src, rel, base_ref=base_ref).keys()) if base_src else set()
+        set(_unresolved_local_module_attrs(repo_root, base_src, rel, base_ref=base_ref, _git_errors=base_mod_git_errors).keys())
+        if base_src
+        else set()
     )
     base_std_bad = set(_unresolved_stdlib_module_attrs(base_src, rel).keys()) if base_src else set()
     base_self_bad = set(_undefined_basefree_self_attrs(base_src, rel).keys()) if base_src else set()
@@ -1402,11 +1857,15 @@ def check_newly_introduced_undefined_names(repo_root: Path, rel: str) -> list[st
     base_prop_bad = set(_invalid_property_arities(base_src, rel).keys()) if base_src else set()
     base_zero_doc = _zero_arg_doc_calls(base_src, rel) if base_src else []
 
-    added_undef_keys = sorted(
-        cur_undef_by_scope.keys() - base_undef_by_scope.keys(),
-        key=lambda k: (cur_undef_by_scope[k][1], k[0], k[1]),
+    added_undef_keys = (
+        []
+        if base_undef_git_errors
+        else sorted(
+            cur_undef_by_scope.keys() - base_undef_by_scope.keys(),
+            key=lambda k: (cur_undef_by_scope[k][1], k[0], k[1]),
+        )
     )
-    added_mod_bad = [k for k in cur_mod_bad if k not in base_mod_bad]
+    added_mod_bad = [] if base_mod_git_errors else [k for k in cur_mod_bad if k not in base_mod_bad]
     added_std_bad = [k for k in cur_std_bad if k not in base_std_bad]
     added_self_bad = [k for k in cur_self_bad if k not in base_self_bad]
     added_prop_bad = [k for k in cur_prop_bad if k not in base_prop_bad]

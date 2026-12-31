@@ -191,7 +191,7 @@ def _fn_local_init_profile(src: str, filename: str = "<module>") -> dict[str, tu
 
     def _is_irrefutable_pattern(pat: ast.AST) -> bool:
         if isinstance(pat, ast.MatchAs):
-            return pat.pattern is None
+            return pat.pattern is None or _is_irrefutable_pattern(pat.pattern)
         if isinstance(pat, ast.MatchOr):
             return any(_is_irrefutable_pattern(p) for p in pat.patterns)
         return False
@@ -304,36 +304,77 @@ def _fn_local_init_profile(src: str, filename: str = "<module>") -> dict[str, tu
 
         may_read_unbound: set[str] = set()
 
+        def _scan_cond(expr: ast.AST | None, base_defs: set[str]) -> tuple[set[str], set[str], set[str]]:
+            """Scan a condition expression, returning `(must_defs, true_defs, false_defs)` across short-circuit ops."""
+            if expr is None:
+                d = set(base_defs)
+                return d, set(d), set(d)
+            if isinstance(expr, ast.NamedExpr) and isinstance(expr.target, ast.Name):
+                m_d, t_d, f_d = _scan_cond(expr.value, base_defs)
+                if expr.target.id not in declared_non_local:
+                    m_d = m_d | {expr.target.id}
+                    t_d = t_d | {expr.target.id}
+                    f_d = f_d | {expr.target.id}
+                return m_d, t_d, f_d
+            if isinstance(expr, ast.UnaryOp) and isinstance(expr.op, ast.Not):
+                m_d, t_d, f_d = _scan_cond(expr.operand, base_defs)
+                return m_d, f_d, t_d
+            if isinstance(expr, ast.BoolOp) and expr.values:
+                if isinstance(expr.op, ast.And):
+                    cur_true = set(base_defs)
+                    must_all = set(base_defs)
+                    false_exits: list[set[str]] = []
+                    for idx_v, val in enumerate(expr.values):
+                        m_i, t_i, f_i = _scan_cond(val, cur_true)
+                        if idx_v == 0:
+                            must_all = m_i
+                        false_exits.append(f_i)
+                        cur_true = t_i
+                    false_all = set(false_exits[0])
+                    for fe in false_exits[1:]:
+                        false_all &= fe
+                    return must_all, cur_true, false_all
+                if isinstance(expr.op, ast.Or):
+                    cur_false = set(base_defs)
+                    must_all = set(base_defs)
+                    true_exits: list[set[str]] = []
+                    for idx_v, val in enumerate(expr.values):
+                        m_i, t_i, f_i = _scan_cond(val, cur_false)
+                        if idx_v == 0:
+                            must_all = m_i
+                        true_exits.append(t_i)
+                        cur_false = f_i
+                    true_all = set(true_exits[0])
+                    for te in true_exits[1:]:
+                        true_all &= te
+                    return must_all, true_all, cur_false
+            if isinstance(expr, ast.IfExp):
+                _, t_test, f_test = _scan_cond(expr.test, base_defs)
+                m_b, t_b, f_b = _scan_cond(expr.body, t_test)
+                m_e, t_e, f_e = _scan_cond(expr.orelse, f_test)
+                return m_b & m_e, t_b & t_e, f_b & f_e
+            d = set(base_defs)
+            _scan_expr(expr, d)
+            return d, set(d), set(d)
+
         def _scan_expr(expr: ast.AST | None, def_set: set[str]) -> None:
             if expr is None:
                 return
             if isinstance(expr, ast.Lambda):
+                # Lambda body is deferred until invocation; only defaults/kw_defaults execute at creation time
                 for dflt in expr.args.defaults:
                     _scan_expr(dflt, def_set)
                 for kdflt in expr.args.kw_defaults:
                     if kdflt is not None:
                         _scan_expr(kdflt, def_set)
-                lam_args = {a.arg for a in (expr.args.posonlyargs + expr.args.args + expr.args.kwonlyargs)}
-                if expr.args.vararg:
-                    lam_args.add(expr.args.vararg.arg)
-                if expr.args.kwarg:
-                    lam_args.add(expr.args.kwarg.arg)
-                _scan_expr(expr.body, def_set | lam_args)
                 return
             if isinstance(expr, ast.BoolOp):
-                if expr.values:
-                    _scan_expr(expr.values[0], def_set)
-                    branch_defs = set(def_set)
-                    for val in expr.values[1:]:
-                        _scan_expr(val, branch_defs)
+                m_defs, _, _ = _scan_cond(expr, def_set)
+                def_set.update(m_defs)
                 return
             if isinstance(expr, ast.IfExp):
-                _scan_expr(expr.test, def_set)
-                d_body = set(def_set)
-                _scan_expr(expr.body, d_body)
-                d_else = set(def_set)
-                _scan_expr(expr.orelse, d_else)
-                def_set.update(d_body & d_else)
+                m_defs, _, _ = _scan_cond(expr, def_set)
+                def_set.update(m_defs)
                 return
             if isinstance(expr, ast.NamedExpr) and isinstance(expr.target, ast.Name):
                 _scan_expr(expr.value, def_set)
@@ -359,6 +400,22 @@ def _fn_local_init_profile(src: str, filename: str = "<module>") -> dict[str, tu
                 return
             for ch in ast.iter_child_nodes(expr):
                 _scan_expr(ch, def_set)
+
+        def _apply_assign_target(target: ast.AST, def_set: set[str]) -> None:
+            """Scan `Subscript.value`/`Subscript.slice`/`Attribute.value` reads BEFORE registering target bindings."""
+            if isinstance(target, ast.Name):
+                if target.id not in declared_non_local:
+                    def_set.add(target.id)
+            elif isinstance(target, ast.Attribute):
+                _scan_expr(target.value, def_set)
+            elif isinstance(target, ast.Subscript):
+                _scan_expr(target.value, def_set)
+                _scan_expr(target.slice, def_set)
+            elif isinstance(target, (ast.Tuple, ast.List)):
+                for el in target.elts:
+                    _apply_assign_target(el, def_set)
+            elif isinstance(target, ast.Starred):
+                _apply_assign_target(target.value, def_set)
 
         def _flow_stmts(stmts: list[ast.stmt], cur_defs: set[str]) -> set[str]:
             defs = set(cur_defs)
@@ -391,11 +448,11 @@ def _fn_local_init_profile(src: str, filename: str = "<module>") -> dict[str, tu
                 elif isinstance(st, ast.Assign):
                     _scan_expr(st.value, defs)
                     for tg in st.targets:
-                        defs.update(_extract_target_names(tg) - declared_non_local)
+                        _apply_assign_target(tg, defs)
                 elif isinstance(st, ast.AnnAssign):
                     if st.value is not None:
                         _scan_expr(st.value, defs)
-                        defs.update(_extract_target_names(st.target) - declared_non_local)
+                        _apply_assign_target(st.target, defs)
                 elif isinstance(st, ast.AugAssign):
                     if isinstance(st.target, ast.Name):
                         if st.target.id in any_assigned and st.target.id not in defs:
@@ -411,9 +468,9 @@ def _fn_local_init_profile(src: str, filename: str = "<module>") -> dict[str, tu
                         else:
                             _scan_expr(tg, defs)
                 elif isinstance(st, ast.If):
-                    _scan_expr(st.test, defs)
-                    d_then = _flow_stmts(st.body, defs)
-                    d_else = _flow_stmts(st.orelse, defs) if st.orelse else set(defs)
+                    _, true_defs, false_defs = _scan_cond(st.test, defs)
+                    d_then = _flow_stmts(st.body, true_defs)
+                    d_else = _flow_stmts(st.orelse, false_defs) if st.orelse else set(false_defs)
                     term_t = _stmt_terminates(st.body)
                     term_e = _stmt_terminates(st.orelse) if st.orelse else False
                     if term_t and not term_e:
@@ -424,43 +481,63 @@ def _fn_local_init_profile(src: str, filename: str = "<module>") -> dict[str, tu
                         defs = d_then & d_else
                 elif isinstance(st, (ast.For, ast.AsyncFor)):
                     _scan_expr(st.iter, defs)
-                    loop_defs = set(defs) | (_extract_target_names(st.target) - declared_non_local)
+                    loop_defs = set(defs)
+                    _apply_assign_target(st.target, loop_defs)
                     _flow_stmts(st.body, loop_defs)
                     if st.orelse:
                         _flow_stmts(st.orelse, defs)
                 elif isinstance(st, ast.While):
-                    _scan_expr(st.test, defs)
-                    _flow_stmts(st.body, defs)
+                    must_w, true_w, false_w = _scan_cond(st.test, defs)
+                    _flow_stmts(st.body, true_w)
                     if st.orelse:
-                        _flow_stmts(st.orelse, defs)
+                        _flow_stmts(st.orelse, false_w)
+                    defs = must_w
                 elif isinstance(st, (ast.With, ast.AsyncWith)):
                     for item in st.items:
                         _scan_expr(item.context_expr, defs)
                         if item.optional_vars is not None:
-                            defs.update(_extract_target_names(item.optional_vars) - declared_non_local)
+                            _apply_assign_target(item.optional_vars, defs)
                     defs = _flow_stmts(st.body, defs)
                 elif isinstance(st, try_types):
-                    d_try = _flow_stmts(st.body, defs)
-                    h_sets: list[set[str]] = []
+                    entry_defs = set(defs)
+                    d_try = _flow_stmts(st.body, entry_defs)
+                    h_fallthrough_sets: list[set[str]] = []
+                    h_all_exit_sets: list[set[str]] = []
                     for h in st.handlers:
                         if h.type is not None:
-                            _scan_expr(h.type, defs)
-                        h_in = set(defs)
+                            _scan_expr(h.type, entry_defs)
+                        h_in = set(entry_defs)
                         if h.name and h.name not in declared_non_local:
                             h_in.add(h.name)
                         h_out = _flow_stmts(h.body, h_in)
+                        # Python implicitly deletes `handler.name` (`except E as x:`) upon exiting the handler!
+                        if h.name:
+                            h_out.discard(h.name)
+                        h_all_exit_sets.append(h_out)
                         if not _stmt_terminates(h.body):
-                            h_sets.append(h_out)
-                    if st.orelse:
-                        d_try = _flow_stmts(st.orelse, d_try)
-                    cand_sets = ([] if _stmt_terminates(st.body) else [d_try]) + h_sets
+                            h_fallthrough_sets.append(h_out)
+                    d_try_end = d_try
+                    try_terminates = _stmt_terminates(st.body)
+                    if st.orelse and not try_terminates:
+                        d_try_end = _flow_stmts(st.orelse, d_try)
+                        try_terminates = _stmt_terminates(st.orelse)
+                    cand_sets = ([] if try_terminates else [d_try_end]) + h_fallthrough_sets
                     if cand_sets:
-                        inter = set(cand_sets[0])
+                        fallthrough_defs = set(cand_sets[0])
                         for cs in cand_sets[1:]:
-                            inter &= cs
-                        defs = inter
+                            fallthrough_defs &= cs
+                    else:
+                        fallthrough_defs = set(entry_defs)
                     if st.finalbody:
-                        defs = _flow_stmts(st.finalbody, defs)
+                        # `finally` runs on BOTH terminating paths, uncaught exceptions at entry, and normal fallthrough
+                        fin_paths = [entry_defs, d_try, d_try_end, *h_all_exit_sets]
+                        fin_entry = set(fin_paths[0])
+                        for fp in fin_paths[1:]:
+                            fin_entry &= fp
+                        fin_out = _flow_stmts(st.finalbody, fin_entry)
+                        defs = _flow_stmts(st.finalbody, fallthrough_defs) if fallthrough_defs != fin_entry else fin_out
+                    else:
+                        defs = fallthrough_defs
                 elif isinstance(st, ast.Match):
                     _scan_expr(st.subject, defs)
                     has_irrefutable = False
@@ -538,30 +615,33 @@ def _invalid_property_arities(src: str, filename: str = "<module>") -> dict[tupl
 
 
 def _zero_arg_doc_calls(src: str, filename: str = "<module>") -> list[int]:
-    """Detect zero-argument `Doc()` calls (`TypeError` at import time in `typing_extensions.Doc`, `BUG-SW-161a`)."""
+    """Detect zero-argument `Doc()` calls (`TypeError` at import time in `typing_extensions.Doc`, `BUG-SW-161a`) with lexical-scope binding resolution."""
     try:
         tree = ast.parse(src, filename=filename)
     except (SyntaxError, RecursionError):
         return []
 
-    imported_doc_aliases: set[str] = set()
-    imported_typing_mods: set[str] = set()
-    local_req_arg_doc = False
-    for node in ast.walk(tree):
-        if isinstance(node, ast.ImportFrom) and node.module in ("typing", "typing_extensions"):
-            for al in node.names:
-                if al.name == "Doc":
-                    imported_doc_aliases.add(al.asname or al.name)
-        elif isinstance(node, ast.Import):
-            for al in node.names:
-                if al.name in ("typing", "typing_extensions"):
-                    imported_typing_mods.add(al.asname or al.name)
-        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == "Doc":
-            req_pos = len(node.args.posonlyargs) + len(node.args.args) - len(node.args.defaults)
-            if req_pos >= 1:
-                local_req_arg_doc = True
-
     lines: list[int] = []
+    try_types: tuple[type[ast.AST], ...] = (ast.Try, ast.TryStar) if hasattr(ast, "TryStar") else (ast.Try,)
+
+    def _extract_names(target: ast.AST) -> set[str]:
+        out_n: set[str] = set()
+        if isinstance(target, ast.Name):
+            out_n.add(target.id)
+        elif isinstance(target, (ast.Tuple, ast.List)):
+            for el in target.elts:
+                out_n.update(_extract_names(el))
+        elif isinstance(target, ast.Starred):
+            out_n.update(_extract_names(target.value))
+        return out_n
+
+    def _param_names(args: ast.arguments) -> set[str]:
+        pnames = {a.arg for a in (*args.posonlyargs, *args.args, *args.kwonlyargs)}
+        if args.vararg:
+            pnames.add(args.vararg.arg)
+        if args.kwarg:
+            pnames.add(args.kwarg.arg)
+        return pnames
 
     def _is_annotated_subscript(n: ast.AST) -> bool:
         if not isinstance(n, ast.Subscript):
@@ -570,28 +650,227 @@ def _zero_arg_doc_calls(src: str, filename: str = "<module>") -> list[int]:
             isinstance(n.value, ast.Attribute) and n.value.attr == "Annotated"
         )
 
-    def _scan(node: ast.AST, in_annotated: bool) -> None:
-        now_ann = in_annotated or _is_annotated_subscript(node)
-        if isinstance(node, ast.Call) and not node.args and not node.keywords:
+    def _collect_scope_bindings(stmts: list[ast.stmt]) -> dict[str, str]:
+        """Collect name bindings in a single lexical scope (`'doc_fn' | 'typing_mod' | 'other'`) without descending into nested scopes."""
+        binds: dict[str, str] = {}
+        non_local: set[str] = set()
+
+        def _walk_stmt(st: ast.stmt) -> None:
+            if isinstance(st, (ast.Global, ast.Nonlocal)):
+                non_local.update(st.names)
+                return
+            if isinstance(st, ast.ImportFrom):
+                is_typing = st.module in ("typing", "typing_extensions") and st.level == 0
+                for al in st.names:
+                    if al.name == "*":
+                        continue
+                    bound = al.asname or al.name
+                    binds[bound] = "doc_fn" if (is_typing and al.name == "Doc") else "other"
+                return
+            if isinstance(st, ast.Import):
+                for al in st.names:
+                    bound = al.asname or al.name.split(".", 1)[0]
+                    if al.name in ("typing", "typing_extensions") and ("." not in al.name or al.asname):
+                        binds[bound] = "typing_mod"
+                    else:
+                        binds[bound] = "other"
+                return
+            if isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                if st.name == "Doc":
+                    req_pos = len(st.args.posonlyargs) + len(st.args.args) - len(st.args.defaults)
+                    req_kw = sum(1 for d in st.args.kw_defaults if d is None)
+                    binds[st.name] = "doc_fn" if (req_pos >= 1 or req_kw >= 1) else "other"
+                else:
+                    binds[st.name] = "other"
+                return
+            if isinstance(st, ast.ClassDef):
+                binds[st.name] = "other"
+                return
+            if isinstance(st, ast.Assign):
+                for tg in st.targets:
+                    for nm in _extract_names(tg):
+                        binds[nm] = "other"
+                return
+            if isinstance(st, ast.AnnAssign):
+                if st.value is not None:
+                    for nm in _extract_names(st.target):
+                        binds[nm] = "other"
+                return
+            if isinstance(st, ast.AugAssign):
+                for nm in _extract_names(st.target):
+                    binds[nm] = "other"
+                return
+            if isinstance(st, (ast.For, ast.AsyncFor)):
+                for nm in _extract_names(st.target):
+                    binds[nm] = "other"
+                for sub in (*st.body, *st.orelse):
+                    _walk_stmt(sub)
+                return
+            if isinstance(st, (ast.With, ast.AsyncWith)):
+                for it in st.items:
+                    if it.optional_vars is not None:
+                        for nm in _extract_names(it.optional_vars):
+                            binds[nm] = "other"
+                for sub in st.body:
+                    _walk_stmt(sub)
+                return
+            if isinstance(st, ast.If):
+                for sub in (*st.body, *st.orelse):
+                    _walk_stmt(sub)
+                return
+            if isinstance(st, ast.While):
+                for sub in (*st.body, *st.orelse):
+                    _walk_stmt(sub)
+                return
+            if isinstance(st, try_types):
+                for sub in (*st.body, *st.orelse, *st.finalbody):
+                    _walk_stmt(sub)
+                for h in st.handlers:
+                    if h.name:
+                        binds[h.name] = "other"
+                    for sub in h.body:
+                        _walk_stmt(sub)
+                return
+            if isinstance(st, ast.Match):
+                for case in st.cases:
+                    for sub in case.body:
+                        _walk_stmt(sub)
+
+        for s in stmts:
+            _walk_stmt(s)
+        for nl in non_local:
+            binds.pop(nl, None)
+        return binds
+
+    def _scan_expr(expr: ast.AST | None, env: dict[str, str], in_annotated: bool) -> None:
+        if expr is None:
+            return
+        now_ann = in_annotated or _is_annotated_subscript(expr)
+        if isinstance(expr, ast.Lambda):
+            for dflt in expr.args.defaults:
+                _scan_expr(dflt, env, now_ann)
+            for kdflt in expr.args.kw_defaults:
+                if kdflt is not None:
+                    _scan_expr(kdflt, env, now_ann)
+            lam_env = dict(env)
+            for p_nm in _param_names(expr.args):
+                lam_env[p_nm] = "other"
+            _scan_expr(expr.body, lam_env, now_ann)
+            return
+        if isinstance(expr, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+            comp_env = dict(env)
+            for gen in expr.generators:
+                _scan_expr(gen.iter, comp_env, now_ann)
+                for t_nm in _extract_names(gen.target):
+                    comp_env[t_nm] = "other"
+                for if_c in gen.ifs:
+                    _scan_expr(if_c, comp_env, now_ann)
+            if isinstance(expr, ast.DictComp):
+                _scan_expr(expr.key, comp_env, now_ann)
+                _scan_expr(expr.value, comp_env, now_ann)
+            else:
+                _scan_expr(expr.elt, comp_env, now_ann)
+            return
+        if isinstance(expr, ast.Call) and not expr.args and not expr.keywords:
             is_bad = False
-            if isinstance(node.func, ast.Name):
-                if node.func.id in imported_doc_aliases or (
-                    node.func.id == "Doc" and (now_ann or local_req_arg_doc)
-                ):
+            if isinstance(expr.func, ast.Name):
+                bkind = env.get(expr.func.id)
+                if bkind == "doc_fn" or (expr.func.id == "Doc" and now_ann and bkind is None):
                     is_bad = True
-            elif (
-                isinstance(node.func, ast.Attribute)
-                and node.func.attr == "Doc"
-                and (now_ann or (isinstance(node.func.value, ast.Name) and node.func.value.id in imported_typing_mods))
-            ):
-                is_bad = True
+            elif isinstance(expr.func, ast.Attribute) and expr.func.attr == "Doc":
+                if isinstance(expr.func.value, ast.Name):
+                    vkind = env.get(expr.func.value.id)
+                    if vkind == "typing_mod" or (now_ann and vkind is None):
+                        is_bad = True
+                elif now_ann:
+                    is_bad = True
             if is_bad:
-                lines.append(int(getattr(node, "lineno", 0) or 0))
-        for ch in ast.iter_child_nodes(node):
-            _scan(ch, now_ann)
+                lines.append(int(getattr(expr, "lineno", 0) or 0))
+        for ch in ast.iter_child_nodes(expr):
+            _scan_expr(ch, env, now_ann)
+
+    def _scan_fn_signature(fn: ast.FunctionDef | ast.AsyncFunctionDef, env: dict[str, str]) -> None:
+        for dec in fn.decorator_list:
+            _scan_expr(dec, env, False)
+        for arg in (*fn.args.posonlyargs, *fn.args.args, *fn.args.kwonlyargs):
+            if arg.annotation is not None:
+                _scan_expr(arg.annotation, env, False)
+        if fn.args.vararg and fn.args.vararg.annotation is not None:
+            _scan_expr(fn.args.vararg.annotation, env, False)
+        if fn.args.kwarg and fn.args.kwarg.annotation is not None:
+            _scan_expr(fn.args.kwarg.annotation, env, False)
+        if fn.returns is not None:
+            _scan_expr(fn.returns, env, False)
+        for dflt in fn.args.defaults:
+            _scan_expr(dflt, env, False)
+        for kdflt in fn.args.kw_defaults:
+            if kdflt is not None:
+                _scan_expr(kdflt, env, False)
+
+    def _scan_stmts(
+        stmts: list[ast.stmt],
+        env: dict[str, str],
+        *,
+        outer_env_for_defs: dict[str, str] | None = None,
+    ) -> None:
+        for st in stmts:
+            if isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                _scan_fn_signature(st, env)
+                base_env = outer_env_for_defs if outer_env_for_defs is not None else env
+                fn_env = dict(base_env)
+                fn_env.update(_collect_scope_bindings(st.body))
+                for p_nm in _param_names(st.args):
+                    fn_env[p_nm] = "other"
+                _scan_stmts(st.body, fn_env)
+            elif isinstance(st, ast.ClassDef):
+                for dec in st.decorator_list:
+                    _scan_expr(dec, env, False)
+                for base in st.bases:
+                    _scan_expr(base, env, False)
+                for kw in st.keywords:
+                    _scan_expr(kw.value, env, False)
+                base_env = outer_env_for_defs if outer_env_for_defs is not None else env
+                cls_env = dict(base_env)
+                cls_env.update(_collect_scope_bindings(st.body))
+                _scan_stmts(st.body, cls_env, outer_env_for_defs=base_env)
+            elif isinstance(st, ast.If):
+                _scan_expr(st.test, env, False)
+                _scan_stmts(st.body, env, outer_env_for_defs=outer_env_for_defs)
+                _scan_stmts(st.orelse, env, outer_env_for_defs=outer_env_for_defs)
+            elif isinstance(st, (ast.For, ast.AsyncFor)):
+                _scan_expr(st.iter, env, False)
+                _scan_stmts(st.body, env, outer_env_for_defs=outer_env_for_defs)
+                _scan_stmts(st.orelse, env, outer_env_for_defs=outer_env_for_defs)
+            elif isinstance(st, ast.While):
+                _scan_expr(st.test, env, False)
+                _scan_stmts(st.body, env, outer_env_for_defs=outer_env_for_defs)
+                _scan_stmts(st.orelse, env, outer_env_for_defs=outer_env_for_defs)
+            elif isinstance(st, (ast.With, ast.AsyncWith)):
+                for it in st.items:
+                    _scan_expr(it.context_expr, env, False)
+                _scan_stmts(st.body, env, outer_env_for_defs=outer_env_for_defs)
+            elif isinstance(st, try_types):
+                _scan_stmts(st.body, env, outer_env_for_defs=outer_env_for_defs)
+                for h in st.handlers:
+                    if h.type is not None:
+                        _scan_expr(h.type, env, False)
+                    _scan_stmts(h.body, env, outer_env_for_defs=outer_env_for_defs)
+                _scan_stmts(st.orelse, env, outer_env_for_defs=outer_env_for_defs)
+                _scan_stmts(st.finalbody, env, outer_env_for_defs=outer_env_for_defs)
+            elif isinstance(st, ast.Match):
+                _scan_expr(st.subject, env, False)
+                for case in st.cases:
+                    if case.guard is not None:
+                        _scan_expr(case.guard, env, False)
+                    _scan_stmts(case.body, env, outer_env_for_defs=outer_env_for_defs)
+            else:
+                for ch in ast.iter_child_nodes(st):
+                    if isinstance(ch, ast.expr):
+                        _scan_expr(ch, env, False)
 
     try:
-        _scan(tree, False)
+        top_env = _collect_scope_bindings(tree.body)
+        _scan_stmts(tree.body, top_env)
     except RecursionError:
         return []
     return sorted(lines)

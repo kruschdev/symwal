@@ -43,19 +43,26 @@ def _safe_unparse(node: ast.AST) -> str | None:
         return None
 
 
-def _get_cached_file_jit_summary(raw_bytes: bytes, rel: str) -> dict[str, Any] | None:
+_WILDCARD_IMP_BYTES_RE = re.compile(rb"\bimport(?:\s|\\\r?\n)+\*")
+
+
+def _get_cached_file_jit_summary(
+    raw_bytes: bytes, rel: str, *, repo_root: Path | None = None
+) -> dict[str, Any] | None:
+    has_wildcard_imp = bool(_WILDCARD_IMP_BYTES_RE.search(raw_bytes))
     digest = hashlib.blake2b(raw_bytes, digest_size=16).digest()
     mem_key = (digest, f"py{_PY_VER}:s{_JIT_SCHEMA_V}:{rel}")
-    hit = _JIT_FILE_SUMMARY_CACHE.get(mem_key)
-    if hit is not None:
-        _JIT_FILE_SUMMARY_CACHE.move_to_end(mem_key)
-        return hit
     rel_hash = hashlib.blake2b(os.fsencode(rel), digest_size=6).hexdigest()
     disk_key = f"jitf:v1:py{_PY_VER}:s{_JIT_SCHEMA_V}:{digest.hex()}:{rel_hash}"
-    disk_hit = _repo_jit_cache_get(disk_key)
-    if isinstance(disk_hit, dict):
-        _lru_put(_JIT_FILE_SUMMARY_CACHE, mem_key, disk_hit, max_size=_JIT_FILE_CACHE_MAX)
-        return disk_hit
+    if not has_wildcard_imp:
+        hit = _JIT_FILE_SUMMARY_CACHE.get(mem_key)
+        if hit is not None:
+            _JIT_FILE_SUMMARY_CACHE.move_to_end(mem_key)
+            return hit
+        disk_hit = _repo_jit_cache_get(disk_key)
+        if isinstance(disk_hit, dict):
+            _lru_put(_JIT_FILE_SUMMARY_CACHE, mem_key, disk_hit, max_size=_JIT_FILE_CACHE_MAX)
+            return disk_hit
 
     src = raw_bytes.decode("utf-8", errors="replace")
     try:
@@ -199,7 +206,7 @@ def _get_cached_file_jit_summary(raw_bytes: bytes, rel: str) -> dict[str, Any] |
             if any(r[3] for r in m_records):
                 class_self_refs.append([top_n.name, m_records])
 
-    pre_undef_map = _unresolved_globals_with_scope_lines(src, rel)
+    pre_undef_map = _unresolved_globals_with_scope_lines(src, rel, repo_root=repo_root)
     sorted_pre_undef = (
         [[nm, sc, int(lno)] for nm, (sc, lno) in sorted(pre_undef_map.items(), key=lambda kv: kv[1][1])[:4]]
         if 1 <= len(pre_undef_map) <= 6
@@ -219,8 +226,9 @@ def _get_cached_file_jit_summary(raw_bytes: bytes, rel: str) -> dict[str, Any] |
         "class_self_refs": class_self_refs,
         "sorted_pre_undef": sorted_pre_undef,
     }
-    _lru_put(_JIT_FILE_SUMMARY_CACHE, mem_key, summary, max_size=_JIT_FILE_CACHE_MAX)
-    _repo_jit_cache_put(disk_key, "jit_file", summary)
+    if not has_wildcard_imp:
+        _lru_put(_JIT_FILE_SUMMARY_CACHE, mem_key, summary, max_size=_JIT_FILE_CACHE_MAX)
+        _repo_jit_cache_put(disk_key, "jit_file", summary)
     return summary
 
 
@@ -302,7 +310,7 @@ def extract_jit_ast_playbook(
             raw_bytes = p.read_bytes()
         except OSError:
             continue
-        summary = _get_cached_file_jit_summary(raw_bytes, rel)
+        summary = _get_cached_file_jit_summary(raw_bytes, rel, repo_root=resolved_root)
         if summary is None:
             continue
 
@@ -493,26 +501,29 @@ def extract_jit_ast_playbook(
                 fp_hasher.update(b"\x00")
                 fp_hasher.update(c_dig)
                 fp_hasher.update(f":{m_ns}:{sz}\n".encode("ascii"))
+            plug_has_wildcard = any(bool(_WILDCARD_IMP_BYTES_RE.search(m_raw)) for m_raw in cand_raw_bytes.values())
             plug_key = (
                 f"plug:v4:py{_PY_VER}:s{_PLUG_SCHEMA_V}:{workspace_hash(resolved_root)}:{safe_pkg}:{fp_hasher.hexdigest()}"
             )
-            cached_plugs: list[tuple[str, list[tuple[str, str, int]], int]] | None = _PLUG_SCAN_CACHE.get(plug_key)
-            if cached_plugs is not None:
-                _PLUG_SCAN_CACHE.move_to_end(plug_key)
-            else:
-                disk_hit = _repo_jit_cache_get(plug_key)
-                if isinstance(disk_hit, list):
-                    parsed_plugs: list[tuple[str, list[tuple[str, str, int]], int]] = []
-                    for x in disk_hit:
-                        if isinstance(x, list) and len(x) == 3 and isinstance(x[1], list):
-                            raw_u = [
-                                (str(u[0]), str(u[1]), int(u[2]))
-                                for u in x[1]
-                                if isinstance(u, list) and len(u) == 3
-                            ]
-                            parsed_plugs.append((str(x[0]), raw_u, int(x[2])))
-                    cached_plugs = parsed_plugs
-                    _lru_put(_PLUG_SCAN_CACHE, plug_key, cached_plugs, max_size=_PLUG_SCAN_CACHE_MAX)
+            cached_plugs: list[tuple[str, list[tuple[str, str, int]], int]] | None = None
+            if not plug_has_wildcard:
+                cached_plugs = _PLUG_SCAN_CACHE.get(plug_key)
+                if cached_plugs is not None:
+                    _PLUG_SCAN_CACHE.move_to_end(plug_key)
+                else:
+                    disk_hit = _repo_jit_cache_get(plug_key)
+                    if isinstance(disk_hit, list):
+                        parsed_plugs: list[tuple[str, list[tuple[str, str, int]], int]] = []
+                        for x in disk_hit:
+                            if isinstance(x, list) and len(x) == 3 and isinstance(x[1], list):
+                                raw_u = [
+                                    (str(u[0]), str(u[1]), int(u[2]))
+                                    for u in x[1]
+                                    if isinstance(u, list) and len(u) == 3
+                                ]
+                                parsed_plugs.append((str(x[0]), raw_u, int(x[2])))
+                        cached_plugs = parsed_plugs
+                        _lru_put(_PLUG_SCAN_CACHE, plug_key, cached_plugs, max_size=_PLUG_SCAN_CACHE_MAX)
             if cached_plugs is None:
                 cached_plugs = []
                 for _prio, m_rel, _target_str, _m_ns, _sz in cand_records:
@@ -522,18 +533,19 @@ def extract_jit_ast_playbook(
                     if m_raw_opt is None:
                         continue
                     m_src = m_raw_opt.decode("utf-8", errors="replace")
-                    m_undef = _unresolved_globals_with_scope_lines(m_src, m_rel)
+                    m_undef = _unresolved_globals_with_scope_lines(m_src, m_rel, repo_root=resolved_root)
                     if 1 <= len(m_undef) <= 4:
                         sorted_u = sorted(m_undef.items(), key=lambda kv: kv[1][1])[:3]
                         first_lno_u = int(sorted_u[0][1][1])
                         raw_u_list = [(nm, sc, int(lno)) for nm, (sc, lno) in sorted_u]
                         cached_plugs.append((m_rel, raw_u_list, first_lno_u))
-                _lru_put(_PLUG_SCAN_CACHE, plug_key, cached_plugs, max_size=_PLUG_SCAN_CACHE_MAX)
-                _repo_jit_cache_put(
-                    plug_key,
-                    "plug_scan",
-                    [[a, [[nm, sc, int(lno)] for nm, sc, lno in b], int(c)] for a, b, c in cached_plugs],
-                )
+                if not plug_has_wildcard:
+                    _lru_put(_PLUG_SCAN_CACHE, plug_key, cached_plugs, max_size=_PLUG_SCAN_CACHE_MAX)
+                    _repo_jit_cache_put(
+                        plug_key,
+                        "plug_scan",
+                        [[a, [[nm, sc, int(lno)] for nm, sc, lno in b], int(c)] for a, b, c in cached_plugs],
+                    )
             for m_rel, raw_u_list, m_first_lno in cached_plugs:
                 m_items = [
                     f"{nm}@L{lno}"
