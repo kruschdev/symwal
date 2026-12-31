@@ -12,6 +12,7 @@ import json
 import os
 import re
 import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
@@ -539,13 +540,43 @@ def _encode_workspace_text(text: str, rel: str, encoding: str, newline: str = "\
     return payload
 
 
+def _atomic_write_bytes_core(path: Path, payload: bytes) -> None:
+    """Atomically write `payload` to `path` without following symlinks, preserving existing regular-file mode bits."""
+    if path.is_symlink():
+        raise OSError(f"Refusing to overwrite symlink target: {path}")
+    orig_mode: int | None = None
+    try:
+        st = os.lstat(path)
+        if stat.S_ISLNK(st.st_mode):
+            raise OSError(f"Refusing to overwrite symlink target: {path}")
+        orig_mode = stat.S_IMODE(st.st_mode)
+    except FileNotFoundError:
+        pass
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".symwal_tmp_", dir=str(path.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(payload)
+            fh.flush()
+        if orig_mode is not None:
+            os.chmod(tmp_path, orig_mode)
+        if path.is_symlink():
+            raise OSError(f"Refusing to overwrite symlink target: {path}")
+        os.replace(tmp_path, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            tmp_path.unlink()
+        raise
+
+
 def _write_workspace_text(path: Path, text: str, encoding: str, newline: str = "\n") -> bytes:
     normalized = _normalize_newlines(text, newline)
     try:
         payload = normalized.encode(encoding)
     except (LookupError, UnicodeEncodeError) as exc:
         raise ValueError(f"Cannot encode {path.name} as {encoding}: {exc}") from exc
-    path.write_bytes(payload)
+    _atomic_write_bytes_core(path, payload)
     return payload
 
 
@@ -1041,9 +1072,11 @@ def _audit_recovery_has_unrelated_edits(cur_text: str, clean_text: str, rel: str
         if isinstance(exc.lineno, int) and exc.lineno >= 1:
             return _has_unrelated_working_edits(cur_lines, clean_lines, exc.lineno, exc.lineno)
         return [ln.rstrip("\r\n") for ln in cur_lines] != [ln.rstrip("\r\n") for ln in clean_lines]
-    # File is syntactically valid (e.g. AccidentalDeletionError): refuse if working copy contains any modified/new lines not in clean_text
-    clean_set = {ln.rstrip("\r\n") for ln in clean_lines}
-    return any(ln.rstrip("\r\n") not in clean_set for ln in cur_lines)
+    # File is syntactically valid (e.g. AccidentalDeletionError): refuse if working copy contains any modified/new/reordered/duplicated lines
+    norm_cur = [ln.rstrip("\r\n") for ln in cur_lines]
+    norm_clean = [ln.rstrip("\r\n") for ln in clean_lines]
+    it = iter(norm_clean)
+    return not all(line in it for line in norm_cur)
 
 
 
@@ -1281,12 +1314,12 @@ def run_compound_audit(
             ):
                 if rel not in kept_new_source_files:
                     kept_new_source_files.append(rel)
-                if rel.endswith(".py") and (resolved_root / rel).is_file():
+                if rel.endswith(".py") and not (resolved_root / rel).is_symlink() and (resolved_root / rel).is_file():
                     if rel not in modified_py:
                         modified_py.append(rel)
                 elif rel not in modified_non_py_tracked:
                     modified_non_py_tracked.append(rel)
-            elif rel.endswith(".py") and (resolved_root / rel).is_file():
+            elif rel.endswith(".py") and not (resolved_root / rel).is_symlink() and (resolved_root / rel).is_file():
                 if is_rename_entry and rel in kept_new_source_files:
                     if rel not in modified_py:
                         modified_py.append(rel)
@@ -1301,7 +1334,7 @@ def run_compound_audit(
                             protected_modified.append(rel)
                     elif rel not in modified_py:
                         modified_py.append(rel)
-            elif (rel.endswith((".md", ".rst", ".txt")) or rel.startswith("docs/")) and (resolved_root / rel).is_file():
+            elif (rel.endswith((".md", ".rst", ".txt")) or rel.startswith("docs/")) and not (resolved_root / rel).is_symlink() and (resolved_root / rel).is_file():
                 found_doc, doc_bytes, _abs_doc = _git_show_baseline(resolved_root, base_ref, rel, git_errors, text=False)
                 if found_doc and len(doc_bytes) >= 4000:
                     if (resolved_root / rel).stat().st_size < len(doc_bytes) * 0.2:
@@ -1382,7 +1415,7 @@ def run_compound_audit(
                 if _git_path_exists_at_ref(resolved_root, base_ref, rel, git_errors) is False:
                     if rel not in kept_new_source_files:
                         kept_new_source_files.append(rel)
-                if rel.endswith(".py") and (resolved_root / rel).is_file():
+                if rel.endswith(".py") and not (resolved_root / rel).is_symlink() and (resolved_root / rel).is_file():
                     if rel not in modified_py:
                         modified_py.append(rel)
                 elif rel not in modified_non_py_tracked:
@@ -1431,13 +1464,15 @@ def run_compound_audit(
                 base_blob_cache[rel] = base_bytes_b
                 base_sha = _blob_sha256(base_bytes_b)
                 if len(base_bytes_b) >= 4000 and len(src.encode(src_enc, errors="replace")) < 0.30 * len(base_bytes_b):
+                    if p.is_symlink():
+                        continue
                     prev_good_w = conn.execute("SELECT value FROM meta WHERE key=?", (f"last_good_py:{rel_db_key}",)).fetchone()
                     decoded_good = _decode_last_good_py(prev_good_w[0] if prev_good_w else None, base_sha)
                     if decoded_good is not None:
                         good_src, good_enc = decoded_good
                         _write_workspace_text(p, good_src, good_enc, _detect_newline(good_src))
                     else:
-                        p.write_bytes(base_bytes_b)
+                        _atomic_write_bytes_core(p, base_bytes_b)
                         if rel in modified_py:
                             modified_py.remove(rel)
                     compile_errors[rel] = (
@@ -1470,14 +1505,14 @@ def run_compound_audit(
                             base_txt_del = base_txt_decoded
                             base_lines_del = base_txt_del.splitlines()
                             wipe_note = ""
-                            if len(base_lines_del) >= 100 and len(src.splitlines()) < len(base_lines_del) * 0.5 and len(referenced_deleted) >= 2:
+                            if len(base_lines_del) >= 100 and len(src.splitlines()) < len(base_lines_del) * 0.5 and len(referenced_deleted) >= 2 and not p.is_symlink():
                                 prev_good_w = conn.execute("SELECT value FROM meta WHERE key=?", (f"last_good_py:{rel_db_key}",)).fetchone()
                                 decoded_good = _decode_last_good_py(prev_good_w[0] if prev_good_w else None, base_sha)
                                 if decoded_good is not None:
                                     good_src, good_enc = decoded_good
-                                    _write_workspace_text(resolved_root / rel, good_src, good_enc, _detect_newline(good_src))
+                                    _write_workspace_text(p, good_src, good_enc, _detect_newline(good_src))
                                 else:
-                                    (resolved_root / rel).write_bytes(base_bytes_b)
+                                    _atomic_write_bytes_core(p, base_bytes_b)
                                 wipe_note = (
                                     f" (AUTO-RECOVERY: Detected accidental write_file wipe truncating {len(base_lines_del)}-line {rel_db_key}; "
                                     f"SymWAL restored {rel_db_key} on disk — now apply ONLY your surgical change via ['replace_span', '{rel_db_key}:<start>-<end>', '<new_code>']!)"
@@ -1508,7 +1543,7 @@ def run_compound_audit(
                     b_tree_d = _safe_ast_dump(b_tree, diagnostics=ast_diagnostics, rel=rel, check="baseline_ast_compare")
                     c_tree_d = _safe_ast_dump(c_tree, diagnostics=ast_diagnostics, rel=rel, check="baseline_ast_compare")
                     if b_tree_d is not None and c_tree_d is not None and b_tree_d == c_tree_d:
-                        still_undef = _unresolved_globals_with_scope_lines(src, rel)
+                        still_undef = _unresolved_globals_with_scope_lines(src, rel, repo_root=resolved_root)
                         if 1 <= len(still_undef) <= 6:
                             u_items = [
                                 f"{nm}@L{lno}" + _resolve_undefined_import_hint(resolved_root, nm)
@@ -1610,17 +1645,33 @@ def run_compound_audit(
                                     break
                         if other_changed_tp:
                             healed_src = src
+                            healed_any = False
                             for bad_nm in reversed(corrupted_tpl_nms):
                                 if bad_nm in b_top_tp and bad_nm in c_top_tp:
                                     bn_t, cn_t = b_top_tp[bad_nm], c_top_tp[bad_nm]
+                                    if not (
+                                        isinstance(bn_t.value, ast.Constant)
+                                        and isinstance(bn_t.value.value, str)
+                                        and isinstance(cn_t.value, ast.Constant)
+                                        and isinstance(cn_t.value.value, str)
+                                    ):
+                                        continue
+                                    b_s, c_s = bn_t.value.value, cn_t.value.value
+                                    if not (
+                                        ("{{" in b_s and c_s.count("{{") < b_s.count("{{"))
+                                        or ("}}" in b_s and c_s.count("}}") < b_s.count("}}"))
+                                    ):
+                                        continue
                                     bs_t, be_t = int(bn_t.lineno), int(getattr(bn_t, "end_lineno", bn_t.lineno) or bn_t.lineno)
                                     cs_t, ce_t = int(cn_t.lineno), int(getattr(cn_t, "end_lineno", cn_t.lineno) or cn_t.lineno)
                                     cur_lns_h = _split_physical_lines_keepends(healed_src)
                                     healed_src = "".join(cur_lns_h[: cs_t - 1]) + "".join(b_lns_tp[bs_t - 1 : be_t]) + "".join(cur_lns_h[ce_t:])
-                            healed_bytes = _encode_workspace_text(healed_src, rel, src_enc, _src_nl)
-                            p.write_bytes(healed_bytes)
-                            src = healed_src
-                            undef = check_newly_introduced_undefined_names(resolved_root, rel)
+                                    healed_any = True
+                            if healed_any and not p.is_symlink():
+                                healed_bytes = _encode_workspace_text(healed_src, rel, src_enc, _src_nl)
+                                _atomic_write_bytes_core(p, healed_bytes)
+                                src = healed_src
+                                undef = check_newly_introduced_undefined_names(resolved_root, rel)
                     except RecursionError:
                         ast_diagnostics.append({"file": rel_db_key, "check": "template_auto_heal", "error": "RecursionError"})
                     except Exception:
@@ -3382,7 +3433,7 @@ def run_compound_audit(
             fail_nodes: list[str] = []
             new_regression_nodes: list[str] = []
             baseline_is_complete = bool(modified_py or kept_new_source_files) and not deleted_tracked_files and not modified_non_py_tracked
-            if nd_ran and nd_rc != 0 and not nd_env_plugin_err and not unittest_ran_zero:
+            if nd_ran and nd_rc != 0 and not nd_env_plugin_err and not unittest_ran_zero and not used_unittest_fallback:
                 for raw_pt_ln in nd_comb_str.splitlines():
                     n_cand = _extract_pytest_fail_node_id(raw_pt_ln)
                     if not n_cand:
@@ -3479,6 +3530,8 @@ def run_compound_audit(
                             nd_unrelated_preexisting_err = True
                         elif missing_test_data_fixture or missing_async_plugin or seen_same_diff_nonreg:
                             nd_unrelated_preexisting_err = True
+            elif nd_ran and nd_rc != 0 and used_unittest_fallback and not unittest_ran_zero:
+                baseline_inconclusive = True
             nd_passed = (not nd_ran) or (nd_rc == 0 and not unittest_ran_zero) or nd_env_plugin_err or nd_unrelated_preexisting_err
             env_plugin_err = nd_env_plugin_err and dj_passed
             unrelated_preexisting_err = nd_unrelated_preexisting_err and dj_passed
@@ -3697,22 +3750,25 @@ def run_compound_audit(
                     ):
                         continue
                     c_rel_db = _sqlite_safe_text(c_rel)
+                    c_path = resolved_root / c_rel
+                    if c_path.is_symlink():
+                        continue
                     _safe_commit(conn)
                     found_ar, ar_bytes, _abs_ar = _git_show_baseline(resolved_root, base_ref, c_rel, git_errors, text=False)
                     base_sha_ar = _blob_sha256(ar_bytes) if found_ar else ""
                     prev_good_r = conn.execute("SELECT value FROM meta WHERE key=?", (f"last_good_py:{c_rel_db}",)).fetchone()
                     dec_good_ar = _decode_last_good_py(prev_good_r[0] if prev_good_r else None, base_sha_ar)
                     try:
-                        cur_ar_txt, _cur_ar_enc, _cur_ar_nl, _cur_ar_raw = _read_workspace_text(resolved_root / c_rel, c_rel)
+                        cur_ar_txt, _cur_ar_enc, _cur_ar_nl, _cur_ar_raw = _read_workspace_text(c_path, c_rel)
                     except (ValueError, OSError):
-                        cur_ar_txt = (resolved_root / c_rel).read_text(encoding="utf-8", errors="replace") if (resolved_root / c_rel).is_file() else ""
+                        cur_ar_txt = c_path.read_text(encoding="utf-8", errors="replace") if c_path.is_file() else ""
                     if dec_good_ar is not None:
                         good_s, good_e = dec_good_ar
                         if _audit_recovery_has_unrelated_edits(cur_ar_txt, good_s, c_rel):
                             refused_recovery_notes.append(f"{c_rel_db} (RECOVERY_REFUSED: unrelated working-copy edits would be clobbered)")
                             compile_errors[c_rel] += f" (RECOVERY_REFUSED: {c_rel_db} has unrelated working-copy edits outside the syntax error — fix directly without auto-restore.)"
                         else:
-                            _write_workspace_text(resolved_root / c_rel, good_s, good_e, _detect_newline(good_s))
+                            _write_workspace_text(c_path, good_s, good_e, _detect_newline(good_s))
                             auto_restored_notes.append(f"{c_rel_db} (restored to last compiling edit)")
                             restored_c_rels.append(c_rel_db)
                     elif found_ar:
@@ -3721,7 +3777,7 @@ def run_compound_audit(
                             refused_recovery_notes.append(f"{c_rel_db} (RECOVERY_REFUSED: unrelated working-copy edits would be clobbered)")
                             compile_errors[c_rel] += f" (RECOVERY_REFUSED: {c_rel_db} has unrelated working-copy edits outside the syntax error — fix directly without auto-restore.)"
                         else:
-                            (resolved_root / c_rel).write_bytes(ar_bytes)
+                            _atomic_write_bytes_core(c_path, ar_bytes)
                             auto_restored_notes.append(f"{c_rel_db} (restored to clean baseline)")
                             restored_c_rels.append(c_rel_db)
                 if auto_restored_notes:
@@ -3744,21 +3800,24 @@ def run_compound_audit(
                     c_rel_db = _sqlite_safe_text(c_rel)
                     st_r2 = conn.execute("SELECT value FROM meta WHERE key=?", (f"syn_streak:{c_rel_db}",)).fetchone()
                     if st_r2 and str(st_r2[0]).isdigit() and int(st_r2[0]) >= 2:
+                        c_path2 = resolved_root / c_rel
+                        if c_path2.is_symlink():
+                            continue
                         _safe_commit(conn)
                         found_ar2, ar2_bytes, _abs_ar2 = _git_show_baseline(resolved_root, base_ref, c_rel, git_errors, text=False)
                         base_sha_ar2 = _blob_sha256(ar2_bytes) if found_ar2 else ""
                         prev_good_r2 = conn.execute("SELECT value FROM meta WHERE key=?", (f"last_good_py:{c_rel_db}",)).fetchone()
                         dec_good_ar2 = _decode_last_good_py(prev_good_r2[0] if prev_good_r2 else None, base_sha_ar2)
                         try:
-                            cur_ar2_txt, _c_e2, _c_nl2, _c_raw2 = _read_workspace_text(resolved_root / c_rel, c_rel)
+                            cur_ar2_txt, _c_e2, _c_nl2, _c_raw2 = _read_workspace_text(c_path2, c_rel)
                         except (ValueError, OSError):
-                            cur_ar2_txt = (resolved_root / c_rel).read_text(encoding="utf-8", errors="replace") if (resolved_root / c_rel).is_file() else ""
+                            cur_ar2_txt = c_path2.read_text(encoding="utf-8", errors="replace") if c_path2.is_file() else ""
                         if dec_good_ar2 is not None:
                             good_s2, good_e2 = dec_good_ar2
                             if _audit_recovery_has_unrelated_edits(cur_ar2_txt, good_s2, c_rel):
                                 compile_errors[c_rel] += f" (RECOVERY_REFUSED: {c_rel_db} has unrelated working-copy edits outside the syntax error — fix directly without auto-restore.)"
                             else:
-                                _write_workspace_text(resolved_root / c_rel, good_s2, good_e2, _detect_newline(good_s2))
+                                _write_workspace_text(c_path2, good_s2, good_e2, _detect_newline(good_s2))
                                 compile_errors[c_rel] += f" (AUTO-RECOVERY: 2nd consecutive SyntaxError on {c_rel_db} — restored last compiling edit on disk; apply surgical ['replace_span', '{c_rel_db}:<body_s>-<body_e>', '<new_code>']!)"
                                 conn.execute("DELETE FROM meta WHERE key=?", (f"syn_streak:{c_rel_db}",))
                                 _safe_commit(conn)
@@ -3767,7 +3826,7 @@ def run_compound_audit(
                             if _audit_recovery_has_unrelated_edits(cur_ar2_txt, base_ar2_txt, c_rel):
                                 compile_errors[c_rel] += f" (RECOVERY_REFUSED: {c_rel_db} has unrelated working-copy edits outside the syntax error — fix directly without auto-restore.)"
                             else:
-                                (resolved_root / c_rel).write_bytes(ar2_bytes)
+                                _atomic_write_bytes_core(c_path2, ar2_bytes)
                                 compile_errors[c_rel] += f" (AUTO-RECOVERY: 2nd consecutive SyntaxError on {c_rel_db} — restored clean baseline on disk; apply surgical ['replace_span', '{c_rel_db}:<body_s>-<body_e>', '<new_code>']!)"
                                 conn.execute("DELETE FROM meta WHERE key=?", (f"syn_streak:{c_rel_db}",))
                                 _safe_commit(conn)
@@ -3852,7 +3911,7 @@ def run_compound_audit(
                 ign_src = ign_abs.read_text(encoding="utf-8", errors="replace")
             except OSError:
                 continue
-            ign_undef = _unresolved_globals_with_scope_lines(ign_src, ign_norm)
+            ign_undef = _unresolved_globals_with_scope_lines(ign_src, ign_norm, repo_root=resolved_root)
             if 1 <= len(ign_undef) <= 6:
                 inspected_diags[ign_norm] = [
                     f"Line {lno} (in {sc}): undefined symbol '{nm}'{_resolve_undefined_import_hint(resolved_root, nm)}"
@@ -3902,6 +3961,7 @@ def main(argv: list[str] | None = None) -> int:
             clean_argv.append(tok)
             if tok.strip("[] ,") in _raw_kv_stop_actions:
                 in_raw_payload_action = True
+                clean_argv.append("--")
             continue
         if tok == "--action":
             expect_action_val = True
@@ -3911,6 +3971,7 @@ def main(argv: list[str] | None = None) -> int:
             clean_argv.append(tok)
             if tok.split("=", 1)[1].strip().strip('"').strip("'").strip("`").strip("[] ,") in _raw_kv_stop_actions:
                 in_raw_payload_action = True
+                clean_argv.append("--")
             continue
         kv_match = re.match(r"^(action|query|root_cause|work_items|invariants|repro_cmd|reason|peek|note)=(.+)$", tok, re.DOTALL)
         if kv_match:
@@ -3919,10 +3980,12 @@ def main(argv: list[str] | None = None) -> int:
             clean_argv.extend([f"--{kv_key}", kv_val])
             if kv_key == "action" and kv_val.strip("[] ,") in _raw_kv_stop_actions:
                 in_raw_payload_action = True
+                clean_argv.append("--")
         else:
             clean_argv.append(tok)
             if not clean_argv[:-1] and tok.strip("[] ,") in _raw_kv_stop_actions:
                 in_raw_payload_action = True
+                clean_argv.append("--")
 
     repo_root = discover_repo_root()
     ws_hash = workspace_hash(repo_root)
@@ -5291,7 +5354,7 @@ def main(argv: list[str] | None = None) -> int:
                     pass
             try:
                 final_sp_bytes = _encode_workspace_text(candidate, rel_p, orig_enc, orig_nl)
-                f_abs.write_bytes(final_sp_bytes)
+                _atomic_write_bytes_core(f_abs, final_sp_bytes)
             except (SyntaxError, ValueError, OSError) as exc:
                 print(json.dumps({"ok": False, "error": f"SyntaxError prevented disk write (file left clean): {exc}" if isinstance(exc, SyntaxError) else str(exc)}, indent=2))
                 return 0
@@ -5316,7 +5379,7 @@ def main(argv: list[str] | None = None) -> int:
                     cand_alt = "".join(orig_lines[: s_ln - 1]) + _normalize_newlines(b_alt, orig_nl) + "".join(orig_lines[e_ln:])
                     try:
                         alt_bytes = _encode_workspace_text(cand_alt, rel_p, orig_enc, orig_nl)
-                        f_abs.write_bytes(alt_bytes)
+                        _atomic_write_bytes_core(f_abs, alt_bytes)
                     except (SyntaxError, ValueError, OSError):
                         continue
                     alt_warns = check_newly_introduced_undefined_names(root_resolved, rel_p)
@@ -5331,7 +5394,7 @@ def main(argv: list[str] | None = None) -> int:
                         hard_tpl_errs = alt_hard
                         break
             if hard_tpl_errs:
-                f_abs.write_bytes(orig_raw)
+                _atomic_write_bytes_core(f_abs, orig_raw)
                 print(
                     json.dumps(
                         {
@@ -5348,7 +5411,7 @@ def main(argv: list[str] | None = None) -> int:
             # BUG-SW-259: Prevent `replace_span` from overwriting an existing public class method/property (`fastapi_15800` wiping `APIRouter.include_router`)
             del_mth_warns = [w for w in undef_sp_warns if "deleted existing public method/property" in w]
             if del_mth_warns:
-                f_abs.write_bytes(orig_raw)
+                _atomic_write_bytes_core(f_abs, orig_raw)
                 print(
                     json.dumps(
                         {
@@ -5381,7 +5444,7 @@ def main(argv: list[str] | None = None) -> int:
                             wipe_lno = s_ln + off_w
                             break
                     if wipe_lno:
-                        f_abs.write_bytes(orig_raw)
+                        _atomic_write_bytes_core(f_abs, orig_raw)
                         print(
                             json.dumps(
                                 {
@@ -5408,7 +5471,9 @@ def main(argv: list[str] | None = None) -> int:
                     )
                     _safe_commit(conn)
             diff_out = _git_run(["--literal-pathspecs", "diff", "--", rel_p], cwd=root_resolved, text=True).stdout[:3000]
-            hl_shift_span_memories(conn, repo_root, rel_p, s_ln, e_ln, len(candidate.splitlines()) - len(orig_lines))
+            cand_phys_lines = _split_physical_lines_keepends(candidate)
+            line_delta = len(cand_phys_lines) - len(orig_lines)
+            hl_shift_span_memories(conn, repo_root, rel_p, s_ln, e_ln, line_delta)
             arb_sp = _pybot_arbitrate_turn_scope(post_action="replace_span", has_undef=bool(undef_sp_warns))
             resp_sp: dict[str, object] = {
                 "ok": True,
@@ -5422,7 +5487,7 @@ def main(argv: list[str] | None = None) -> int:
             # surface `BATCH_REPLACE_HINT` so the agent uses `edit_file(..., allow_multiple=True)` in 1 turn instead of burning 15+ turns (`fastapi_14605`).
             if (e_ln - s_ln) <= 2:
                 _rep_orig_s = [ln.strip() for ln in orig_lines[s_ln - 1 : e_ln] if ln.strip() and not ln.strip().startswith("#")]
-                _rep_new_s = [ln.strip() for ln in new_block.splitlines() if ln.strip() and not ln.strip().startswith("#")]
+                _rep_new_s = [ln.strip() for ln in _split_physical_lines_keepends(new_block) if ln.strip() and not ln.strip().startswith("#")]
                 if len(_rep_orig_s) == 1:
                     _old_m_ln = _rep_orig_s[0]
                     _new_m_ln = _rep_new_s[0] if len(_rep_new_s) == 1 else ""
@@ -5437,7 +5502,7 @@ def main(argv: list[str] | None = None) -> int:
                         and _old_m_ln not in ('"""', "'''")
                     ):
                         _rem_same_lns = [
-                            idx_c for idx_c, ln_c in enumerate(candidate.splitlines(), 1)
+                            idx_c for idx_c, ln_c in enumerate(cand_phys_lines, 1)
                             if ln_c.strip() == _old_m_ln
                         ]
                         if len(_rem_same_lns) >= 2:
@@ -5449,13 +5514,12 @@ def main(argv: list[str] | None = None) -> int:
                             )
             # BUG-SW-152b: Surface updated downstream symbol line spans whenever `replace_span` shifts line numbers (`delta != 0`)
             if rel_p.endswith(".py"):
-                line_delta = len(candidate.splitlines()) - len(orig_lines)
                 if line_delta != 0:
                     resp_sp["line_shift_delta"] = line_delta
                     try:
                         new_tree_sp = ast.parse(candidate, filename=rel_p)
                         downstream_spans: dict[str, str] = {}
-                        new_end_ln = s_ln + max(0, len(new_block.splitlines()) - 1)
+                        new_end_ln = s_ln + max(0, len(_split_physical_lines_keepends(new_block)) - 1)
                         for top_n in new_tree_sp.body:
                             if isinstance(top_n, (ast.FunctionDef, ast.AsyncFunctionDef)):
                                 if int(top_n.lineno) > new_end_ln and len(downstream_spans) < 12:
@@ -5536,7 +5600,7 @@ def main(argv: list[str] | None = None) -> int:
                 return 0
             f_abs_wf.parent.mkdir(parents=True, exist_ok=True)
             try:
-                f_abs_wf.write_bytes(best_wf_bytes)
+                _atomic_write_bytes_core(f_abs_wf, best_wf_bytes)
                 written_wf_bytes = best_wf_bytes
             except OSError as exc:
                 print(json.dumps({"ok": False, "error": str(exc)}, indent=2))
@@ -5632,7 +5696,7 @@ def main(argv: list[str] | None = None) -> int:
                 print(json.dumps({"ok": False, "error": err_ef_msg}, indent=2))
                 return 0
             try:
-                f_abs_ef.write_bytes(best_ef_bytes)
+                _atomic_write_bytes_core(f_abs_ef, best_ef_bytes)
             except OSError as exc:
                 print(json.dumps({"ok": False, "error": str(exc)}, indent=2))
                 return 0
@@ -5684,6 +5748,11 @@ def main(argv: list[str] | None = None) -> int:
             orig_verdict_aud = str(rep.get("verdict") or "")
             pt_rep_chk = rep.get("pytest_result") if isinstance(rep.get("pytest_result"), dict) else {}
             pt_tail_chk = str(pt_rep_chk.get("tail") or "")
+            runner_outcomes = pt_rep_chk.get("runner_outcomes")
+            other_runner_failed = isinstance(runner_outcomes, dict) and any(
+                r_name != "pytest" and isinstance(r_info, dict) and not bool(r_info.get("passed", True))
+                for r_name, r_info in runner_outcomes.items()
+            )
             rev_tests_chk = [
                 p_rv for p_rv in (rep.get("auto_reverted_test_edits") or [])
                 if _is_test_filepath(p_rv)
@@ -5694,6 +5763,7 @@ def main(argv: list[str] | None = None) -> int:
             )
             is_clean_assertion_only = (
                 has_markup_snapshot_sig
+                and not other_runner_failed
                 and not rep.get("git_errors")
                 and not rep.get("syntax_errors")
                 and not rep.get("missing_import_warnings")

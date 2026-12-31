@@ -1257,7 +1257,7 @@ def test_r02_import_baseline_swap_symlink_mode_and_incomplete_baseline(
     subprocess.run(["git", "commit", "-q", "-m", "add exec and symlink"], cwd=ws, check=True)
     subprocess.run(["git", "tag", "-f", "_swegemma_baseline"], cwd=ws, check=True)
 
-    # 1. Pre-existing RuntimeError at baseline + modified executable + symlink preserved across import swap!
+    # 1. Pre-existing RuntimeError at baseline + modified executable preserved across import swap!
     (ws / "pkg" / "app.py").write_text(
         "import json\n"
         "from pathlib import Path\n"
@@ -1269,16 +1269,26 @@ def test_r02_import_baseline_swap_symlink_mode_and_incomplete_baseline(
     )
     exec_p.write_text("RUN = 2\n", encoding="utf-8")
     os.chmod(exec_p, 0o755)
-    link_p.unlink()
-    link_p.symlink_to("tool.py")
 
     conn, _ = hl.open_db(ws)
     with contextlib.closing(conn):
         rep_ok = hl.run_compound_audit(conn, ws)
     assert rep_ok["ok"] is True, rep_ok
-    assert link_p.is_symlink() and os.readlink(link_p) == "tool.py"
+    assert link_p.is_symlink() and os.readlink(link_p) == "target.py"
     assert (exec_p.stat().st_mode & 0o777) == 0o755
     assert exec_p.read_text(encoding="utf-8") == "RUN = 2\n"
+
+    # 1b. Modifying tracked symlink `pkg/alias.py` classifies it as modified_non_py_tracked (L4-F) -> preserved untouched & baseline incomplete!
+    link_p.unlink()
+    link_p.symlink_to("tool.py")
+    conn_sym, _ = hl.open_db(ws)
+    with contextlib.closing(conn_sym):
+        rep_sym = hl.run_compound_audit(conn_sym, ws)
+    assert rep_sym["ok"] is False
+    assert link_p.is_symlink() and os.readlink(link_p) == "tool.py"
+    assert "pkg/alias.py" not in rep_sym["modified_source_files"]
+    link_p.unlink()
+    link_p.symlink_to("target.py")
 
     # 2. If non-Python tracked file `pkg/cfg.json` is ALSO modified, baseline is incomplete -> import error NOT suppressed!
     (ws / "pkg" / "cfg.json").write_text('{"ok": false}\n', encoding="utf-8")
@@ -1302,17 +1312,22 @@ def test_r02_sqlite_safe_text_and_surrogate_escaped_posix_filename(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     hl = _load_symwal()
-    # Unit checks for _sqlite_safe_text
+    from symwal.text import sqlite_safe_text
+
+    # Unit checks for _sqlite_safe_text and parity with symwal.text.sqlite_safe_text
     assert hl._sqlite_safe_text("pkg/café.py") == "pkg/café.py"
+    assert hl._sqlite_safe_text("pkg/café.py") == sqlite_safe_text("pkg/café.py")
     surr_a = os.fsdecode(b"pkg/bad_\xff.py")
     surr_b = os.fsdecode(b"pkg/bad_\xfe.py")
     safe_a = hl._sqlite_safe_text(surr_a)
     safe_b = hl._sqlite_safe_text(surr_b)
+    assert safe_a == sqlite_safe_text(surr_a)
+    assert safe_b == sqlite_safe_text(surr_b)
     assert safe_a != safe_b
     safe_a.encode("utf-8")  # strictly UTF-8 encodable for SQLite
     assert safe_a == hl._sqlite_safe_text(surr_a)  # deterministic
 
-    # End-to-end audit with a non-UTF-8 POSIX filename
+    # End-to-end audit with a non-UTF-8 POSIX filename exercising real ensure_indexed
     ws = _setup_workspace(
         tmp_path,
         monkeypatch,
@@ -1328,10 +1343,7 @@ def test_r02_sqlite_safe_text_and_surrogate_escaped_posix_filename(
     subprocess.run(["git", "commit", "-q", "-m", "add non-utf8 file"], cwd=ws, check=True)
     subprocess.run(["git", "tag", "-f", "_swegemma_baseline"], cwd=ws, check=True)
 
-    # Stub ensure_indexed so this test focuses purely on Lens 4 SQLite/JSON surrogate safety
-    monkeypatch.setattr(hl, "ensure_indexed", lambda *_a, **_kw: (0, 0))
-
-    # 1. Valid edit writes last_good_py & attempts row cleanly
+    # 1. Valid edit writes last_good_py & attempts row cleanly with real ensure_indexed
     raw_surr_path.write_bytes(b"VAL = 2\n")
     conn, _ = hl.open_db(ws)
     with contextlib.closing(conn):
@@ -1684,3 +1696,328 @@ def test_r02_ack_snapshot_lastrowid_verify_raw_payload_and_ast_target_module(
     ver_kv = json.loads(capsys.readouterr().out)
     assert ver_kv["ok"] is True, ver_kv
     assert ver_kv["mode"] == "python_c"
+
+
+# =============================================================================
+# R03 Lens 4 Regression Tests (L4-B through L4-I; L4-A tested above)
+# =============================================================================
+
+
+def test_r03_l4b_template_auto_heal_guard_no_false_restore(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """L4-B: Valid datetime format `{dt:%Y-%m-%d; %H:%M}` + sibling constant edit is NOT reverted on disk."""
+    hl = _load_symwal()
+    ws = _setup_workspace(
+        tmp_path,
+        monkeypatch,
+        "repo_r03_l4b",
+        {
+            "pkg/__init__.py": "",
+            "pkg/tpl.py": (
+                'DATE_FMT = "{dt:%Y-%m-%d}"\n'
+                'SVG_FMT = "body {{ color: red; }} {title}"\n'
+                "OTHER = 1\n"
+            ),
+        },
+    )
+    edited_dt = (
+        'DATE_FMT = "{dt:%Y-%m-%d; %H:%M}"\n'
+        'SVG_FMT = "body {{ color: red; }} {title}"\n'
+        "OTHER = 2\n"
+    )
+    (ws / "pkg" / "tpl.py").write_text(edited_dt, encoding="utf-8")
+
+    # 1. Real run_compound_audit keeps edited DATE_FMT intact on disk
+    conn, _ = hl.open_db(ws)
+    with contextlib.closing(conn):
+        rep = hl.run_compound_audit(conn, ws)
+    assert rep["ok"] is True, rep
+    assert (ws / "pkg" / "tpl.py").read_text(encoding="utf-8") == edited_dt
+
+    # 2. Even if an unescaped-braces warning fires for DATE_FMT (no `{{`/`}}` dropped), BUG-SW-223 MUST NOT overwrite disk!
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            hl,
+            "check_newly_introduced_undefined_names",
+            lambda *_a, **_kw: ["Line 1: String template 'DATE_FMT' has unescaped '{' or '}' braces breaking .format()!"],
+        )
+        conn2, _ = hl.open_db(ws)
+        with contextlib.closing(conn2):
+            hl.run_compound_audit(conn2, ws)
+    assert (ws / "pkg" / "tpl.py").read_text(encoding="utf-8") == edited_dt
+
+    # 3. Genuine `{{`/`}}` brace stripping on SVG_FMT alongside sibling edit STILL auto-heals!
+    corrupted_svg = (
+        'DATE_FMT = "{dt:%Y-%m-%d; %H:%M}"\n'
+        'SVG_FMT = "body { color: red; } {title}"\n'
+        "OTHER = 2\n"
+    )
+    (ws / "pkg" / "tpl.py").write_text(corrupted_svg, encoding="utf-8")
+    conn3, _ = hl.open_db(ws)
+    with contextlib.closing(conn3):
+        rep3 = hl.run_compound_audit(conn3, ws)
+    assert rep3["ok"] is True, rep3
+    healed_txt = (ws / "pkg" / "tpl.py").read_text(encoding="utf-8")
+    assert 'SVG_FMT = "body {{ color: red; }} {title}"' in healed_txt
+    assert 'DATE_FMT = "{dt:%Y-%m-%d; %H:%M}"' in healed_txt
+    assert "OTHER = 2" in healed_txt
+
+
+def test_r03_l4c_replace_span_u2028_preserves_downstream_memory_anchor(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """L4-C: Inserting U+2028 on line 1 via replace_span computes physical line_delta == 0 and preserves line 3 anchor."""
+    hl = _load_symwal()
+    ws = _setup_workspace(
+        tmp_path,
+        monkeypatch,
+        "repo_r03_l4c",
+        {
+            "pkg/__init__.py": "",
+            "pkg/u2028.py": 'header = "a"\nbody = "b"\nfooter = "c"\n',
+        },
+    )
+    conn, _ = hl.open_db(ws)
+    with contextlib.closing(conn):
+        rem = hl.hl_context_remember(
+            conn, ws, category="invariant", content="keep footer intact", anchor_spec="pkg/u2028.py:3-3"
+        )
+        assert rem["ok"] is True, rem
+
+    hl.main(["--", "replace_span", "pkg/u2028.py:1-1", "header = 'a\u2028b'"])
+    out = json.loads(capsys.readouterr().out)
+    assert out["ok"] is True, out
+    assert "line_shift_delta" not in out
+
+    conn2, _ = hl.open_db(ws)
+    with contextlib.closing(conn2):
+        row = conn2.execute(
+            "SELECT start_line, end_line FROM memories WHERE status='ACTIVE' AND anchor_path='pkg/u2028.py'"
+        ).fetchone()
+    assert row == (3, 3), row
+
+
+def test_r03_l4d_raw_cli_payload_flag_tokens_never_override_or_exit(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """L4-D: Flag-like payload tokens after raw-payload actions stay raw positionals and never crash argparse."""
+    hl = _load_symwal()
+    ws = _setup_workspace(
+        tmp_path,
+        monkeypatch,
+        "repo_r03_l4d",
+        {
+            "pkg/__init__.py": "",
+            "pkg/flags.txt": "--action=write_file\n",
+            "pkg/a.py": "X = '--action'\n",
+        },
+    )
+
+    # 1. --action=write_file inside edit_file payload MUST run edit_file, NOT write_file
+    hl.main(["--action", "edit_file", "pkg/flags.txt", "--action=write_file", "changed"])
+    r1 = json.loads(capsys.readouterr().out)
+    assert r1["ok"] is True, r1
+    assert "bytes_written" not in r1
+    assert (ws / "pkg" / "flags.txt").read_text(encoding="utf-8") == "changed\n"
+
+    # 2. --action inside named edit_file payload
+    hl.main(["--action", "edit_file", "pkg/a.py", "--action", "new"])
+    r2 = json.loads(capsys.readouterr().out)
+    assert r2["ok"] is True, r2
+    assert (ws / "pkg" / "a.py").read_text(encoding="utf-8") == "X = 'new'\n"
+
+    # 3. --action inside positional edit_file payload
+    (ws / "pkg" / "a.py").write_text("X = '--action'\n", encoding="utf-8")
+    hl.main(["edit_file", "pkg/a.py", "--action", "new"])
+    r3 = json.loads(capsys.readouterr().out)
+    assert r3["ok"] is True, r3
+    assert (ws / "pkg" / "a.py").read_text(encoding="utf-8") == "X = 'new'\n"
+
+    # 4. --note as replacement payload (no SystemExit(2))
+    (ws / "pkg" / "a.py").write_text("X = 'old'\n", encoding="utf-8")
+    hl.main(["--action", "edit_file", "pkg/a.py", "old", "--note"])
+    r4 = json.loads(capsys.readouterr().out)
+    assert r4["ok"] is True, r4
+    assert (ws / "pkg" / "a.py").read_text(encoding="utf-8") == "X = '--note'\n"
+
+    # 5. --target-id with non-integer value as payload (no SystemExit(2))
+    (ws / "pkg" / "a.py").write_text("X = '--target-id'\n", encoding="utf-8")
+    hl.main(["--action", "edit_file", "pkg/a.py", "--target-id", "abc"])
+    r5 = json.loads(capsys.readouterr().out)
+    assert r5["ok"] is True, r5
+    assert (ws / "pkg" / "a.py").read_text(encoding="utf-8") == "X = 'abc'\n"
+
+
+def test_r03_l4e_recovery_refuses_reordered_or_duplicated_edits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """L4-E: Deleting an export AND reordering/duplicating surviving lines triggers RECOVERY_REFUSED."""
+    hl = _load_symwal()
+    clean_src = "EXPORTED = 1\nMODE = 1\nMODE = 2\n"
+    assert hl._audit_recovery_has_unrelated_edits("MODE = 2\nMODE = 1\n", clean_src, "pkg/mod.py") is True
+    assert hl._audit_recovery_has_unrelated_edits("MODE = 1\nMODE = 1\n", clean_src, "pkg/mod.py") is True
+    assert hl._audit_recovery_has_unrelated_edits("MODE = 1\nMODE = 2\n", clean_src, "pkg/mod.py") is False
+
+    ws = _setup_workspace(
+        tmp_path,
+        monkeypatch,
+        "repo_r03_l4e",
+        {
+            "pkg/__init__.py": "",
+            "pkg/mod.py": clean_src,
+            "pkg/caller.py": "from pkg.mod import EXPORTED\nVAL = EXPORTED\n",
+        },
+    )
+    reordered_src = "MODE = 2\nMODE = 1\n"
+    (ws / "pkg" / "mod.py").write_text(reordered_src, encoding="utf-8")
+
+    conn, _ = hl.open_db(ws)
+    with contextlib.closing(conn):
+        rep1 = hl.run_compound_audit(conn, ws)
+        assert rep1["ok"] is False
+        assert "AccidentalDeletionError" in rep1["syntax_errors"].get("pkg/mod.py", "")
+        rep2 = hl.run_compound_audit(conn, ws)
+    assert rep2["ok"] is False
+    assert "RECOVERY_REFUSED" in rep2["syntax_errors"].get("pkg/mod.py", ""), rep2
+    assert (ws / "pkg" / "mod.py").read_text(encoding="utf-8") == reordered_src
+
+
+def test_r03_l4f_symlink_replacement_never_overwrites_sibling_target(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """L4-F: Replacing a tracked 4,506-byte .py module with a symlink to a sibling never overwrites the sibling."""
+    hl = _load_symwal()
+    big_src = "".join(f"LINE_{i:03d} = {i}\n" for i in range(320))
+    assert len(big_src.encode("utf-8")) >= 4506
+    ws = _setup_workspace(
+        tmp_path,
+        monkeypatch,
+        "repo_r03_l4f",
+        {
+            "pkg/__init__.py": "",
+            "pkg/big.py": big_src,
+            "pkg/sibling.py": "SIBLING = 'untouched'\n",
+        },
+    )
+    big_p = ws / "pkg" / "big.py"
+    sib_p = ws / "pkg" / "sibling.py"
+    big_p.unlink()
+    big_p.symlink_to("sibling.py")
+
+    conn, _ = hl.open_db(ws)
+    with contextlib.closing(conn):
+        rep = hl.run_compound_audit(conn, ws)
+    assert sib_p.read_text(encoding="utf-8") == "SIBLING = 'untouched'\n"
+    assert big_p.is_symlink() and os.readlink(big_p) == "sibling.py"
+    assert "pkg/big.py" not in rep["modified_source_files"]
+
+    with pytest.raises(OSError, match="symlink"):
+        hl._atomic_write_bytes_core(big_p, b"CORRUPTED = 1\n")
+    assert sib_p.read_text(encoding="utf-8") == "SIBLING = 'untouched'\n"
+
+
+def test_r03_l4g_unittest_fallback_regression_never_passes_ready_to_submit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """L4-G: Missing pytest + failing unittest fallback stays failed/inconclusive even on 2nd audit."""
+    hl = _load_symwal()
+    ws = _setup_workspace(
+        tmp_path,
+        monkeypatch,
+        "repo_r03_l4g",
+        {
+            "pkg/__init__.py": "",
+            "pkg/math_ops.py": "def add(a, b):\n    return a + b\n",
+            "tests/test_math.py": (
+                "import unittest\n"
+                "from pkg.math_ops import add\n"
+                "class TestMath(unittest.TestCase):\n"
+                "    def test_add(self):\n"
+                "        self.assertEqual(add(1, 2), 3)\n"
+            ),
+        },
+    )
+    (ws / "pkg" / "math_ops.py").write_text("def add(a, b):\n    return a - b\n", encoding="utf-8")
+
+    real_sub = subprocess.run
+
+    def _missing_pytest(cmd, *a, **kw):
+        if isinstance(cmd, list) and "-m" in cmd and "pytest" in cmd:
+            return subprocess.CompletedProcess(cmd, 1, "", "No module named pytest\n")
+        return real_sub(cmd, *a, **kw)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(subprocess, "run", _missing_pytest)
+        conn, _ = hl.open_db(ws)
+        with contextlib.closing(conn):
+            rep1 = hl.run_compound_audit(conn, ws, pytest_targets=["tests/test_math.py"], clean_scratch=False)
+            rep2 = hl.run_compound_audit(conn, ws, pytest_targets=["tests/test_math.py"], clean_scratch=False)
+
+    for rep in (rep1, rep2):
+        assert rep["ok"] is False, rep
+        assert rep["verdict"] != "READY_TO_SUBMIT", rep
+        pt = rep["pytest_result"]
+        assert pt["passed"] is False, pt
+        assert pt.get("baseline_inconclusive") is True, pt
+        assert not pt.get("zero_regressions_vs_baseline"), pt
+        assert not pt.get("ignored_preexisting_baseline_failure"), pt
+
+
+def test_r03_l4h_ack_snapshot_does_not_mask_independent_failing_django_runner(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """L4-H: Mixed Django (failing) + pytest HTML snapshot assertion + --ack-snapshot stays ok=False."""
+    hl = _load_symwal()
+    ws = _setup_workspace(
+        tmp_path,
+        monkeypatch,
+        "repo_r03_l4h",
+        {
+            "pkg/__init__.py": "",
+            "pkg/view.py": 'HTML = "<html>old</html>"\n',
+            "tests/runtests.py": "import sys\nprint('FAIL: django_app_test')\nsys.exit(1)\n",
+            "tests/app1/tests.py": "def test_dj():\n    assert False\n",
+            "tests/test_html.py": (
+                "from pkg.view import HTML\n"
+                "def test_html_snapshot():\n"
+                "    assert HTML == '<html>old</html>'\n"
+            ),
+        },
+    )
+    (ws / "pkg" / "view.py").write_text('HTML = "<html>new</html>"\n', encoding="utf-8")
+
+    hl.main(["--", "audit", "tests/app1/tests.py", "tests/test_html.py", "--ack-snapshot"])
+    out = json.loads(capsys.readouterr().out)
+    assert out["ok"] is False, out
+    assert out["verdict"] != "READY_TO_SUBMIT", out
+    pt = out["pytest_result"]
+    assert pt["runner_outcomes"]["django"]["passed"] is False, pt
+    assert not pt.get("acknowledged_pre_pr_snapshot_drift"), pt
+
+
+def test_r03_l4i_wildcard_relative_exports_pass_repo_root_in_comment_and_ignored_checks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """L4-I: Comment-only edit & ignored source target pass repo_root so local wildcard exports do not false-positive."""
+    hl = _load_symwal()
+    ws = _setup_workspace(
+        tmp_path,
+        monkeypatch,
+        "repo_r03_l4i",
+        {
+            "pkg/__init__.py": "",
+            "pkg/_helpers.py": "__all__ = ['LOCAL_EXPORT']\nLOCAL_EXPORT = 42\n",
+            "pkg/consumer.py": "from ._helpers import *\n\ndef compute():\n    return LOCAL_EXPORT\n",
+        },
+    )
+    (ws / "pkg" / "consumer.py").write_text(
+        "# benign comment\nfrom ._helpers import *\n\ndef compute():\n    return LOCAL_EXPORT\n",
+        encoding="utf-8",
+    )
+    conn, _ = hl.open_db(ws)
+    with contextlib.closing(conn):
+        rep = hl.run_compound_audit(conn, ws, pytest_targets=["pkg/consumer.py"])
+    assert rep["ok"] is True, rep
+    assert "pkg/consumer.py" not in rep["syntax_errors"], rep
+    assert "pkg/consumer.py" not in rep.get("inspected_source_file_warnings", {}), rep
