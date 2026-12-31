@@ -224,11 +224,13 @@ class PyBotSymWALMemory:
     @contextlib.contextmanager
     def _db(self, *, immediate: bool = False) -> Iterator[sqlite3.Connection]:
         iso = None if immediate else ""
-        if self.db_path != self._target_db_path:
-            with _PYBOT_MIGRATION_LOCK:
+        with contextlib.ExitStack() as stack:
+            if self.db_path != self._target_db_path:
+                stack.enter_context(_PYBOT_MIGRATION_LOCK)
                 if self._target_db_path.exists():
                     self.db_path = self._target_db_path
                     conn = sqlite3.connect(str(self.db_path), timeout=10.0, isolation_level=iso)
+                    stack.close()
                 else:
                     try:
                         conn = sqlite3.connect(
@@ -241,6 +243,7 @@ class PyBotSymWALMemory:
                         if self._target_db_path.exists():
                             self.db_path = self._target_db_path
                             conn = sqlite3.connect(str(self.db_path), timeout=10.0, isolation_level=iso)
+                            stack.close()
                         else:
                             raise
                     else:
@@ -248,42 +251,43 @@ class PyBotSymWALMemory:
                             conn.close()
                             self.db_path = self._target_db_path
                             conn = sqlite3.connect(str(self.db_path), timeout=10.0, isolation_level=iso)
-        else:
-            conn = sqlite3.connect(
-                str(self.db_path),
-                timeout=10.0,
-                isolation_level=iso,
-            )
-        try:
-            conn.execute("PRAGMA busy_timeout=10000")
-            for attempt in range(5):
-                try:
-                    conn.execute("PRAGMA journal_mode=WAL")
-                    break
-                except sqlite3.OperationalError as exc:
-                    msg = str(exc).lower()
-                    if ("locked" in msg or "busy" in msg) and attempt < 4:
-                        time.sleep(0.015 * (attempt + 1))
-                        continue
-                    with contextlib.suppress(sqlite3.OperationalError):
-                        conn.execute("PRAGMA journal_mode=MEMORY")
-                    break
-            conn.execute("PRAGMA synchronous=NORMAL")
-            if immediate:
-                conn.execute("BEGIN IMMEDIATE")
-                try:
-                    yield conn
-                    conn.execute("COMMIT")
-                except BaseException:
-                    if conn.in_transaction:
-                        with contextlib.suppress(sqlite3.Error):
-                            conn.execute("ROLLBACK")
-                    raise
+                            stack.close()
             else:
-                with conn:
-                    yield conn
-        finally:
-            conn.close()
+                conn = sqlite3.connect(
+                    str(self.db_path),
+                    timeout=10.0,
+                    isolation_level=iso,
+                )
+            try:
+                conn.execute("PRAGMA busy_timeout=10000")
+                for attempt in range(5):
+                    try:
+                        conn.execute("PRAGMA journal_mode=WAL")
+                        break
+                    except sqlite3.OperationalError as exc:
+                        msg = str(exc).lower()
+                        if ("locked" in msg or "busy" in msg) and attempt < 4:
+                            time.sleep(0.015 * (attempt + 1))
+                            continue
+                        with contextlib.suppress(sqlite3.OperationalError):
+                            conn.execute("PRAGMA journal_mode=MEMORY")
+                        break
+                conn.execute("PRAGMA synchronous=NORMAL")
+                if immediate:
+                    conn.execute("BEGIN IMMEDIATE")
+                    try:
+                        yield conn
+                        conn.execute("COMMIT")
+                    except BaseException:
+                        if conn.in_transaction:
+                            with contextlib.suppress(sqlite3.Error):
+                                conn.execute("ROLLBACK")
+                        raise
+                else:
+                    with conn:
+                        yield conn
+            finally:
+                conn.close()
 
     def _backfill_turns_fts(self, conn: sqlite3.Connection) -> int:
         cur = conn.execute(

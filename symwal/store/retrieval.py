@@ -20,12 +20,12 @@ from symwal.graph.bundle import (
 from symwal.graph.ppr import _prioritize_sweep_production_bundle, _shadow_repo_meta_temp
 from symwal.graph.spans import _polyglot_literal_grep
 from symwal.text import (
-    _SURR_PREFIX,
     _SWEEP_SECONDARY_PREFIXES,
     _is_secondary_sweep_entry,
     _is_test_filepath,
+    _resolve_repo_path,
     _strip_span_key,
-    decode_sqlite_safe_text,
+    is_canonical_sqlite_safe_path,
     span_key_filepath,
     sqlite_safe_text,
 )
@@ -60,11 +60,11 @@ def _split_target_span(root_resolved: Path, raw_target: str) -> tuple[str, str]:
                     abs_c = Path(pk_s).resolve()
                     cand_exists = abs_c.is_relative_to(root_resolved) and abs_c.exists()
                 if not cand_exists and cand_rel:
-                    rel_c = (root_resolved / cand_rel).resolve()
-                    cand_exists = rel_c.is_relative_to(root_resolved) and rel_c.exists()
+                    res_c = _resolve_repo_path(root_resolved, cand_rel)
+                    cand_exists = bool(res_c is not None and res_c[1].exists())
                 if not cand_exists and cand_rel_ws != cand_rel and cand_rel_ws:
-                    ws_c = (root_resolved / cand_rel_ws).resolve()
-                    cand_exists = ws_c.is_relative_to(root_resolved) and ws_c.exists()
+                    res_ws = _resolve_repo_path(root_resolved, cand_rel_ws)
+                    cand_exists = bool(res_ws is not None and res_ws[1].exists())
         if not cand_exists:
             head, tail = pk_s.rsplit(":", 1)
             return head.strip(), tail.strip()
@@ -79,24 +79,12 @@ def _current_file_peek_sig(root_resolved: Path, rel_path: str, cache: dict[str, 
         cache[rel_path] = None
         return None
     try:
-        p: Path | None = None
-        if cand_rel.startswith(_SURR_PREFIX):
-            decoded = decode_sqlite_safe_text(cand_rel)
-            if decoded != cand_rel:
-                if not decoded or "\x00" in decoded or Path(decoded).is_absolute():
-                    cache[rel_path] = None
-                    return None
-                dec_p = (root_resolved / decoded).resolve()
-                if not dec_p.is_relative_to(root_resolved):
-                    cache[rel_path] = None
-                    return None
-                if dec_p.exists():
-                    p = dec_p
-        if p is None:
-            lit_p = (root_resolved / cand_rel).resolve()
-            if lit_p.is_relative_to(root_resolved):
-                p = lit_p
-        if p is None or not p.is_file():
+        resolved = _resolve_repo_path(root_resolved, cand_rel)
+        if resolved is None:
+            cache[rel_path] = None
+            return None
+        _, p = resolved
+        if not p.is_file():
             cache[rel_path] = None
             return None
         st = p.stat()
@@ -733,7 +721,11 @@ class StoreRetrievalMixin:
                         else:
                             sl, el = 1, 120
                         rel_clean = rel_raw.lstrip("/")
-                        if rel_clean.startswith("workspace/") and not (root_resolved / rel_clean).exists():
+                        if (
+                            rel_clean.startswith("workspace/")
+                            and not is_canonical_sqlite_safe_path(rel_clean)
+                            and not (root_resolved / rel_clean).exists()
+                        ):
                             rel_clean = rel_clean.removeprefix("workspace/")
                         resolved_path: Path | None = None
                         if Path(rel_raw).is_absolute():
@@ -743,22 +735,10 @@ class StoreRetrievalMixin:
                                     resolved_path = abs_cand
                             except OSError:
                                 resolved_path = None
-                        if resolved_path is None and rel_clean.startswith(_SURR_PREFIX):
-                            dec_rel = decode_sqlite_safe_text(rel_clean)
-                            if dec_rel != rel_clean and dec_rel and "\x00" not in dec_rel and not Path(dec_rel).is_absolute():
-                                try:
-                                    dec_cand = (root_resolved / dec_rel).resolve()
-                                    if dec_cand.is_relative_to(root_resolved) and dec_cand.is_file():
-                                        resolved_path = dec_cand
-                                except OSError:
-                                    resolved_path = None
                         if resolved_path is None and rel_clean:
-                            try:
-                                rel_cand = (root_resolved / rel_clean).resolve()
-                                if rel_cand.is_relative_to(root_resolved) and rel_cand.is_file():
-                                    resolved_path = rel_cand
-                            except OSError:
-                                resolved_path = None
+                            resolved = _resolve_repo_path(root_resolved, rel_clean)
+                            if resolved is not None and resolved[1].is_file():
+                                resolved_path = resolved[1]
                         if resolved_path is None:
                             continue
                         rel = resolved_path.relative_to(root_resolved).as_posix()

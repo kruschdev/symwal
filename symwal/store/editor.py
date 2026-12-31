@@ -28,12 +28,13 @@ from symwal.config import (
 )
 from symwal.graph.spans import _find_large_docstring_ranges  # noqa: F401
 from symwal.text import (
-    _SURR_PREFIX,
     _hash_file_span,
     _is_test_filepath,
+    _resolve_repo_path,
     _strip_gutter_line_numbers,
     _unescape_llm_code_candidates,
     decode_sqlite_safe_text,
+    is_canonical_sqlite_safe_path,
     sqlite_safe_text,
 )
 
@@ -177,25 +178,30 @@ class StoreEditorMixin:
         else:
             rel_p, _, rng = ts_s.rpartition(":")
         rel_p = rel_p.strip().lstrip("/")
-        if rel_p.startswith("workspace/") and not (root_resolved / rel_p).exists():
+        if (
+            rel_p.startswith("workspace/")
+            and not is_canonical_sqlite_safe_path(rel_p)
+            and not (root_resolved / rel_p).exists()
+        ):
             rel_p = rel_p.removeprefix("workspace/")
         if not rel_p or not rng or "\x00" in rel_p:
             raise ValueError(f"Forbidden or malformed target_span: {target_span}")
-        if rel_p.startswith(_SURR_PREFIX):
-            dec_p = decode_sqlite_safe_text(rel_p)
-            if dec_p != rel_p:
-                if not dec_p or "\x00" in dec_p or Path(dec_p).is_absolute():
-                    raise ValueError(f"Forbidden or malformed target_span: {target_span}")
-                if (root_resolved / dec_p).exists() or not (root_resolved / rel_p).exists():
-                    rel_p = dec_p
+        cand_rel = rel_p
+        if is_canonical_sqlite_safe_path(rel_p):
+            cand_rel = decode_sqlite_safe_text(rel_p)
+            if not cand_rel or "\x00" in cand_rel or Path(cand_rel).is_absolute():
+                raise ValueError(f"Forbidden or malformed target_span: {target_span}")
 
-        raw_abs = root_resolved / rel_p
+        raw_abs = root_resolved / cand_rel
         cur = raw_abs
         while cur != root_resolved and cur != cur.parent:
             if cur.is_symlink():
                 raise ValueError(f"Forbidden symlink target_span: {target_span}")
             cur = cur.parent
-        f_abs = raw_abs.resolve()
+        resolved = _resolve_repo_path(root_resolved, rel_p)
+        if resolved is None:
+            raise ValueError(f"File not found inside workspace: {rel_p}")
+        _, f_abs = resolved
         if not f_abs.is_relative_to(root_resolved) or not f_abs.is_file():
             raise ValueError(f"File not found inside workspace: {rel_p}")
         rel_p = f_abs.relative_to(root_resolved).as_posix()
@@ -309,23 +315,29 @@ class StoreEditorMixin:
             found_b = False
             is_git_repo = False
             if rel_p.endswith(".py"):
-                is_git_repo = (root_resolved / ".git").exists() or bool(
-                    _run_git(["rev-parse", "--git-dir"], root_resolved)[0]
-                )
-                if is_git_repo:
-                    base_ref = _baseline_ref(repo_root)
-                    safe_base_ref = base_ref if base_ref and not base_ref.startswith("-") else "HEAD"
-                    git_errs: list[str] = []
-                    found_b, base_bytes_b, confirmed_absent = sw_core._git_show_baseline(
-                        root_resolved, safe_base_ref, rel_p, git_errs, text=False
-                    )
-                    if not found_b and not confirmed_absent:
-                        raise RuntimeError(
-                            f"Failed to verify git baseline for {rel_p} before write: {'; '.join(git_errs) or 'git lookup failed'}"
+                ok_top, top_out = _run_git(["rev-parse", "--show-toplevel"], root_resolved)
+                if ok_top and top_out.strip():
+                    git_root = Path(top_out.strip()).resolve()
+                    if f_abs.is_relative_to(git_root):
+                        is_git_repo = True
+                        git_rel = f_abs.relative_to(git_root).as_posix()
+                        base_ref = _baseline_ref(git_root)
+                        safe_base_ref = base_ref if base_ref and not base_ref.startswith("-") else "HEAD"
+                        git_errs: list[str] = []
+                        found_b, base_bytes_b, confirmed_absent = sw_core._git_show_baseline(
+                            git_root, safe_base_ref, git_rel, git_errs, text=False
                         )
-                    if found_b:
-                        base_sha = sw_core._blob_sha256(base_bytes_b)
-                        base_byte_size = len(base_bytes_b)
+                        if not found_b and not confirmed_absent:
+                            raise RuntimeError(
+                                f"Failed to verify git baseline for {rel_p} before write: {'; '.join(git_errs) or 'git lookup failed'}"
+                            )
+                        if found_b:
+                            base_sha = sw_core._blob_sha256(base_bytes_b)
+                            base_byte_size = len(base_bytes_b)
+                elif (root_resolved / ".git").exists():
+                    raise RuntimeError(
+                        f"Failed to verify git baseline for {rel_p} before write: git rev-parse --show-toplevel failed"
+                    )
 
             is_byte_wipe = bool(found_b and base_byte_size >= 4000 and len(best_bytes) < 0.30 * base_byte_size)
             orig_is_byte_wipe = bool(found_b and base_byte_size >= 4000 and len(orig_bytes) < 0.30 * base_byte_size)
@@ -409,7 +421,7 @@ class StoreEditorMixin:
                         if undef_warns
                         else "EDIT_APPLIED_MUST_RUN_AUDIT_NEXT",
                         **hud,
-                        "filepath": rel_p,
+                        "filepath": db_rel_p,
                         "replaced_lines": f"{s_ln}-{e_ln}",
                         **({"URGENT_UNDEFINED_SYMBOL_WARNING": undef_warns[:4]} if undef_warns else {}),
                     }
@@ -475,25 +487,68 @@ class StoreEditorMixin:
             now = time.time()
             if action == "certify":
                 root_resolved = repo_root.resolve()
-                rel, _, span = target_span.strip().partition(":")
+                ts_s = target_span.strip()
+                m_ts = re.match(r"^(.*):(\d+(?:-\d+)?)$", ts_s)
+                if m_ts:
+                    rel, span = m_ts.group(1), m_ts.group(2)
+                elif ":" in ts_s:
+                    cand = ts_s.lstrip("/")
+                    if (
+                        cand.startswith("workspace/")
+                        and not is_canonical_sqlite_safe_path(cand)
+                        and not (root_resolved / cand).exists()
+                    ):
+                        cand = cand.removeprefix("workspace/")
+                    cand_exists = False
+                    if cand and "\x00" not in cand:
+                        with contextlib.suppress(OSError, ValueError):
+                            if not is_canonical_sqlite_safe_path(cand):
+                                cand_p = root_resolved / cand
+                                cand_exists = cand_p.is_symlink() or (
+                                    cand_p.resolve().is_relative_to(root_resolved) and cand_p.exists()
+                                )
+                            else:
+                                res_c = _resolve_repo_path(root_resolved, cand)
+                                cand_exists = bool(res_c is not None and res_c[1].exists())
+                    if cand_exists:
+                        rel, span = ts_s, ""
+                    else:
+                        rel, sep, span = ts_s.rpartition(":")
+                        if sep and not span.strip():
+                            raise ValueError(f"Malformed line range in target_span: {target_span}")
+                else:
+                    rel, span = ts_s, ""
                 rel = rel.strip().lstrip("/")
-                if rel.startswith("workspace/") and not (root_resolved / rel).exists():
+                if (
+                    rel.startswith("workspace/")
+                    and not is_canonical_sqlite_safe_path(rel)
+                    and not (root_resolved / rel).exists()
+                ):
                     rel = rel.removeprefix("workspace/")
-                if not rel:
+                if not rel or "\x00" in rel:
                     raise ValueError(f"Malformed target_span: {target_span}")
-                raw_p = root_resolved / rel
+                cand_rel = rel
+                if is_canonical_sqlite_safe_path(rel):
+                    cand_rel = decode_sqlite_safe_text(rel)
+                    if not cand_rel or "\x00" in cand_rel or Path(cand_rel).is_absolute():
+                        raise ValueError(f"Malformed target_span: {target_span}")
+                raw_p = root_resolved / cand_rel
                 cur = raw_p
                 while cur != root_resolved and cur != cur.parent:
                     if cur.is_symlink():
                         raise ValueError(f"Refusing symlink target_span: {target_span}")
                     cur = cur.parent
-                p = raw_p.resolve()
+                resolved = _resolve_repo_path(root_resolved, rel)
+                if resolved is None:
+                    raise ValueError(f"Path outside workspace: {rel}")
+                _, p = resolved
                 try:
                     rel = p.relative_to(root_resolved).as_posix()
                 except ValueError as exc:
                     raise ValueError(f"Path outside workspace: {rel}") from exc
                 if not p.is_file():
                     raise ValueError(f"File not found: {rel}")
+                db_rel = sqlite_safe_text(rel)
                 total_lines = max(1, len(p.read_text(encoding="utf-8", errors="replace").splitlines()))
                 if span:
                     parts = [part.strip() for part in span.split("-", 1)]
@@ -508,18 +563,18 @@ class StoreEditorMixin:
                         e_ln = s_ln
                     if s_ln < 1 or e_ln < s_ln or s_ln > total_lines:
                         raise ValueError(
-                            f"Invalid line range {s_ln}-{e_ln} for {rel} (file has {total_lines} lines)"
+                            f"Invalid line range {s_ln}-{e_ln} for {db_rel} (file has {total_lines} lines)"
                         )
                     e_ln = min(e_ln, total_lines)
                 else:
                     s_ln, e_ln = 1, total_lines
-                h = _hash_file_span(repo_root, rel, s_ln, e_ln)
+                h = _hash_file_span(repo_root, db_rel, s_ln, e_ln)
                 model_conn.execute(
                     """
                     INSERT OR REPLACE INTO ws_certified_spans(ws_hash, filepath, start_line, end_line, span_hash, note, created_at)
                     VALUES (?, ?, ?, ?, ?, ?, ?)
                     """,
-                    (ws_hash, rel, s_ln, e_ln, h, note[:160], now),
+                    (ws_hash, db_rel, s_ln, e_ln, h, note[:160], now),
                 )
                 model_conn.commit()
                 if is_shared_sweep:
@@ -530,19 +585,19 @@ class StoreEditorMixin:
                             INSERT OR REPLACE INTO repo_sweep_certified_spans(filepath, start_line, end_line, span_hash, note, owner_model, created_at)
                             VALUES (?, ?, ?, ?, ?, ?, ?)
                             """,
-                            (rel, s_ln, e_ln, h, note[:160], canonical_model, now),
+                            (db_rel, s_ln, e_ln, h, note[:160], canonical_model, now),
                         )
                         repo_conn.commit()
                         lineage = self.get_shared_sweep_lineage(repo_conn, model_conn, ws_hash)
                     return {
                         "model_id": canonical_model,
-                        "certified": f"{rel}:{s_ln}-{e_ln}",
+                        "certified": f"{db_rel}:{s_ln}-{e_ln}",
                         "span_hash": h,
                         **lineage,
                     }
                 return {
                     "model_id": canonical_model,
-                    "certified": f"{rel}:{s_ln}-{e_ln}",
+                    "certified": f"{db_rel}:{s_ln}-{e_ln}",
                     "span_hash": h,
                     **self.get_workspace_lineage(model_conn, ws_hash),
                 }
@@ -563,20 +618,21 @@ class StoreEditorMixin:
                                 SELECT id, session_scope
                                 FROM repo_sweep_tickets
                                 WHERE status = 'ACTIVE'
-                                  AND (session_scope = ? OR session_scope = '')
+                                  AND (session_scope = ? OR session_scope = '' OR session_scope NOT LIKE 'sweep:%')
                                 ORDER BY id DESC LIMIT 1
                                 """,
                                 (session_id,),
                             ).fetchone()
                             if shared_act is not None:
                                 cand_shared = int(shared_act[0])
-                                cand_scope = str(shared_act[1] or session_id)
+                                raw_cand_scope = str(shared_act[1] or "")
+                                cand_scope = raw_cand_scope if raw_cand_scope.startswith("sweep:") else session_id
                                 cur_s = repo_conn.execute(
                                     """
                                     UPDATE repo_sweep_tickets
                                     SET status = 'RESOLVED', superseded_reason = ?, git_diff_stat = ?
                                     WHERE id = ? AND status = 'ACTIVE'
-                                      AND (session_scope = ? OR session_scope = '')
+                                      AND (session_scope = ? OR session_scope = '' OR session_scope NOT LIKE 'sweep:%')
                                     """,
                                     (res_reason, diff_stat, cand_shared, session_id),
                                 )

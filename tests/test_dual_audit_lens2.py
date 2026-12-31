@@ -2550,9 +2550,11 @@ def test_r04_l2_5_surr_and_colon_filenames_peek_spans_and_query_bundle_end_to_en
         m_conn.close()
     assert col_before and all(sig for _ts, sig in col_before.values())
 
-    store.query_bundle(
+    b_col2 = store.query_bundle(
         repo_path=repo, query="colon_alpha_fn", model_id="gemma4:e4b", session_id="l2-5-bundle"
     )
+    assert any("pkg/a:b.py:1-2" in str(x) for x in (b_col2.get("already_shown_in_prior_init") or []))
+    assert not any(k.startswith("pkg/a:b.py:") for k in (b_col2.get("auto_peek") or {}))
     m_conn, _, _ = store._open_model_db("gemma4:e4b")
     try:
         col_after = {
@@ -2586,3 +2588,291 @@ def test_r04_l2_5_surr_and_colon_filenames_peek_spans_and_query_bundle_end_to_en
         m_conn.close()
     assert any(k.startswith("pkg/a:b.py:") and v for k, v in bundle_sigs.items())
     assert any(k.startswith(f"{surr_rel}:") and v for k, v in bundle_sigs.items())
+
+
+# ---------------------------------------------------------------------------
+# R05 Lens 2 regression tests (L2-1 through L2-4)
+# ---------------------------------------------------------------------------
+
+
+def test_r05_l2_1_canonical_surr_prefix_replace_span_certify_and_retrieval(tmp_path: Path) -> None:
+    from symwal.store.retrieval import _current_file_peek_sig
+
+    store = SymWALStore(tmp_path / "r05_l2_1_store")
+    repo = tmp_path / "r05_l2_1_repo"
+    _init_repo(repo)
+
+    # 1. Both pkg/mod.py and literal __symwal_surr__/pkg/mod.py exist
+    real_mod = repo / "pkg" / "mod.py"
+    orig_real_mod = real_mod.read_text(encoding="utf-8")
+    lit_surr_mod = repo / "__symwal_surr__" / "pkg" / "mod.py"
+    lit_surr_mod.parent.mkdir(parents=True, exist_ok=True)
+    lit_surr_mod.write_text("VAL = 1\n", encoding="utf-8")
+
+    # Editing non-canonical __symwal_surr__/pkg/mod.py edits ONLY the literal file & returns canonical filepath
+    res1 = store.replace_span(
+        repo_path=repo,
+        target_span="__symwal_surr__/pkg/mod.py:1-1",
+        new_code="VAL = 2",
+        model_id="gemma4:e4b",
+        session_id="r05-l2-1",
+    )
+    assert real_mod.read_text(encoding="utf-8") == orig_real_mod
+    assert lit_surr_mod.read_text(encoding="utf-8") == "VAL = 2\n"
+    assert res1["filepath"] == "__symwal_surr__/__symwal_surr__/pkg/mod.py"
+    json.dumps(res1, allow_nan=False).encode("utf-8")
+
+    # Reusing the returned canonical filepath edits __symwal_surr__/pkg/mod.py again
+    res2 = store.replace_span(
+        repo_path=repo,
+        target_span=f"{res1['filepath']}:1-1",
+        new_code="VAL = 3",
+        model_id="gemma4:e4b",
+        session_id="r05-l2-1",
+    )
+    assert real_mod.read_text(encoding="utf-8") == orig_real_mod
+    assert lit_surr_mod.read_text(encoding="utf-8") == "VAL = 3\n"
+    assert res2["filepath"] == "__symwal_surr__/__symwal_surr__/pkg/mod.py"
+
+    # Canonical target whose decoded file does NOT exist must NEVER fall back to literal file
+    lit_canonical_name = repo / "__symwal_surr__" / "pkg" / "ghost_%FF.py"
+    lit_canonical_name.write_text("GHOST = 1\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="File not found"):
+        store.replace_span(
+            repo_path=repo,
+            target_span="__symwal_surr__/pkg/ghost_%FF.py:1-1",
+            new_code="GHOST = 2",
+            model_id="gemma4:e4b",
+            session_id="r05-l2-1",
+        )
+    assert lit_canonical_name.read_text(encoding="utf-8") == "GHOST = 1\n"
+    assert _current_file_peek_sig(repo.resolve(), "__symwal_surr__/pkg/ghost_%FF.py", {}) is None
+
+    # peek_spans targets literal __symwal_surr__/pkg/mod.py (not pkg/mod.py) and skips missing canonical target
+    pk = store.peek_spans(
+        repo_path=repo,
+        targets=["__symwal_surr__/pkg/mod.py:1-1", "__symwal_surr__/pkg/ghost_%FF.py:1-1"],
+        model_id="gemma4:e4b",
+        session_id="r05-l2-1",
+    )
+    assert "__symwal_surr__/__symwal_surr__/pkg/mod.py:1-1" in pk["peeks"]
+    assert "VAL = 3" in pk["peeks"]["__symwal_surr__/__symwal_surr__/pkg/mod.py:1-1"]
+    assert not any("ghost_" in k for k in pk["peeks"])
+
+    # 2. certify on __symwal_surr__/foo.py alongside foo.py hashes __symwal_surr__/foo.py (NOT foo.py)
+    foo_plain = repo / "foo.py"
+    foo_plain.write_text("PLAIN_FOO = 1\n", encoding="utf-8")
+    foo_surr = repo / "__symwal_surr__" / "foo.py"
+    foo_surr.write_text("SURR_FOO = 99\n", encoding="utf-8")
+
+    cert = store.manage_ticket(
+        repo_path=repo,
+        action="certify",
+        model_id="gemma4:e4b",
+        session_id="sweep:r05-l2-1",
+        target_span="__symwal_surr__/foo.py:1-1",
+        note="literal surr foo",
+    )
+    expected_surr_hash = hashlib.sha256(b"SURR_FOO = 99").hexdigest()[:16]
+    plain_hash = hashlib.sha256(b"PLAIN_FOO = 1").hexdigest()[:16]
+    assert cert["certified"] == "__symwal_surr__/__symwal_surr__/foo.py:1-1"
+    assert cert["span_hash"] == expected_surr_hash
+    assert cert["span_hash"] != plain_hash
+
+    # Read-only audit verifies the persisted canonical certified span without false drift
+    ro_audit = store.audit_workspace(
+        repo_path=repo, model_id="gemma4:e4b", session_id="sweep:r05-l2-1", read_only=True
+    )
+    assert ro_audit["ok"] is True
+    assert ro_audit["drifted_certified_spans"] == []
+
+    # Certify handles colon filenames cleanly and still rejects malformed spans
+    colon_file = repo / "pkg" / "a:b.py"
+    colon_file.write_text("COLON_X = 7\n", encoding="utf-8")
+    cert_col = store.manage_ticket(
+        repo_path=repo,
+        action="certify",
+        model_id="gemma4:e4b",
+        session_id="r05-l2-1",
+        target_span="pkg/a:b.py:1-1",
+    )
+    assert cert_col["certified"] == "pkg/a:b.py:1-1"
+    with pytest.raises(ValueError, match="Malformed line range"):
+        store.manage_ticket(
+            repo_path=repo,
+            action="certify",
+            model_id="gemma4:e4b",
+            session_id="r05-l2-1",
+            target_span="pkg/a:b.py:bad",
+        )
+
+
+def test_r05_l2_2_preexisting_schema_v10_normalizes_non_sweep_scope_on_open_and_resolve(tmp_path: Path) -> None:
+    store = SymWALStore(tmp_path / "r05_l2_2_store")
+    repo = tmp_path / "r05_l2_2_repo"
+    _init_repo(repo)
+
+    # Simulate a pre-existing schema_v10 DB (keep schema_v10='1', remove schema_v11) with non-sweep scope
+    r_conn, ws_hash, _ = store._open_repo_db(repo)
+    try:
+        r_conn.execute(
+            """
+            INSERT INTO repo_sweep_tickets(
+                ws_hash, repo_root, owner_model, status, supersedes_id, spec_text,
+                superseded_reason, git_diff_stat, session_scope, created_at
+            ) VALUES (?, ?, 'gemma4:e4b', 'ACTIVE', NULL, 'root_cause: Legacy v10 ordinary', '', '', 'ordinary', 100.0)
+            """,
+            (ws_hash, str(repo)),
+        )
+        r_conn.execute("DELETE FROM meta WHERE key = 'schema_v11'")
+        r_conn.commit()
+        v10_present = r_conn.execute("SELECT value FROM meta WHERE key = 'schema_v10'").fetchone()
+        assert v10_present == ("1",)
+    finally:
+        r_conn.close()
+
+    # Without calling sync_sweep_lineage_from_models, resolving under sweep:1 succeeds immediately
+    res = store.manage_ticket(
+        repo_path=repo,
+        action="resolve",
+        model_id="gemma4:e4b",
+        session_id="sweep:1",
+        reason="Resolved legacy v10 ticket",
+    )
+    assert res["resolved_ticket_id"] is not None
+    assert res["active_ticket"] is None
+
+    r_conn, _, _ = store._open_repo_db(repo)
+    try:
+        v11_row = r_conn.execute("SELECT value FROM meta WHERE key = 'schema_v11'").fetchone()
+        scope_row = r_conn.execute(
+            "SELECT session_scope, status FROM repo_sweep_tickets ORDER BY id DESC LIMIT 1"
+        ).fetchone()
+    finally:
+        r_conn.close()
+    assert v11_row == ("1",)
+    assert scope_row == ("", "RESOLVED")
+
+
+def test_r05_l2_3_replace_span_git_subdirectory_enforces_byte_wipe_and_last_good_py(tmp_path: Path) -> None:
+    store = SymWALStore(tmp_path / "r05_l2_3_store")
+    ws = tmp_path / "r05_l2_3_repo"
+    _init_repo(ws)
+
+    wide_py = ws / "pkg" / "wide.py"
+    orig_src = f'blob = "{"z" * 5000}"\n'
+    assert len(orig_src.encode("utf-8")) == 5010
+    wide_py.write_text(orig_src, encoding="utf-8")
+    multi_py = ws / "pkg" / "multi.py"
+    multi_py.write_text("X = 1\nY = 2\n", encoding="utf-8")
+    subprocess.run(["git", "add", "pkg/wide.py", "pkg/multi.py"], cwd=ws, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "add wide and multi"], cwd=ws, check=True)
+
+    # Running replace_span rooted in subdirectory ws/pkg must resolve git toplevel and block 30% byte wipe
+    with pytest.raises(ValueError, match="WipedModuleError"):
+        store.replace_span(
+            repo_path=str(ws / "pkg"),
+            target_span="wide.py:1-1",
+            new_code='blob = ""',
+            model_id="gemma4:e4b",
+            session_id="r05-l2-3",
+        )
+    assert wide_py.read_text(encoding="utf-8") == orig_src
+
+    # Surgical edit in subdirectory populates last_good_py against the git toplevel baseline
+    res_ok = store.replace_span(
+        repo_path=str(ws / "pkg"),
+        target_span="multi.py:2-2",
+        new_code="Y = 20",
+        model_id="gemma4:e4b",
+        session_id="r05-l2-3",
+    )
+    assert res_ok["filepath"] == "multi.py"
+    assert multi_py.read_text(encoding="utf-8") == "X = 1\nY = 20\n"
+    r_conn, _, _ = store._open_repo_db(ws / "pkg")
+    try:
+        lg_row = r_conn.execute("SELECT value FROM meta WHERE key = 'last_good_py:multi.py'").fetchone()
+    finally:
+        r_conn.close()
+    assert lg_row is not None and lg_row[0]
+
+
+def test_r05_l2_4_pybot_db_holds_migration_lock_across_legacy_wal_transaction(tmp_path: Path) -> None:
+    store_dir = tmp_path / "r05_l2_4_store"
+    session_id = "legacy-wal-race"
+
+    # Seed legacy pybot_<slug>_<digest>.sqlite DB owned by session_id
+    seed = PyBotSymWALMemory(session_id=session_id, store_dir=store_dir)
+    target_path = seed._target_db_path
+    legacy_path = seed.db_dir / target_path.name.replace("pybot_v2_", "pybot_", 1)
+    ck_conn = sqlite3.connect(str(target_path), timeout=5.0)
+    try:
+        ck_conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    finally:
+        ck_conn.close()
+    os.replace(target_path, legacy_path)
+    for sc in (Path(f"{target_path}-wal"), Path(f"{target_path}-shm")):
+        sc.unlink(missing_ok=True)
+
+    # Hold an open read transaction while constructing mem1 so mem1 defers migration and stays on legacy_path
+    blocker = sqlite3.connect(str(legacy_path), isolation_level=None)
+    try:
+        blocker.execute("BEGIN")
+        blocker.execute("SELECT COUNT(*) FROM session_state").fetchall()
+        w_conn = sqlite3.connect(str(legacy_path), timeout=5.0)
+        try:
+            w_conn.execute(
+                "INSERT OR REPLACE INTO session_state(key, json_val, updated_at) VALUES ('seed_k', '\"v0\"', 1.0)"
+            )
+            w_conn.commit()
+        finally:
+            w_conn.close()
+        mem1 = PyBotSymWALMemory(session_id=session_id, store_dir=store_dir)
+        assert mem1.db_path == legacy_path
+        assert mem1.db_path != mem1._target_db_path
+    finally:
+        blocker.execute("ROLLBACK")
+        blocker.close()
+
+    in_txn = threading.Event()
+    release_txn = threading.Event()
+    peer_result: list[PyBotSymWALMemory] = []
+    peer_errors: list[BaseException] = []
+    peer_finished_while_locked: list[bool] = []
+
+    def _peer_migrate() -> None:
+        try:
+            peer = PyBotSymWALMemory(session_id=session_id, store_dir=store_dir)
+            peer_finished_while_locked.append(not release_txn.is_set())
+            peer_result.append(peer)
+        except BaseException as exc:  # noqa: BLE001
+            peer_errors.append(exc)
+
+    def _mem1_write() -> None:
+        with mem1._db(immediate=True) as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO session_state(key, json_val, updated_at) VALUES ('topic', '\"survives_migration\"', 2.0)"
+            )
+            in_txn.set()
+            release_txn.wait(timeout=5.0)
+
+    t_write = threading.Thread(target=_mem1_write)
+    t_peer = threading.Thread(target=_peer_migrate)
+    t_write.start()
+    assert in_txn.wait(timeout=5.0)
+    t_peer.start()
+    time.sleep(0.15)
+    # Peer migration must still be blocked on _PYBOT_MIGRATION_LOCK while mem1's legacy transaction is open
+    assert not peer_result
+    release_txn.set()
+    t_write.join(timeout=5.0)
+    t_peer.join(timeout=5.0)
+
+    assert peer_errors == []
+    assert len(peer_result) == 1
+    assert peer_finished_while_locked == [False]
+    peer = peer_result[0]
+    assert peer.db_path == target_path
+    assert peer.memory.get("topic") == "survives_migration"
+    assert not legacy_path.exists()
+    assert not Path(f"{legacy_path}-wal").exists()
