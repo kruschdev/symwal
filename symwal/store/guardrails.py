@@ -307,6 +307,24 @@ class StoreGuardrailsMixin:
                     if row and row[0]:
                         ws_hash = repo_db.stem.removeprefix("repo_")
                         ws_roots[ws_hash] = str(row[0])
+                    r_tkt_cols = {
+                        str(r[1]) for r in r_conn.execute("PRAGMA table_info(repo_sweep_tickets)").fetchall()
+                    }
+                    if "session_scope" in r_tkt_cols:
+                        has_bad_scope = r_conn.execute(
+                            "SELECT 1 FROM repo_sweep_tickets WHERE status = 'ACTIVE' AND session_scope != '' AND session_scope NOT LIKE 'sweep:%' LIMIT 1"
+                        ).fetchone()
+                        if has_bad_scope is not None:
+                            r_conn.execute("BEGIN IMMEDIATE")
+                            try:
+                                r_conn.execute(
+                                    "UPDATE repo_sweep_tickets SET session_scope = '' WHERE status = 'ACTIVE' AND session_scope != '' AND session_scope NOT LIKE 'sweep:%'"
+                                )
+                                r_conn.commit()
+                            except BaseException:
+                                if r_conn.in_transaction:
+                                    r_conn.rollback()
+                                raise
             except sqlite3.Error:
                 continue
 
@@ -344,6 +362,9 @@ class StoreGuardrailsMixin:
                     with contextlib.closing(repo_conn):
                         try:
                             repo_conn.execute("BEGIN IMMEDIATE")
+                            repo_conn.execute(
+                                "UPDATE repo_sweep_tickets SET session_scope = '' WHERE status = 'ACTIVE' AND session_scope != '' AND session_scope NOT LIKE 'sweep:%'"
+                            )
                             cur_active = repo_conn.execute(
                                 "SELECT id, created_at, spec_text FROM repo_sweep_tickets WHERE status = 'ACTIVE' ORDER BY created_at DESC, id DESC LIMIT 1"
                             ).fetchone()

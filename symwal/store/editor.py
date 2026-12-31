@@ -28,10 +28,13 @@ from symwal.config import (
 )
 from symwal.graph.spans import _find_large_docstring_ranges  # noqa: F401
 from symwal.text import (
+    _SURR_PREFIX,
     _hash_file_span,
     _is_test_filepath,
     _strip_gutter_line_numbers,
     _unescape_llm_code_candidates,
+    decode_sqlite_safe_text,
+    sqlite_safe_text,
 )
 
 _STRICT_NEWLINE_RE = re.compile(r"\r\n|\n|\r")
@@ -167,12 +170,24 @@ class StoreEditorMixin:
         """Syntax-checked, gutter-stripped line-span replacement with `EDIT_APPLIED_MUST_RUN_AUDIT_NEXT` gate (`p62/p63`)."""
         repo_root = self.resolve_repo_root(repo_path)
         root_resolved = repo_root.resolve()
-        rel_p, _, rng = target_span.strip().partition(":")
+        ts_s = target_span.strip()
+        m_ts = re.match(r"^(.*):(\d+(?:-\d+)?)$", ts_s)
+        if m_ts:
+            rel_p, rng = m_ts.group(1), m_ts.group(2)
+        else:
+            rel_p, _, rng = ts_s.rpartition(":")
         rel_p = rel_p.strip().lstrip("/")
         if rel_p.startswith("workspace/") and not (root_resolved / rel_p).exists():
             rel_p = rel_p.removeprefix("workspace/")
-        if not rel_p or not rng:
+        if not rel_p or not rng or "\x00" in rel_p:
             raise ValueError(f"Forbidden or malformed target_span: {target_span}")
+        if rel_p.startswith(_SURR_PREFIX):
+            dec_p = decode_sqlite_safe_text(rel_p)
+            if dec_p != rel_p:
+                if not dec_p or "\x00" in dec_p or Path(dec_p).is_absolute():
+                    raise ValueError(f"Forbidden or malformed target_span: {target_span}")
+                if (root_resolved / dec_p).exists() or not (root_resolved / rel_p).exists():
+                    rel_p = dec_p
 
         raw_abs = root_resolved / rel_p
         cur = raw_abs
@@ -292,15 +307,25 @@ class StoreEditorMixin:
             base_sha = ""
             base_byte_size = 0
             found_b = False
+            is_git_repo = False
             if rel_p.endswith(".py"):
-                base_ref = _baseline_ref(repo_root)
-                safe_base_ref = base_ref if base_ref and not base_ref.startswith("-") else "HEAD"
-                found_b, base_bytes_b, _ = sw_core._git_show_baseline(
-                    root_resolved, safe_base_ref, rel_p, None, text=False
+                is_git_repo = (root_resolved / ".git").exists() or bool(
+                    _run_git(["rev-parse", "--git-dir"], root_resolved)[0]
                 )
-                if found_b:
-                    base_sha = sw_core._blob_sha256(base_bytes_b)
-                    base_byte_size = len(base_bytes_b)
+                if is_git_repo:
+                    base_ref = _baseline_ref(repo_root)
+                    safe_base_ref = base_ref if base_ref and not base_ref.startswith("-") else "HEAD"
+                    git_errs: list[str] = []
+                    found_b, base_bytes_b, confirmed_absent = sw_core._git_show_baseline(
+                        root_resolved, safe_base_ref, rel_p, git_errs, text=False
+                    )
+                    if not found_b and not confirmed_absent:
+                        raise RuntimeError(
+                            f"Failed to verify git baseline for {rel_p} before write: {'; '.join(git_errs) or 'git lookup failed'}"
+                        )
+                    if found_b:
+                        base_sha = sw_core._blob_sha256(base_bytes_b)
+                        base_byte_size = len(base_bytes_b)
 
             is_byte_wipe = bool(found_b and base_byte_size >= 4000 and len(best_bytes) < 0.30 * base_byte_size)
             orig_is_byte_wipe = bool(found_b and base_byte_size >= 4000 and len(orig_bytes) < 0.30 * base_byte_size)
@@ -308,7 +333,17 @@ class StoreEditorMixin:
                 raise ValueError(
                     f"WipedModuleError: Replacement would truncate {base_byte_size}-byte {rel_p} below 30% of baseline; target only the surgical hunk!"
                 )
+            if (
+                rel_p.endswith(".py")
+                and not is_git_repo
+                and len(orig_bytes) >= 4000
+                and len(best_bytes) < 0.30 * len(orig_bytes)
+            ):
+                raise ValueError(
+                    f"WipedModuleError: Replacement would truncate {len(orig_bytes)}-byte {rel_p} below 30%; target only the surgical hunk!"
+                )
 
+            db_rel_p = sqlite_safe_text(rel_p)
             repo_conn, ws_hash, _ = self._open_repo_db(repo_root)
             with contextlib.closing(repo_conn):
                 model_conn, canonical_model, _ = self._open_model_db(model_id)
@@ -317,7 +352,7 @@ class StoreEditorMixin:
                         repo_conn.execute(
                             "INSERT OR IGNORE INTO meta(key, value) VALUES (?, ?)",
                             (
-                                f"last_good_py:{rel_p}",
+                                f"last_good_py:{db_rel_p}",
                                 sw_core._encode_last_good_py(base_sha, orig_text, encoding=encoding),
                             ),
                         )
@@ -329,11 +364,11 @@ class StoreEditorMixin:
                     _atomic_write_bytes(f_abs, best_bytes)
                     model_conn.execute(
                         "DELETE FROM ws_seen_peeks WHERE ws_hash = ? AND (span_key = ? OR substr(span_key, 1, length(?) + 1) = ? || ':')",
-                        (ws_hash, rel_p, rel_p, rel_p),
+                        (ws_hash, db_rel_p, db_rel_p, db_rel_p),
                     )
                     repo_conn.execute(
                         "DELETE FROM repo_seen_peeks WHERE span_key = ? OR substr(span_key, 1, length(?) + 1) = ? || ':'",
-                        (rel_p, rel_p, rel_p),
+                        (db_rel_p, db_rel_p, db_rel_p),
                     )
                     model_conn.commit()
                     repo_conn.commit()
@@ -352,7 +387,7 @@ class StoreEditorMixin:
                         repo_conn.execute(
                             "INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)",
                             (
-                                f"last_good_py:{rel_p}",
+                                f"last_good_py:{db_rel_p}",
                                 sw_core._encode_last_good_py(base_sha, best_candidate, encoding=encoding),
                             ),
                         )

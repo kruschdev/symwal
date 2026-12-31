@@ -20,11 +20,14 @@ from symwal.graph.bundle import (
 from symwal.graph.ppr import _prioritize_sweep_production_bundle, _shadow_repo_meta_temp
 from symwal.graph.spans import _polyglot_literal_grep
 from symwal.text import (
+    _SURR_PREFIX,
     _SWEEP_SECONDARY_PREFIXES,
     _is_secondary_sweep_entry,
     _is_test_filepath,
     _strip_span_key,
     decode_sqlite_safe_text,
+    span_key_filepath,
+    sqlite_safe_text,
 )
 
 _PEEK_LINE_NO_RE = re.compile(r"^(\d+):")
@@ -32,15 +35,68 @@ _PEEK_FOLD_RANGE_RE = re.compile(r"lines\s+(\d+)-(\d+)\s+folded by SymWAL")
 _PEEK_TRUNC_FOOTER_RE = re.compile(r"^\.\.\.\s*\(truncated at line (\d+) of (\d+);")
 
 
+def _entry_filepath(entry: str) -> str:
+    s = str(entry or "").strip()
+    m_grep = re.match(r"^(.*?):\d+:(?:\s|$)", s)
+    if m_grep:
+        return m_grep.group(1)
+    return span_key_filepath(_strip_span_key(s))
+
+
+def _split_target_span(root_resolved: Path, raw_target: str) -> tuple[str, str]:
+    pk_s = raw_target.strip()
+    if not pk_s:
+        return "", ""
+    m = re.match(r"^(.*):(\d+(?:-\d+)?)$", pk_s)
+    if m:
+        return m.group(1).strip(), m.group(2)
+    if ":" in pk_s:
+        cand_rel = pk_s.lstrip("/")
+        cand_rel_ws = cand_rel.removeprefix("workspace/") if cand_rel.startswith("workspace/") else cand_rel
+        cand_exists = False
+        if "\x00" not in pk_s:
+            with contextlib.suppress(OSError, ValueError):
+                if Path(pk_s).is_absolute():
+                    abs_c = Path(pk_s).resolve()
+                    cand_exists = abs_c.is_relative_to(root_resolved) and abs_c.exists()
+                if not cand_exists and cand_rel:
+                    rel_c = (root_resolved / cand_rel).resolve()
+                    cand_exists = rel_c.is_relative_to(root_resolved) and rel_c.exists()
+                if not cand_exists and cand_rel_ws != cand_rel and cand_rel_ws:
+                    ws_c = (root_resolved / cand_rel_ws).resolve()
+                    cand_exists = ws_c.is_relative_to(root_resolved) and ws_c.exists()
+        if not cand_exists:
+            head, tail = pk_s.rsplit(":", 1)
+            return head.strip(), tail.strip()
+    return pk_s, ""
+
+
 def _current_file_peek_sig(root_resolved: Path, rel_path: str, cache: dict[str, str | None]) -> str | None:
     if rel_path in cache:
         return cache[rel_path]
-    cand_rel = rel_path
-    if cand_rel.startswith("surr:") and not (root_resolved / cand_rel).exists():
-        cand_rel = decode_sqlite_safe_text(cand_rel)
+    cand_rel = str(rel_path or "").strip()
+    if not cand_rel or "\x00" in cand_rel or Path(cand_rel).is_absolute():
+        cache[rel_path] = None
+        return None
     try:
-        p = (root_resolved / cand_rel).resolve()
-        if not p.is_relative_to(root_resolved) or not p.is_file():
+        p: Path | None = None
+        if cand_rel.startswith(_SURR_PREFIX):
+            decoded = decode_sqlite_safe_text(cand_rel)
+            if decoded != cand_rel:
+                if not decoded or "\x00" in decoded or Path(decoded).is_absolute():
+                    cache[rel_path] = None
+                    return None
+                dec_p = (root_resolved / decoded).resolve()
+                if not dec_p.is_relative_to(root_resolved):
+                    cache[rel_path] = None
+                    return None
+                if dec_p.exists():
+                    p = dec_p
+        if p is None:
+            lit_p = (root_resolved / cand_rel).resolve()
+            if lit_p.is_relative_to(root_resolved):
+                p = lit_p
+        if p is None or not p.is_file():
             cache[rel_path] = None
             return None
         st = p.stat()
@@ -271,7 +327,7 @@ class StoreRetrievalMixin:
                         (session_id,),
                     ).fetchall():
                         rk_s = str(rk)
-                        fp = rk_s.split(":", 1)[0]
+                        fp = span_key_filepath(rk_s)
                         sig_s = str(stored_sig or "")
                         cur_sig = _current_file_peek_sig(root_resolved, fp, sig_cache)
                         if fp in changed_files or cur_sig is None or (sig_s and sig_s != cur_sig):
@@ -287,13 +343,14 @@ class StoreRetrievalMixin:
                     (ws_hash, session_id),
                 ).fetchall():
                     mk_s = str(mk)
-                    fp = mk_s.split(":", 1)[0]
+                    fp = span_key_filepath(mk_s)
                     sig_s = str(stored_sig or "")
                     cur_sig = _current_file_peek_sig(root_resolved, fp, sig_cache)
                     if (
                         fp in changed_files
                         or cur_sig is None
                         or (sig_s and sig_s != cur_sig)
+                        or (not sig_s and not is_shared_sweep)
                         or (not sig_s and is_shared_sweep and mk_s not in repo_seen_set)
                     ):
                         stale_model_keys.append(mk_s)
@@ -360,16 +417,14 @@ class StoreRetrievalMixin:
                             bundle[list_key] = [
                                 e
                                 for e in vals
-                                if not _is_hard_excluded_path(
-                                    _strip_span_key(str(e)).partition(":")[0], hard_excludes
-                                )
+                                if not _is_hard_excluded_path(_entry_filepath(str(e)), hard_excludes)
                             ]
                     auto_peek_raw = bundle.get("auto_peek")
                     if isinstance(auto_peek_raw, dict):
                         bundle["auto_peek"] = {
                             k: v
                             for k, v in auto_peek_raw.items()
-                            if not _is_hard_excluded_path(str(k).partition(":")[0], hard_excludes)
+                            if not _is_hard_excluded_path(span_key_filepath(str(k)), hard_excludes)
                         }
                 if (
                     not bundle.get("literal_grep_matches")
@@ -403,7 +458,7 @@ class StoreRetrievalMixin:
                             raw_grep = [
                                 m
                                 for m in raw_grep
-                                if not _is_hard_excluded_path(str(m).partition(":")[0], hard_excludes)
+                                if not _is_hard_excluded_path(_entry_filepath(str(m)), hard_excludes)
                             ]
                         bundle["literal_grep_matches"] = raw_grep[:8]
 
@@ -413,14 +468,13 @@ class StoreRetrievalMixin:
                     seen_all = set(seen_peeks) | set(updated_seen)
                     seen_ranges: dict[str, list[tuple[int, int]]] = {}
                     for sp in seen_all:
-                        s_rel, s_sep, s_span = sp.partition(":")
-                        if not s_sep:
+                        m_sp = re.match(r"^(.*):(\d+)(?:-(\d+))?$", sp)
+                        if not m_sp:
                             continue
-                        s_sl_s, _, s_el_s = s_span.partition("-")
-                        if s_sl_s.isdigit():
-                            s_sl = int(s_sl_s)
-                            s_el = max(s_sl, int(s_el_s)) if s_el_s.isdigit() else s_sl
-                            seen_ranges.setdefault(s_rel, []).append((s_sl, s_el))
+                        s_rel = m_sp.group(1)
+                        s_sl = int(m_sp.group(2))
+                        s_el = max(s_sl, int(m_sp.group(3))) if m_sp.group(3) else s_sl
+                        seen_ranges.setdefault(s_rel, []).append((s_sl, s_el))
                     backfill_candidates = [
                         *(bundle.get("source_matches") or []),
                         *(bundle.get("ppr_bridge_symbols") or []),
@@ -483,15 +537,16 @@ class StoreRetrievalMixin:
                             if _is_secondary_sweep_entry(entry):
                                 continue
                             span_key = _strip_span_key(entry)
-                            rel, sep, span_part = span_key.partition(":")
-                            if not sep or not rel or _is_hard_excluded_path(rel, hard_excludes):
+                            m_bf = re.match(r"^(.*):(\d+)(?:-(\d+))?$", span_key)
+                            if not m_bf:
                                 continue
-                            sl_str, _, el_str = span_part.partition("-")
-                            if not sl_str.isdigit():
+                            rel = m_bf.group(1)
+                            if not rel or _is_hard_excluded_path(rel, hard_excludes):
                                 continue
-                            sl = max(1, int(sl_str))
-                            el = max(sl, int(el_str)) if el_str.isdigit() else sl + 80
-                            if _try_backfill_span(rel, sl, el, el_explicit=el_str.isdigit()):
+                            sl = max(1, int(m_bf.group(2)))
+                            el_str = m_bf.group(3) or ""
+                            el = max(sl, int(el_str)) if el_str else sl + 80
+                            if _try_backfill_span(rel, sl, el, el_explicit=bool(el_str)):
                                 backfilled = True
                                 break
 
@@ -582,7 +637,7 @@ class StoreRetrievalMixin:
                                     session_id,
                                     sp,
                                     now,
-                                    _current_file_peek_sig(root_resolved, sp.split(":", 1)[0], sig_cache) or "",
+                                    _current_file_peek_sig(root_resolved, span_key_filepath(sp), sig_cache) or "",
                                 )
                                 for sp in new_for_model
                             ],
@@ -596,7 +651,7 @@ class StoreRetrievalMixin:
                                     session_id,
                                     sp,
                                     now,
-                                    _current_file_peek_sig(root_resolved, sp.split(":", 1)[0], sig_cache) or "",
+                                    _current_file_peek_sig(root_resolved, span_key_filepath(sp), sig_cache) or "",
                                 )
                                 for sp in new_for_repo
                             ],
@@ -661,10 +716,22 @@ class StoreRetrievalMixin:
                 repo_tok = _ACTIVE_REPO_CONN.set(repo_conn)
                 try:
                     for pk in targets[:4]:
-                        rel_raw, _, span = pk.strip().partition(":")
-                        rel_raw = rel_raw.strip()
-                        if not rel_raw:
+                        rel_raw, span = _split_target_span(root_resolved, pk)
+                        if not rel_raw or "\x00" in rel_raw:
                             continue
+                        if span:
+                            parts = [p.strip() for p in span.split("-", 1)]
+                            if not parts[0].isascii() or not parts[0].isdigit():
+                                raise ValueError(f"Malformed line range in target: {pk}")
+                            sl = max(1, int(parts[0]))
+                            if len(parts) > 1:
+                                if not parts[1].isascii() or not parts[1].isdigit():
+                                    raise ValueError(f"Malformed line range in target: {pk}")
+                                el = max(sl, int(parts[1]))
+                            else:
+                                el = sl + 119
+                        else:
+                            sl, el = 1, 120
                         rel_clean = rel_raw.lstrip("/")
                         if rel_clean.startswith("workspace/") and not (root_resolved / rel_clean).exists():
                             rel_clean = rel_clean.removeprefix("workspace/")
@@ -676,6 +743,15 @@ class StoreRetrievalMixin:
                                     resolved_path = abs_cand
                             except OSError:
                                 resolved_path = None
+                        if resolved_path is None and rel_clean.startswith(_SURR_PREFIX):
+                            dec_rel = decode_sqlite_safe_text(rel_clean)
+                            if dec_rel != rel_clean and dec_rel and "\x00" not in dec_rel and not Path(dec_rel).is_absolute():
+                                try:
+                                    dec_cand = (root_resolved / dec_rel).resolve()
+                                    if dec_cand.is_relative_to(root_resolved) and dec_cand.is_file():
+                                        resolved_path = dec_cand
+                                except OSError:
+                                    resolved_path = None
                         if resolved_path is None and rel_clean:
                             try:
                                 rel_cand = (root_resolved / rel_clean).resolve()
@@ -686,24 +762,18 @@ class StoreRetrievalMixin:
                         if resolved_path is None:
                             continue
                         rel = resolved_path.relative_to(root_resolved).as_posix()
+                        db_rel = sqlite_safe_text(rel)
 
-                        parts = [p.strip() for p in span.split("-", 1)] if span else ["1", "120"]
-                        sl = max(1, int(parts[0])) if parts[0].isascii() and parts[0].isdigit() else 1
-                        el = (
-                            max(sl, int(parts[1]))
-                            if len(parts) > 1 and parts[1].isascii() and parts[1].isdigit()
-                            else sl + 119
-                        )
                         snip = sw_core.read_span(
-                            repo_root, rel, sl, el, max_lines=120, max_line_chars=190, fold_docstrings=True
+                            repo_root, db_rel, sl, el, max_lines=120, max_line_chars=190, fold_docstrings=True
                         )
                         if snip and (used + len(snip) <= 6000 or not peeks):
                             delivered = snip[:6000]
                             emitted_start, emitted_end, was_truncated = _extract_delivered_line_bounds(
                                 delivered, snip, sl, el
                             )
-                            seen_key = f"{rel}:{emitted_start}-{emitted_end}"
-                            peek_key = seen_key if was_truncated else f"{rel}:{sl}-{el}"
+                            seen_key = f"{db_rel}:{emitted_start}-{emitted_end}"
+                            peek_key = seen_key if was_truncated else f"{db_rel}:{sl}-{el}"
                             peeks[peek_key] = delivered
                             seen_keys_recorded.append(seen_key)
                             used += len(delivered)
@@ -722,7 +792,7 @@ class StoreRetrievalMixin:
                                     session_id,
                                     sk,
                                     now,
-                                    _current_file_peek_sig(root_resolved, sk.split(":", 1)[0], pk_sig_cache) or "",
+                                    _current_file_peek_sig(root_resolved, span_key_filepath(sk), pk_sig_cache) or "",
                                 )
                                 for sk in seen_keys_recorded
                             ],
@@ -735,7 +805,7 @@ class StoreRetrievalMixin:
                                         session_id,
                                         sk,
                                         now,
-                                        _current_file_peek_sig(root_resolved, sk.split(":", 1)[0], pk_sig_cache) or "",
+                                        _current_file_peek_sig(root_resolved, span_key_filepath(sk), pk_sig_cache) or "",
                                     )
                                     for sk in seen_keys_recorded
                                 ],

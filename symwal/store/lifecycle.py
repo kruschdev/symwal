@@ -205,6 +205,9 @@ class StoreLifecycleMixin:
                         "UPDATE repo_sweep_tickets SET ws_hash = ? WHERE ws_hash = '' OR ws_hash IS NULL",
                         (ws_hash,),
                     )
+                    conn.execute(
+                        "UPDATE repo_sweep_tickets SET session_scope = '' WHERE session_scope != '' AND session_scope NOT LIKE 'sweep:%'"
+                    )
                     active_rows = conn.execute(
                         "SELECT id, ws_hash, created_at FROM repo_sweep_tickets WHERE status = 'ACTIVE' ORDER BY created_at DESC, id DESC"
                     ).fetchall()

@@ -2195,3 +2195,394 @@ def test_r03_l2e_busy_clean_slug_migration_raises_instead_of_diverging(
         assert "pre_collision_rule" in keys
     finally:
         m_conn.close()
+
+
+# ---------------------------------------------------------------------------
+# R04 Lens 2 Regression Tests (L2-1 through L2-5)
+# ---------------------------------------------------------------------------
+
+
+def test_r04_l2_1_deferred_pybot_migration_switches_seamlessly_when_peer_promotes(tmp_path: Path) -> None:
+    store_dir = tmp_path / "r04_l2_1_store"
+    pybot_dir = store_dir / "pybot"
+    pybot_dir.mkdir(parents=True, exist_ok=True)
+
+    session_id = "user:deferred-peer"
+    slug = "user_deferred-peer"
+    digest = hashlib.blake2b(session_id.encode("utf-8"), digest_size=4).hexdigest()
+    legacy_db = pybot_dir / f"pybot_{slug}_{digest}.sqlite"
+    target_db = pybot_dir / f"pybot_v2_{slug}_{digest}.sqlite"
+
+    seed = PyBotSymWALMemory(session_id=session_id, store_dir=store_dir)
+    seed.run_turn(
+        lambda _t, m: (
+            m.update(
+                {
+                    "user": {"name": "Grace"},
+                    "facts_log": [{"key": "city", "value": "Seattle", "text": "I live in Seattle", "turn": 0}],
+                }
+            ),
+            {"reply": "Hello Grace in Seattle.", "module": "facts"},
+        )[1],
+        "I am Grace from Seattle",
+    )
+    with seed._db() as conn:
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    os.replace(seed.db_path, legacy_db)
+    for sc in (Path(f"{seed.db_path}-wal"), Path(f"{seed.db_path}-shm")):
+        sc.unlink(missing_ok=True)
+    assert legacy_db.is_file() and not target_db.exists()
+
+    # Hold a WAL reader snapshot + create a WAL frame so PRAGMA wal_checkpoint(TRUNCATE) returns busy != 0
+    blocker = sqlite3.connect(str(legacy_db), isolation_level=None)
+    try:
+        blocker.execute("PRAGMA journal_mode=WAL")
+        blocker.execute("BEGIN")
+        blocker.execute("SELECT COUNT(*) FROM session_state").fetchall()
+        writer = sqlite3.connect(str(legacy_db), timeout=5.0)
+        try:
+            writer.execute(
+                "INSERT OR REPLACE INTO session_state(key, json_val, updated_at) VALUES ('topic', '\"weather\"', 2.0)"
+            )
+            writer.commit()
+        finally:
+            writer.close()
+
+        mem1 = PyBotSymWALMemory(session_id=session_id, store_dir=store_dir)
+        assert mem1.db_path == legacy_db
+        assert not target_db.exists()
+    finally:
+        blocker.execute("ROLLBACK")
+        blocker.close()
+
+    # Peer mem2 promotes legacy_db -> target_db
+    mem2 = PyBotSymWALMemory(session_id=session_id, store_dir=store_dir)
+    assert mem2.db_path == target_db
+    assert target_db.is_file()
+    assert not legacy_db.exists()
+
+    # Live deferred instance mem1 seamlessly switches to target_db without failing or recreating zombie legacy_db
+    assert mem1.get_facts().get("city") == ["Seattle"]
+    assert mem1.db_path == target_db
+    assert not legacy_db.exists()
+
+    mem1.run_turn(
+        lambda _t, m: (
+            m.setdefault("facts_log", []).append(
+                {"key": "hobby", "value": "kayaking", "text": "I love kayaking", "turn": 1}
+            ),
+            {"reply": "Kayaking sounds great.", "module": "facts"},
+        )[1],
+        "I love kayaking",
+    )
+    assert not legacy_db.exists()
+    assert mem2.get_facts().get("hobby") == ["kayaking"]
+
+
+def test_r04_l2_2_sync_sweep_normalizes_preexisting_ordinary_scope_tickets(tmp_path: Path) -> None:
+    store = SymWALStore(tmp_path / "r04_l2_2_store")
+    repo = tmp_path / "r04_l2_2_repo"
+    _init_repo(repo)
+
+    # Seed pre-existing c2643594-style ACTIVE repo_sweep_tickets row with session_scope='ordinary' on already_v10 DB
+    r_conn, ws_hash, _ = store._open_repo_db(repo)
+    try:
+        r_conn.execute(
+            """
+            INSERT INTO repo_sweep_tickets(
+                ws_hash, repo_root, owner_model, status, supersedes_id, spec_text,
+                superseded_reason, git_diff_stat, session_scope, created_at
+            ) VALUES (?, ?, 'gemma4:e4b', 'ACTIVE', NULL, 'root_cause: Preexisting ordinary', '', '', 'ordinary', 100.0)
+            """,
+            (ws_hash, str(repo)),
+        )
+        r_conn.commit()
+    finally:
+        r_conn.close()
+
+    # Also seed matching model ticket so the deduplication path executes on sync
+    m_conn, _, _ = store._open_model_db("gemma4:e4b")
+    try:
+        m_conn.execute(
+            """
+            INSERT INTO ws_tickets(
+                ws_hash, repo_root, status, supersedes_id, spec_text,
+                superseded_reason, git_diff_stat, session_scope, shared_ticket_id, created_at
+            ) VALUES (?, ?, 'ACTIVE', NULL, 'root_cause: Preexisting ordinary', '', '', 'ordinary', NULL, 100.0)
+            """,
+            (ws_hash, str(repo)),
+        )
+        m_conn.commit()
+    finally:
+        m_conn.close()
+
+    store.sync_sweep_lineage_from_models()
+    r_conn, _, _ = store._open_repo_db(repo)
+    try:
+        norm_row = r_conn.execute(
+            "SELECT session_scope, status FROM repo_sweep_tickets WHERE status = 'ACTIVE' ORDER BY id DESC LIMIT 1"
+        ).fetchone()
+    finally:
+        r_conn.close()
+    assert norm_row == ("", "ACTIVE")
+
+    # Resolving under sweep:1 now succeeds cleanly
+    res_1 = store.manage_ticket(
+        repo_path=repo,
+        action="resolve",
+        model_id="gemma4:e4b",
+        session_id="sweep:1",
+        reason="Resolved normalized ticket",
+    )
+    assert res_1["resolved_ticket_id"] is not None
+    assert res_1["active_ticket"] is None
+
+    # Genuine sweep:2 row stays scoped across sync_sweep_lineage_from_models and migration
+    r_conn, _, _ = store._open_repo_db(repo)
+    try:
+        r_conn.execute(
+            """
+            INSERT INTO repo_sweep_tickets(
+                ws_hash, repo_root, owner_model, status, supersedes_id, spec_text,
+                superseded_reason, git_diff_stat, session_scope, created_at
+            ) VALUES (?, ?, 'qwen3-coder:30b', 'ACTIVE', NULL, 'root_cause: Scoped sweep2', '', '', 'sweep:2', 200.0)
+            """,
+            (ws_hash, str(repo)),
+        )
+        r_conn.execute("DELETE FROM meta WHERE key = 'schema_v10'")
+        r_conn.commit()
+    finally:
+        r_conn.close()
+
+    # Re-opening runs _open_repo_db migration block and must preserve sweep:2
+    r_conn, _, _ = store._open_repo_db(repo)
+    try:
+        sw2_row = r_conn.execute(
+            "SELECT session_scope, status FROM repo_sweep_tickets WHERE status = 'ACTIVE' ORDER BY id DESC LIMIT 1"
+        ).fetchone()
+    finally:
+        r_conn.close()
+    assert sw2_row == ("sweep:2", "ACTIVE")
+
+    store.sync_sweep_lineage_from_models()
+    wrong_res = store.manage_ticket(
+        repo_path=repo, action="resolve", model_id="gemma4:e4b", session_id="sweep:1", reason="Wrong gen"
+    )
+    assert wrong_res["resolved_ticket_id"] is None
+    right_res = store.manage_ticket(
+        repo_path=repo, action="resolve", model_id="gemma4:e4b", session_id="sweep:2", reason="Right gen"
+    )
+    assert right_res["resolved_ticket_id"] is not None
+    assert right_res["active_ticket"] is None
+
+
+def test_r04_l2_3_legacy_unsigned_ordinary_ws_seen_peeks_evicted_after_cross_model_reindex(tmp_path: Path) -> None:
+    store = SymWALStore(tmp_path / "r04_l2_3_store")
+    repo = tmp_path / "r04_l2_3_repo"
+    _init_repo(repo)
+    mod_py = repo / "pkg" / "mod.py"
+
+    b1 = store.query_bundle(repo_path=repo, query="add", model_id="gemma4:e4b", session_id="ord-unsigned")
+    assert any(k.startswith("pkg/mod.py:") for k in b1["auto_peek"])
+
+    # Simulate legacy unsigned ws_seen_peeks row (file_sig = '') in ordinary session
+    m_conn, _, _ = store._open_model_db("gemma4:e4b")
+    try:
+        m_conn.execute("UPDATE ws_seen_peeks SET file_sig = '' WHERE session_id = 'ord-unsigned'")
+        m_conn.commit()
+    finally:
+        m_conn.close()
+
+    # Edit pkg/mod.py with same line count, then let a second model reindex repo.sqlite
+    mod_py.write_text("def add(a: int, b: int) -> int:\n    return a + b + 333\n", encoding="utf-8")
+    os.utime(mod_py, (time.time() + 15, time.time() + 15))
+    store.audit_workspace(repo_path=repo, model_id="qwen3-coder:30b", session_id="other-audit", read_only=True)
+
+    # First model queries again -> legacy unsigned row is evicted and updated source is returned
+    b2 = store.query_bundle(repo_path=repo, query="add", model_id="gemma4:e4b", session_id="ord-unsigned")
+    assert any(k.startswith("pkg/mod.py:") for k in b2["auto_peek"])
+    assert any("return a + b + 333" in v for v in b2["auto_peek"].values())
+
+    m_conn, _, _ = store._open_model_db("gemma4:e4b")
+    try:
+        sigs = [
+            str(r[0])
+            for r in m_conn.execute(
+                "SELECT file_sig FROM ws_seen_peeks WHERE session_id = 'ord-unsigned' AND span_key LIKE 'pkg/mod.py:%'"
+            ).fetchall()
+        ]
+    finally:
+        m_conn.close()
+    assert sigs and all(sigs)
+
+
+def test_r04_l2_4_replace_span_baseline_lookup_failure_fails_closed_and_nongit_byte_wipe(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import symwal.store as store_mod
+
+    store = SymWALStore(tmp_path / "r04_l2_4_store")
+    repo = tmp_path / "r04_l2_4_repo"
+    _init_repo(repo)
+
+    wide_py = repo / "pkg" / "wide_fail_closed.py"
+    orig_src = f'blob = "{"y" * 5000}"\n'
+    assert len(orig_src.encode("utf-8")) == 5010
+    wide_py.write_text(orig_src, encoding="utf-8")
+    subprocess.run(["git", "add", "pkg/wide_fail_closed.py"], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "add wide_fail_closed"], cwd=repo, check=True)
+
+    # 1. Mocked _git_show_baseline timeout/failure -> (False, b"", False) must fail closed with RuntimeError
+    def _timeout_baseline(_root: Path, _ref: str, _rel: str, errs: list[str] | None = None, **_kw):
+        if errs is not None:
+            errs.append("git show timed out")
+        return False, b"", False
+
+    monkeypatch.setattr(store_mod.sw_core, "_git_show_baseline", _timeout_baseline)
+    with pytest.raises(RuntimeError, match="Failed to verify git baseline"):
+        store.replace_span(
+            repo_path=repo,
+            target_span="pkg/wide_fail_closed.py:1-1",
+            new_code='blob = ""',
+            model_id="gemma4:e4b",
+            session_id="r04-l2-4",
+        )
+    assert wide_py.read_text(encoding="utf-8") == orig_src
+
+    # 2. Genuinely untracked file -> (False, b"", True) succeeds normally
+    untracked_py = repo / "pkg" / "brand_new_untracked.py"
+    untracked_py.write_text(orig_src, encoding="utf-8")
+    monkeypatch.setattr(
+        store_mod.sw_core,
+        "_git_show_baseline",
+        lambda _root, _ref, _rel, _errs=None, **_kw: (False, b"", True),
+    )
+    res_untracked = store.replace_span(
+        repo_path=repo,
+        target_span="pkg/brand_new_untracked.py:1-1",
+        new_code='blob = ""',
+        model_id="gemma4:e4b",
+        session_id="r04-l2-4",
+    )
+    assert res_untracked["filepath"] == "pkg/brand_new_untracked.py"
+    assert untracked_py.read_text(encoding="utf-8") == 'blob = ""\n'
+
+    # 3. Non-git directory still enforces 30% byte-wipe guard against orig_bytes
+    nongit_dir = tmp_path / "r04_l2_4_nongit"
+    (nongit_dir / "pkg").mkdir(parents=True)
+    nongit_py = nongit_dir / "pkg" / "wide_nongit.py"
+    nongit_py.write_text(orig_src, encoding="utf-8")
+    with pytest.raises(ValueError, match="WipedModuleError"):
+        store.replace_span(
+            repo_path=nongit_dir,
+            target_span="pkg/wide_nongit.py:1-1",
+            new_code='blob = ""',
+            model_id="gemma4:e4b",
+            session_id="r04-l2-4-ng",
+        )
+    assert nongit_py.read_text(encoding="utf-8") == orig_src
+
+
+def test_r04_l2_5_surr_and_colon_filenames_peek_spans_and_query_bundle_end_to_end(tmp_path: Path) -> None:
+    from symwal.text import sqlite_safe_text
+
+    store = SymWALStore(tmp_path / "r04_l2_5_store")
+    repo = tmp_path / "r04_l2_5_repo"
+    _init_repo(repo)
+
+    colon_py = repo / "pkg" / "a:b.py"
+    colon_py.write_text("def colon_alpha_fn() -> int:\n    return 101\n", encoding="utf-8")
+
+    surr_path = Path(os.fsdecode(os.fsencode(repo / "pkg") + b"/mod_\xff.py"))
+    try:
+        surr_path.write_text("def surr_beta_fn() -> int:\n    return 202\n", encoding="utf-8")
+    except OSError:
+        pytest.skip("Filesystem does not support non-UTF-8 filenames")
+    surr_rel = sqlite_safe_text(surr_path.relative_to(repo).as_posix())
+    assert surr_rel == "__symwal_surr__/pkg/mod_%FF.py"
+
+    # 1. peek_spans handles both literal colon path and __symwal_surr__/ path and persists valid file_sig
+    pk = store.peek_spans(
+        repo_path=repo,
+        targets=["pkg/a:b.py:1-2", f"{surr_rel}:1-2"],
+        model_id="gemma4:e4b",
+        session_id="l2-5-peek",
+    )
+    assert "pkg/a:b.py:1-2" in pk["peeks"]
+    assert "colon_alpha_fn" in pk["peeks"]["pkg/a:b.py:1-2"]
+    assert f"{surr_rel}:1-2" in pk["peeks"]
+    assert "surr_beta_fn" in pk["peeks"][f"{surr_rel}:1-2"]
+
+    with pytest.raises(ValueError, match="Malformed line range"):
+        store.peek_spans(
+            repo_path=repo,
+            targets=["pkg/a:b.py:bad"],
+            model_id="gemma4:e4b",
+            session_id="l2-5-peek",
+        )
+
+    m_conn, _, _ = store._open_model_db("gemma4:e4b")
+    try:
+        peek_sigs = dict(
+            m_conn.execute(
+                "SELECT span_key, file_sig FROM ws_seen_peeks WHERE session_id = 'l2-5-peek'"
+            ).fetchall()
+        )
+    finally:
+        m_conn.close()
+    assert peek_sigs.get("pkg/a:b.py:1-2")
+    assert peek_sigs.get(f"{surr_rel}:1-2")
+
+    # 2. query_bundle works end-to-end on both paths without evicting valid file_sig on subsequent turns
+    b_col1 = store.query_bundle(
+        repo_path=repo, query="colon_alpha_fn", model_id="gemma4:e4b", session_id="l2-5-bundle"
+    )
+    assert any(k.startswith("pkg/a:b.py:") for k in b_col1["auto_peek"])
+    m_conn, _, _ = store._open_model_db("gemma4:e4b")
+    try:
+        col_before = {
+            str(r[0]): (float(r[1]), str(r[2]))
+            for r in m_conn.execute(
+                "SELECT span_key, created_at, file_sig FROM ws_seen_peeks WHERE session_id = 'l2-5-bundle' AND span_key LIKE 'pkg/a:b.py:%'"
+            ).fetchall()
+        }
+    finally:
+        m_conn.close()
+    assert col_before and all(sig for _ts, sig in col_before.values())
+
+    store.query_bundle(
+        repo_path=repo, query="colon_alpha_fn", model_id="gemma4:e4b", session_id="l2-5-bundle"
+    )
+    m_conn, _, _ = store._open_model_db("gemma4:e4b")
+    try:
+        col_after = {
+            str(r[0]): (float(r[1]), str(r[2]))
+            for r in m_conn.execute(
+                "SELECT span_key, created_at, file_sig FROM ws_seen_peeks WHERE session_id = 'l2-5-bundle' AND span_key LIKE 'pkg/a:b.py:%'"
+            ).fetchall()
+        }
+    finally:
+        m_conn.close()
+    assert col_after == col_before
+
+    b_sur1 = store.query_bundle(
+        repo_path=repo, query="surr_beta_fn", model_id="gemma4:e4b", session_id="l2-5-bundle"
+    )
+    assert any(k.startswith(f"{surr_rel}:") for k in b_sur1["auto_peek"])
+    b_sur2 = store.query_bundle(
+        repo_path=repo, query="surr_beta_fn", model_id="gemma4:e4b", session_id="l2-5-bundle"
+    )
+    assert b_sur2.get("already_shown_in_prior_init")
+    assert not any(k.startswith(f"{surr_rel}:") for k in (b_sur2.get("auto_peek") or {}))
+
+    m_conn, _, _ = store._open_model_db("gemma4:e4b")
+    try:
+        bundle_sigs = dict(
+            m_conn.execute(
+                "SELECT span_key, file_sig FROM ws_seen_peeks WHERE session_id = 'l2-5-bundle'"
+            ).fetchall()
+        )
+    finally:
+        m_conn.close()
+    assert any(k.startswith("pkg/a:b.py:") and v for k, v in bundle_sigs.items())
+    assert any(k.startswith(f"{surr_rel}:") and v for k, v in bundle_sigs.items())

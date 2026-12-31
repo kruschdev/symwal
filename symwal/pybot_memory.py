@@ -137,6 +137,7 @@ class PyBotSymWALMemory:
         digest = hashlib.blake2b(self.raw_session_id.encode("utf-8"), digest_size=4).hexdigest()
         self.session_id = slug
         target_path = self.db_dir / f"pybot_v2_{slug}_{digest}.sqlite"
+        self._target_db_path = target_path
         if not target_path.exists():
             self.db_path = self._migrate_legacy_pybot_db_if_needed(slug, digest, target_path)
         else:
@@ -208,7 +209,12 @@ class PyBotSymWALMemory:
                 if deferred_busy:
                     return legacy_path
                 if owner_matches and busy == 0 and not target_path.exists():
-                    os.replace(legacy_path, target_path)
+                    try:
+                        os.replace(legacy_path, target_path)
+                    except FileNotFoundError:
+                        if target_path.exists():
+                            return target_path
+                        raise
                     for sidecar in (Path(f"{legacy_path}-wal"), Path(f"{legacy_path}-shm")):
                         with contextlib.suppress(OSError):
                             sidecar.unlink(missing_ok=True)
@@ -217,11 +223,37 @@ class PyBotSymWALMemory:
 
     @contextlib.contextmanager
     def _db(self, *, immediate: bool = False) -> Iterator[sqlite3.Connection]:
-        conn = sqlite3.connect(
-            str(self.db_path),
-            timeout=10.0,
-            isolation_level=None if immediate else "",
-        )
+        iso = None if immediate else ""
+        if self.db_path != self._target_db_path:
+            with _PYBOT_MIGRATION_LOCK:
+                if self._target_db_path.exists():
+                    self.db_path = self._target_db_path
+                    conn = sqlite3.connect(str(self.db_path), timeout=10.0, isolation_level=iso)
+                else:
+                    try:
+                        conn = sqlite3.connect(
+                            f"{self.db_path.resolve().as_uri()}?mode=rw",
+                            uri=True,
+                            timeout=10.0,
+                            isolation_level=iso,
+                        )
+                    except sqlite3.OperationalError:
+                        if self._target_db_path.exists():
+                            self.db_path = self._target_db_path
+                            conn = sqlite3.connect(str(self.db_path), timeout=10.0, isolation_level=iso)
+                        else:
+                            raise
+                    else:
+                        if self._target_db_path.exists():
+                            conn.close()
+                            self.db_path = self._target_db_path
+                            conn = sqlite3.connect(str(self.db_path), timeout=10.0, isolation_level=iso)
+        else:
+            conn = sqlite3.connect(
+                str(self.db_path),
+                timeout=10.0,
+                isolation_level=iso,
+            )
         try:
             conn.execute("PRAGMA busy_timeout=10000")
             for attempt in range(5):
