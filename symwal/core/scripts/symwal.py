@@ -7,6 +7,7 @@ import argparse
 import ast
 import contextlib
 import hashlib
+import io
 import json
 import os
 import re
@@ -16,8 +17,10 @@ import subprocess
 import sys
 import tempfile
 import time
+import tokenize
 from collections import Counter, defaultdict
 from pathlib import Path
+from typing import Any, NamedTuple
 
 _SYMWAL_PKG_ROOT = str(Path(__file__).resolve().parents[3])
 if _SYMWAL_PKG_ROOT not in sys.path:
@@ -36,6 +39,7 @@ from symwal.db import (  # noqa: E402
 )
 from symwal.text import (  # noqa: E402
     _hash_file_span as _hash_file_span,
+    _is_test_filepath as _is_test_filepath,
     BUILTIN_NAMES as BUILTIN_NAMES,
     IDENT_SPLIT_RE as IDENT_SPLIT_RE,
     SCRATCH_NAME_RE as SCRATCH_NAME_RE,
@@ -207,6 +211,640 @@ from symwal.audit.symtable_checks import (  # noqa: E402
 # `bot/compose/ruledout.py` / `bot/memory/not_this.py` (Apache License 2.0, zero dependencies).
 
 
+_SOURCE_EXTS = (
+    ".py", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs",
+    ".go", ".rs", ".java", ".kt", ".c", ".cc", ".cpp", ".h", ".hpp",
+    ".rb", ".php", ".cs", ".swift",
+)
+_PROTECTED_LICENSE_OR_CONFTEST = {"conftest.py", "license", "license.md", "license.txt"}
+_PROTECTED_CONFIG_FILES = {"pyproject.toml", "pytest.ini", "setup.cfg", "tox.ini"}
+_PROTECTED_ALL_FILES = _PROTECTED_LICENSE_OR_CONFTEST | _PROTECTED_CONFIG_FILES
+_PHYSICAL_NL_RE = re.compile(r"\r\n|\n")
+_RE_FLAGS_POS_INDEX = {
+    "compile": 1,
+    "search": 2,
+    "match": 2,
+    "fullmatch": 2,
+    "findall": 2,
+    "finditer": 2,
+    "split": 3,
+    "sub": 4,
+    "subn": 4,
+}
+_KNOWN_RE_FLAGS: dict[str, int] = {
+    name: int(getattr(re, name))
+    for name in (
+        "VERBOSE", "X", "IGNORECASE", "I", "MULTILINE", "M",
+        "DOTALL", "S", "ASCII", "A", "LOCALE", "L", "UNICODE", "U", "NOFLAG",
+    )
+    if hasattr(re, name)
+}
+_CLI_OPTS_WITH_VAL = {
+    "--action", "--query", "--root_cause", "--root-cause", "--work_items", "--work-items",
+    "--invariants", "--repro_cmd", "--repro-cmd", "--reason", "--peek", "--note",
+    "--category", "--anchor", "--target_id", "--target-id", "--limit_tokens", "--limit-tokens",
+    "-k",
+}
+_CLI_BOOL_OPTS = {
+    "--keep-scratch", "--keep_scratch", "--impl",
+    "--ack-snapshot", "--ack_snapshot", "--ack-outdated-tests",
+}
+_CLI_KV_PREFIXES = (
+    "action=", "query=", "root_cause=", "work_items=", "invariants=", "repro_cmd=",
+    "reason=", "peek=", "note=", "--action=", "--query=", "--root_cause=", "--root-cause=",
+    "--work_items=", "--work-items=", "--invariants=", "--repro_cmd=", "--repro-cmd=",
+    "--reason=", "--peek=", "--note=", "--category=", "--anchor=", "--target_id=",
+    "--target-id=", "--limit_tokens=", "--limit-tokens=", "-k=",
+)
+
+
+class _GitResult(NamedTuple):
+    returncode: int
+    stdout: Any
+    stderr: Any
+    timed_out: bool = False
+    failed: bool = False
+
+
+def _git_run(
+    args: list[str],
+    cwd: Path,
+    *,
+    text: bool = True,
+    timeout: float = 15.0,
+) -> _GitResult:
+    """Bounded, UTF-8-safe wrapper around `git` subprocess calls."""
+    empty: Any = "" if text else b""
+    try:
+        proc = subprocess.run(
+            ["git", *args],
+            cwd=cwd,
+            capture_output=True,
+            text=text,
+            encoding="utf-8" if text else None,
+            errors="replace" if text else None,
+            timeout=timeout,
+        )
+        return _GitResult(
+            returncode=proc.returncode,
+            stdout=proc.stdout if proc.stdout is not None else empty,
+            stderr=proc.stderr if proc.stderr is not None else empty,
+            timed_out=False,
+            failed=proc.returncode != 0,
+        )
+    except subprocess.TimeoutExpired as exc:
+        err_msg = f"git {' '.join(args[:2])} timed out after {timeout}s: {exc}"
+        return _GitResult(
+            returncode=-1,
+            stdout=empty,
+            stderr=err_msg if text else err_msg.encode("utf-8", errors="replace"),
+            timed_out=True,
+            failed=True,
+        )
+    except OSError as exc:
+        err_msg = f"git {' '.join(args[:2])} failed: {exc}"
+        return _GitResult(
+            returncode=-1,
+            stdout=empty,
+            stderr=err_msg if text else err_msg.encode("utf-8", errors="replace"),
+            timed_out=False,
+            failed=True,
+        )
+
+
+def _safe_commit(conn: sqlite3.Connection) -> None:
+    """Commit open SQLite transaction cleanly, rolling back on error."""
+    if not conn.in_transaction:
+        return
+    try:
+        conn.commit()
+    except Exception:
+        with contextlib.suppress(sqlite3.Error):
+            conn.rollback()
+        raise
+
+
+def _safe_ast_unparse(
+    node: ast.AST | None,
+    *,
+    diagnostics: list[dict[str, str]] | None = None,
+    rel: str = "",
+    check: str = "ast.unparse",
+) -> str:
+    if node is None or not hasattr(ast, "unparse"):
+        return ""
+    try:
+        return ast.unparse(node)
+    except RecursionError:
+        if diagnostics is not None:
+            entry = {"file": rel, "check": check, "error": "RecursionError during ast.unparse"}
+            if entry not in diagnostics:
+                diagnostics.append(entry)
+        return ""
+
+
+def _blob_sha256(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _baseline_blob_sha(repo_root: Path, base_ref: str, rel: str) -> str:
+    res = _git_run(["show", f"{base_ref}:{rel}"], cwd=repo_root, text=False)
+    if res.returncode != 0:
+        return ""
+    return _blob_sha256(res.stdout)
+
+
+def _encode_last_good_py(base_sha: str, src: str, *, encoding: str = "utf-8") -> str:
+    return json.dumps({"base_sha": base_sha, "encoding": encoding, "src": src})
+
+
+def _decode_last_good_py(raw_val: str | None, expected_base_sha: str) -> tuple[str, str] | None:
+    if not raw_val or not expected_base_sha:
+        return None
+    try:
+        parsed = json.loads(raw_val)
+    except (ValueError, TypeError):
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    if parsed.get("base_sha") != expected_base_sha:
+        return None
+    src = parsed.get("src")
+    if not isinstance(src, str):
+        return None
+    enc = str(parsed.get("encoding") or "utf-8")
+    return src, enc
+
+
+def _split_physical_lines_keepends(text: str) -> list[str]:
+    """Split text strictly on CRLF/LF (preserving form-feed/Unicode line separators inside lines)."""
+    if not text:
+        return []
+    out: list[str] = []
+    pos = 0
+    for m in _PHYSICAL_NL_RE.finditer(text):
+        out.append(text[pos : m.end()])
+        pos = m.end()
+    if pos < len(text):
+        out.append(text[pos:])
+    return out
+
+
+def _detect_newline(text: str) -> str:
+    return "\r\n" if "\r\n" in text else "\n"
+
+
+def _normalize_newlines(text: str, newline: str) -> str:
+    if newline == "\r\n":
+        return text.replace("\r\n", "\n").replace("\n", "\r\n")
+    return text.replace("\r\n", "\n")
+
+
+def _read_workspace_text(path: Path, rel: str) -> tuple[str, str, str, bytes]:
+    """Read raw bytes and decode with Python PEP-263 encoding detection (strict UTF-8 for non-.py)."""
+    raw = path.read_bytes()
+    if rel.endswith(".py"):
+        try:
+            encoding, _ = tokenize.detect_encoding(io.BytesIO(raw).readline)
+            text = raw.decode(encoding)
+        except (SyntaxError, LookupError, UnicodeDecodeError) as exc:
+            raise ValueError(f"Cannot decode {rel} cleanly: {exc}") from exc
+    else:
+        encoding = "utf-8"
+        try:
+            text = raw.decode(encoding)
+        except UnicodeDecodeError as exc:
+            raise ValueError(f"Cannot decode {rel} as strict UTF-8: {exc}") from exc
+    return text, encoding, _detect_newline(text), raw
+
+
+def _write_workspace_text(path: Path, text: str, encoding: str, newline: str = "\n") -> bytes:
+    normalized = _normalize_newlines(text, newline)
+    try:
+        payload = normalized.encode(encoding)
+    except (LookupError, UnicodeEncodeError) as exc:
+        raise ValueError(f"Cannot encode {path.name} as {encoding}: {exc}") from exc
+    path.write_bytes(payload)
+    return payload
+
+
+def _decode_baseline_bytes(raw: bytes, rel: str) -> tuple[str, str]:
+    if rel.endswith(".py"):
+        try:
+            enc, _ = tokenize.detect_encoding(io.BytesIO(raw).readline)
+            return raw.decode(enc), enc
+        except (SyntaxError, LookupError, UnicodeDecodeError):
+            pass
+    return raw.decode("utf-8", errors="replace"), "utf-8"
+
+
+def _is_protected_audit_path(rel_path: str) -> tuple[bool, bool]:
+    """Return `(is_test_or_license, is_protected_config)` on a normalized relative path."""
+    norm = str(rel_path or "").replace("\\", "/").lstrip("./")
+    fname_low = Path(norm).name.lower()
+    is_test_or_lic = _is_test_filepath(norm) or fname_low in _PROTECTED_LICENSE_OR_CONFTEST
+    is_cfg = fname_low in _PROTECTED_CONFIG_FILES
+    return is_test_or_lic, is_cfg
+
+
+def _validate_mutable_workspace_path(
+    repo_root: Path,
+    rel: str,
+    *,
+    must_exist: bool,
+    allow_scratch: bool = True,
+) -> tuple[Path | None, str, str]:
+    """Canonical workspace path guard mirroring `symwal/store/editor.py`: rejects symlinks, `.git`, dirs, escapes, and protected paths."""
+    root_resolved = repo_root.resolve()
+    raw_in = (rel or "").strip()
+    if not raw_in or "\x00" in raw_in:
+        return None, "", f"Invalid file path: {rel!r}"
+    if raw_in.startswith("/workspace/"):
+        rel_p = raw_in[len("/workspace/") :]
+    elif Path(raw_in).is_absolute():
+        root_pref = str(root_resolved) + os.sep
+        orig_pref = str(repo_root) + os.sep
+        if raw_in.startswith(root_pref):
+            rel_p = raw_in[len(root_pref) :]
+        elif raw_in.startswith(orig_pref):
+            rel_p = raw_in[len(orig_pref) :]
+        else:
+            return None, "", f"Invalid path outside workspace: {raw_in}"
+    else:
+        rel_p = raw_in
+    if rel_p.startswith("workspace/") and not (root_resolved / rel_p).exists():
+        rel_p = rel_p[len("workspace/") :]
+    rel_p = rel_p.lstrip("/")
+    if not rel_p:
+        return None, "", f"Invalid file path: {rel!r}"
+
+    # Walk literal components before resolve() so symlink hops & `..` escapes are caught early
+    probe = root_resolved
+    for part in Path(rel_p).parts:
+        if part in ("", "."):
+            continue
+        if part == "..":
+            probe = probe.parent
+            if not probe.is_relative_to(root_resolved):
+                return None, "", f"Invalid path outside workspace: {rel_p}"
+            continue
+        probe = probe / part
+        if probe.is_symlink():
+            return None, "", f"Forbidden symlink path: {rel_p}"
+
+    raw_abs = root_resolved / rel_p
+    try:
+        f_abs = raw_abs.resolve()
+    except OSError as exc:
+        return None, "", f"Cannot resolve path {rel_p}: {exc}"
+    if not f_abs.is_relative_to(root_resolved) or f_abs == root_resolved:
+        return None, "", f"Invalid path outside workspace: {rel_p}"
+
+    canon_rel = f_abs.relative_to(root_resolved).as_posix()
+    if any(pt.lower() == ".git" for pt in Path(canon_rel).parts):
+        return None, "", f"Forbidden VCS metadata path: {canon_rel}"
+    if f_abs.is_dir():
+        return None, "", f"Path is a directory, not a file: {canon_rel}"
+    if must_exist and not f_abs.is_file():
+        return None, "", f"File not found: {canon_rel}"
+
+    fname_low = f_abs.name.lower()
+    if _is_test_filepath(canon_rel) or fname_low in _PROTECTED_ALL_FILES:
+        return None, "", f"Forbidden protected file: {canon_rel}"
+    if not allow_scratch and _is_scratch_untracked_path(canon_rel, has_pkg_dir=_repo_has_package_dir(root_resolved)):
+        return None, "", f"Forbidden protected or scratch file path: {canon_rel}"
+    return f_abs, canon_rel, ""
+
+
+def _resolve_contained_pytest_path(resolved_root: Path, raw_rel: str) -> tuple[Path | None, str]:
+    """Resolve a pytest target path inside `resolved_root`; reject absolute paths, `..` escapes, and outbound symlinks."""
+    rel_clean = (raw_rel or "").strip().rstrip("/")
+    if not rel_clean or "\x00" in rel_clean:
+        return None, ""
+    if Path(rel_clean).is_absolute() or rel_clean.startswith(("/", "\\")):
+        return None, ""
+    if ".." in Path(rel_clean).parts:
+        return None, ""
+    cand_raw = resolved_root / rel_clean
+    try:
+        cand_abs = cand_raw.resolve()
+    except OSError:
+        return None, ""
+    if not cand_abs.is_relative_to(resolved_root) or cand_abs == resolved_root:
+        return None, ""
+    return cand_abs, cand_abs.relative_to(resolved_root).as_posix()
+
+
+def _extract_static_re_flags(call: ast.Call, fn_name: str) -> int | None:
+    """Evaluate constant `re` flags for static regex checks; return `None` when flags are dynamic/unknown."""
+    flag_node: ast.AST | None = None
+    for kw in call.keywords:
+        if kw.arg == "flags":
+            flag_node = kw.value
+            break
+    if flag_node is None:
+        pos_idx = _RE_FLAGS_POS_INDEX.get(fn_name)
+        if pos_idx is not None and len(call.args) > pos_idx:
+            flag_node = call.args[pos_idx]
+        elif any(kw.arg is None for kw in call.keywords):
+            return None
+        else:
+            return 0
+
+    def _eval_flag(nd: ast.AST) -> int | None:
+        if isinstance(nd, ast.Constant) and isinstance(nd.value, int) and not isinstance(nd.value, bool):
+            return int(nd.value)
+        if isinstance(nd, ast.Attribute) and isinstance(nd.value, ast.Name) and nd.value.id == "re":
+            return _KNOWN_RE_FLAGS.get(nd.attr)
+        if isinstance(nd, ast.Name):
+            return _KNOWN_RE_FLAGS.get(nd.id)
+        if isinstance(nd, ast.BinOp):
+            lv = _eval_flag(nd.left)
+            rv = _eval_flag(nd.right)
+            if lv is None or rv is None:
+                return None
+            if isinstance(nd.op, ast.BitOr):
+                return lv | rv
+            if isinstance(nd.op, ast.BitAnd):
+                return lv & rv
+            if isinstance(nd.op, ast.BitXor):
+                return lv ^ rv
+            if isinstance(nd.op, ast.Add):
+                return lv + rv
+        return None
+
+    return _eval_flag(flag_node)
+
+
+def _find_ast_referenced_deleted_exports(
+    resolved_root: Path,
+    rel: str,
+    deleted_pub: list[str],
+) -> list[str]:
+    """Require AST import or module-qualified attribute reference evidence before flagging deleted exports."""
+    if not deleted_pub:
+        return []
+    del_set = set(deleted_pub)
+    rel_parts = Path(rel).parts
+    pkg_top = rel_parts[0] if len(rel_parts) >= 2 else ""
+    mod_stem = Path(rel).stem
+    mod_dotted = ".".join(Path(rel).with_suffix("").parts)
+    if mod_stem == "__init__" and len(rel_parts) >= 2:
+        mod_stem = rel_parts[-2]
+        mod_dotted = ".".join(rel_parts[:-1])
+    dotted_variants = {mod_dotted}
+    if rel.startswith(("src/", "lib/")) and len(rel_parts) >= 2:
+        sub = Path(*rel_parts[1:]).with_suffix("")
+        sub_parts = sub.parts[:-1] if sub.name == "__init__" else sub.parts
+        if sub_parts:
+            dotted_variants.add(".".join(sub_parts))
+    top_roots = {v.split(".", 1)[0] for v in dotted_variants if v}
+    if pkg_top:
+        top_roots.add(pkg_top)
+
+    scan_root = (resolved_root / pkg_top) if pkg_top and (resolved_root / pkg_top).is_dir() else resolved_root
+    referenced: list[str] = []
+
+    def _attr_chain(nd: ast.AST) -> list[str]:
+        parts: list[str] = []
+        cur: ast.AST = nd
+        while isinstance(cur, ast.Attribute):
+            parts.append(cur.attr)
+            cur = cur.value
+        if isinstance(cur, ast.Name):
+            parts.append(cur.id)
+            parts.reverse()
+            return parts
+        return []
+
+    for py_f in scan_root.rglob("*.py"):
+        if len(referenced) >= len(deleted_pub):
+            break
+        try:
+            py_res = py_f.resolve()
+            r_rel = py_res.relative_to(resolved_root).as_posix()
+        except (ValueError, OSError):
+            continue
+        if r_rel == rel or any(pt in SKIP_DIRS for pt in py_f.parts):
+            continue
+        try:
+            if py_res.stat().st_size > 800_000:
+                continue
+            f_txt = py_res.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        if not any(d_nm in f_txt for d_nm in deleted_pub if d_nm not in referenced):
+            continue
+        try:
+            tree = ast.parse(f_txt, filename=r_rel)
+        except (SyntaxError, RecursionError):
+            continue
+
+        # Track imported module aliases in this file that could refer to `rel` or its package
+        mod_aliases: set[str] = set()
+        has_star_from_target = False
+        for nd in ast.walk(tree):
+            if isinstance(nd, ast.ImportFrom):
+                mod_nm = nd.module or ""
+                mod_head = mod_nm.split(".", 1)[0] if mod_nm else ""
+                mod_tail = mod_nm.rsplit(".", 1)[-1] if mod_nm else ""
+                could_match_repo = (
+                    nd.level >= 1
+                    or mod_nm in dotted_variants
+                    or (mod_head in top_roots and bool(mod_head))
+                    or mod_tail == mod_stem
+                )
+                if not could_match_repo:
+                    continue
+                for al in nd.names:
+                    if al.name == "*":
+                        if mod_nm in dotted_variants or mod_tail == mod_stem or (nd.level >= 1 and not mod_nm):
+                            has_star_from_target = True
+                        continue
+                    if al.name in del_set and al.name not in referenced:
+                        referenced.append(al.name)
+                    if al.name == mod_stem or al.name in top_roots:
+                        mod_aliases.add(al.asname or al.name)
+            elif isinstance(nd, ast.Import):
+                for al in nd.names:
+                    al_head = al.name.split(".", 1)[0]
+                    al_tail = al.name.rsplit(".", 1)[-1]
+                    if al.name in dotted_variants or al_head in top_roots or al_tail == mod_stem:
+                        mod_aliases.add(al.asname or al_head)
+                        if not al.asname:
+                            mod_aliases.add(al.name)
+
+        for nd in ast.walk(tree):
+            if isinstance(nd, ast.Attribute) and nd.attr in del_set and nd.attr not in referenced:
+                chain = _attr_chain(nd.value)
+                if not chain:
+                    continue
+                full_chain = ".".join(chain)
+                if (
+                    full_chain in mod_aliases
+                    or chain[0] in mod_aliases
+                    or chain[-1] == mod_stem
+                    or full_chain in dotted_variants
+                ):
+                    referenced.append(nd.attr)
+            elif has_star_from_target and isinstance(nd, ast.Name) and isinstance(nd.ctx, ast.Load):
+                if nd.id in del_set and nd.id not in referenced:
+                    referenced.append(nd.id)
+
+    return [d_nm for d_nm in deleted_pub if d_nm in referenced]
+
+
+def _is_env_plugin_error(
+    resolved_root: Path,
+    returncode: int,
+    combined_str: str,
+    added_diff_lines: str,
+) -> bool:
+    """Detect genuine airgap missing-plugin / recursive-fixture collection errors without masking real `FAILED` tests."""
+    if returncode == 0 or "FAILED " in combined_str:
+        return False
+    rec_fixture_err = (
+        "recursive dependency involving fixture '" in combined_str
+        and "conftest.py" in combined_str
+    )
+    if rec_fixture_err:
+        return True
+    missing_mods = re.findall(r"No module named ['\"]?([A-Za-z0-9_]+)", combined_str)
+    if not missing_mods:
+        return False
+    return all(
+        not (resolved_root / m_nm).exists()
+        and not (resolved_root / f"{m_nm}.py").exists()
+        and not (resolved_root / "src" / m_nm).exists()
+        and not (resolved_root / "src" / f"{m_nm}.py").exists()
+        and not (resolved_root / "lib" / m_nm).exists()
+        and not (resolved_root / "lib" / f"{m_nm}.py").exists()
+        and f"import {m_nm}" not in added_diff_lines
+        and f"from {m_nm}" not in added_diff_lines
+        for m_nm in missing_mods
+    )
+
+
+def _strip_list_syntax(tok: str) -> str:
+    """Strip accidental list brackets/commas while preserving pytest parametrized node IDs (`test_x[a,b]`)."""
+    s = tok.strip(" ,")
+    if "::" in s and "[" in s and s.endswith("]"):
+        while s.startswith("["):
+            s = s[1:].lstrip(" ,")
+        return s
+    while s.startswith("[") and s.endswith("]"):
+        s = s[1:-1].strip(" ,")
+    if s.startswith("[") and "]" not in s:
+        s = s[1:].strip(" ,")
+    if s.endswith("]") and "[" not in s:
+        s = s[:-1].strip(" ,")
+    return s
+
+
+def _split_cli_items(raw_item: str) -> list[str]:
+    """Split comma-separated CLI items only at bracket depth 0 so `tests/test_a.py::test_x[a,b]` stays intact."""
+    s = raw_item.strip()
+    if not s:
+        return []
+    # Strip outer list wrapper `[...]` only when it wraps the whole item (not a pytest node suffix `::test_x[...]`)
+    if s.startswith("[") and s.endswith("]") and "::" not in s.split("[", 1)[0]:
+        depth = 0
+        wraps_all = True
+        for i, ch in enumerate(s):
+            if ch == "[":
+                depth += 1
+            elif ch == "]":
+                depth -= 1
+                if depth == 0 and i < len(s) - 1:
+                    wraps_all = False
+                    break
+        if wraps_all:
+            s = s[1:-1].strip()
+    if "," not in s:
+        cleaned = _strip_list_syntax(s)
+        return [cleaned] if cleaned else []
+    parts: list[str] = []
+    buf: list[str] = []
+    depth = 0
+    for ch in s:
+        if ch in "([{":
+            depth += 1
+            buf.append(ch)
+        elif ch in ")]}":
+            depth = max(0, depth - 1)
+            buf.append(ch)
+        elif ch == "," and depth == 0:
+            item = _strip_list_syntax("".join(buf))
+            if item:
+                parts.append(item)
+            buf = []
+        else:
+            buf.append(ch)
+    tail = _strip_list_syntax("".join(buf))
+    if tail:
+        parts.append(tail)
+    return parts
+
+
+def _extract_raw_action_positionals(raw_non_sep: list[str], action_names: tuple[str, ...]) -> list[str] | None:
+    """Extract raw verbatim positional payloads for both positional (`edit_file ...`) and named (`--action edit_file ...`) calls."""
+    if not raw_non_sep:
+        return None
+    head = raw_non_sep[0].strip().strip('"').strip("'").strip("`").strip("[] ,")
+    if head in action_names:
+        return list(raw_non_sep[1:])
+    matched = False
+    out: list[str] = []
+    i = 0
+    while i < len(raw_non_sep):
+        tok = raw_non_sep[i]
+        tok_s = tok.strip()
+        if tok_s == "--action" and i + 1 < len(raw_non_sep):
+            act_v = raw_non_sep[i + 1].strip().strip('"').strip("'").strip("`").strip("[] ,")
+            if act_v in action_names:
+                matched = True
+            i += 2
+            continue
+        if tok_s.startswith(("--action=", "action=")):
+            act_v = tok_s.split("=", 1)[1].strip().strip('"').strip("'").strip("`").strip("[] ,")
+            if act_v in action_names:
+                matched = True
+            i += 1
+            continue
+        if tok_s in _CLI_OPTS_WITH_VAL and i + 1 < len(raw_non_sep):
+            i += 2
+            continue
+        if tok_s in _CLI_BOOL_OPTS or tok_s.startswith(_CLI_KV_PREFIXES):
+            i += 1
+            continue
+        out.append(tok)
+        i += 1
+    return out if matched else None
+
+
+def _has_unrelated_working_edits(
+    orig_lines: list[str],
+    clean_lines: list[str],
+    win_s: int,
+    win_e: int,
+) -> bool:
+    """Return True if non-overlapping prefix/suffix lines in working file differ from the fallback snapshot."""
+    norm_orig = [ln.rstrip("\r\n") for ln in orig_lines]
+    norm_clean = [ln.rstrip("\r\n") for ln in clean_lines]
+    prefix_end = max(0, min(len(norm_orig), win_s - 1))
+    suffix_start = max(prefix_end, min(len(norm_orig), win_e))
+    orig_prefix = norm_orig[:prefix_end]
+    orig_suffix = norm_orig[suffix_start:]
+    if orig_prefix and norm_clean[: len(orig_prefix)] != orig_prefix:
+        return True
+    if orig_suffix:
+        if len(norm_clean) < len(orig_prefix) + len(orig_suffix):
+            return True
+        if norm_clean[len(norm_clean) - len(orig_suffix) :] != orig_suffix:
+            return True
+    return False
+
+
 
 
 
@@ -292,6 +930,7 @@ def run_compound_audit(
     compact_mode: bool = False,
 ) -> dict[str, object]:
     """Safe `-z` scratch cleanup (deferred on `impl` sub-agent pass per `BUG-SW-24`), `git add -N` registration (`BUG-SW-13`), `compile()`, and `symtable` delta."""
+    resolved_root = repo_root.resolve()
     cleaned_untracked: list[str] = []
     deferred_scratch: list[str] = []
     auto_reverted_tests: list[str] = []
@@ -299,137 +938,208 @@ def run_compound_audit(
     protected_modified: list[str] = []
     modified_py: list[str] = []
     modified_docs_md: list[str] = []
-    has_pkg_dir = _repo_has_package_dir(repo_root)
-    base_ref = _baseline_ref(repo_root)
+    deleted_tracked_files: list[str] = []
+    modified_non_py_tracked: list[str] = []
+    git_errors: list[str] = []
+    ast_diagnostics: list[dict[str, str]] = []
+    has_pkg_dir = _repo_has_package_dir(resolved_root)
+    base_ref = _baseline_ref(resolved_root)
 
-    st = subprocess.run(["git", "status", "--porcelain", "-z"], cwd=repo_root, capture_output=True)
-    entries = st.stdout.decode("utf-8", errors="replace").split("\0")
+    st = _git_run(["status", "--porcelain", "-z", "-uall"], cwd=resolved_root, text=False)
+    if st.returncode != 0:
+        err_s = st.stderr.decode("utf-8", errors="replace").strip() if isinstance(st.stderr, bytes) else str(st.stderr).strip()
+        git_errors.append(f"git status failed (rc={st.returncode}): {err_s}")
+        raw_entries: list[bytes] = []
+    else:
+        raw_entries = st.stdout.split(b"\x00")
     idx = 0
-    while idx < len(entries):
-        entry = entries[idx]
+    while idx < len(raw_entries):
+        raw_entry = raw_entries[idx]
         idx += 1
-        if len(entry) < 4:
+        if len(raw_entry) < 4:
             continue
-        code, rel = entry[:2], entry[3:]
-        if code[0] in ("R", "C") and idx < len(entries):
+        code = raw_entry[:2].decode("ascii", errors="replace")
+        rel = os.fsdecode(raw_entry[3:])
+        orig_rel = ""
+        if (code[0] in ("R", "C") or code[1] in ("R", "C")) and idx < len(raw_entries):
+            orig_rel = os.fsdecode(raw_entries[idx])
             idx += 1
         if code == "??":
-            p = (repo_root / rel).resolve()
+            raw_p = resolved_root / rel
             try:
-                p.relative_to(repo_root)
-            except ValueError:
+                if not raw_p.parent.resolve().is_relative_to(resolved_root):
+                    continue
+            except OSError:
                 continue
-            if _is_scratch_untracked_path(rel, has_pkg_dir=has_pkg_dir):
+            rel_path_parts = Path(rel).parts
+            adk_part_idx = next((i for i, pt in enumerate(rel_path_parts) if pt.startswith(".adk_exec_")), -1)
+            is_adk_scratch = adk_part_idx >= 0
+            is_scratch_rel = is_adk_scratch or _is_scratch_untracked_path(rel, has_pkg_dir=has_pkg_dir)
+            if raw_p.is_symlink():
+                if is_scratch_rel:
+                    if clean_scratch:
+                        try:
+                            raw_p.unlink()
+                            cleaned_untracked.append(rel)
+                        except OSError:
+                            pass
+                    else:
+                        deferred_scratch.append(rel)
+                continue
+            try:
+                p = raw_p.resolve()
+                p.relative_to(resolved_root)
+            except (ValueError, OSError):
+                continue
+            if p == resolved_root:
+                continue
+            if is_scratch_rel:
                 if clean_scratch:
                     try:
-                        if p.is_file():
+                        if is_adk_scratch:
+                            adk_raw = resolved_root.joinpath(*rel_path_parts[: adk_part_idx + 1])
+                            adk_rel = adk_raw.relative_to(resolved_root).as_posix()
+                            if not adk_raw.is_symlink() and adk_raw.is_dir() and adk_raw.resolve().is_relative_to(resolved_root):
+                                shutil.rmtree(adk_raw)
+                                if adk_rel not in cleaned_untracked:
+                                    cleaned_untracked.append(adk_rel)
+                            elif p.is_file():
+                                p.unlink()
+                                cleaned_untracked.append(rel)
+                        elif p.is_file():
                             p.unlink()
                             cleaned_untracked.append(rel)
-                        elif p.is_dir():
+                        elif p.is_dir() and p.name.startswith(".adk_exec_"):
                             shutil.rmtree(p)
                             cleaned_untracked.append(rel)
                     except OSError:
                         pass
                 else:
                     deferred_scratch.append(rel)
-            elif p.is_file() and rel.endswith(
-                (
-                    ".py", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs",
-                    ".go", ".rs", ".java", ".kt", ".c", ".cc", ".cpp", ".h", ".hpp",
-                    ".rb", ".php", ".cs", ".swift",
-                )
-            ):
+            elif p.is_file() and rel.endswith(_SOURCE_EXTS):
                 kept_new_source_files.append(rel)
                 if rel.endswith(".py"):
                     modified_py.append(rel)
-                subprocess.run(["git", "add", "-N", "--", rel], cwd=repo_root, capture_output=True)
+                add_res = _git_run(["--literal-pathspecs", "add", "-N", "--", rel], cwd=resolved_root)
+                if add_res.returncode != 0:
+                    git_errors.append(f"git add -N failed for {rel}: {add_res.stderr.strip()}")
             elif p.is_dir():
                 for child in sorted(p.rglob("*")):
-                    if not child.is_file() or not child.name.endswith(
-                        (
-                            ".py", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs",
-                            ".go", ".rs", ".java", ".kt", ".c", ".cc", ".cpp", ".h", ".hpp",
-                            ".rb", ".php", ".cs", ".swift",
-                        )
-                    ):
+                    if child.is_symlink() or not child.is_file() or not child.name.endswith(_SOURCE_EXTS):
                         continue
-                    c_rel = child.relative_to(repo_root).as_posix()
+                    try:
+                        c_res = child.resolve()
+                        c_rel = c_res.relative_to(resolved_root).as_posix()
+                    except (ValueError, OSError):
+                        continue
                     if not _is_scratch_untracked_path(c_rel, has_pkg_dir=has_pkg_dir):
                         kept_new_source_files.append(c_rel)
                         if c_rel.endswith(".py"):
                             modified_py.append(c_rel)
-                        subprocess.run(["git", "add", "-N", "--", c_rel], cwd=repo_root, capture_output=True)
+                        add_c = _git_run(["--literal-pathspecs", "add", "-N", "--", c_rel], cwd=resolved_root)
+                        if add_c.returncode != 0:
+                            git_errors.append(f"git add -N failed for {c_rel}: {add_c.stderr.strip()}")
         else:
-            fname = Path(rel).name
-            is_test_path = (
-                rel.startswith("tests/")
-                or "/tests/" in rel
-                or fname.startswith("test_")
-                or fname.endswith("_test.py")
-                or fname in {"conftest.py", "LICENSE", "LICENSE.md", "LICENSE.txt"}
-            )
+            if orig_rel:
+                orig_is_test, orig_is_cfg = _is_protected_audit_path(orig_rel)
+                dest_is_test, dest_is_cfg = _is_protected_audit_path(rel)
+                if orig_is_test or orig_is_cfg or dest_is_test or dest_is_cfg:
+                    if (orig_is_test or orig_is_cfg) and orig_rel not in protected_modified:
+                        protected_modified.append(orig_rel)
+                    if (dest_is_test or dest_is_cfg) and rel not in protected_modified:
+                        protected_modified.append(rel)
+                    continue
+            is_test_path, is_cfg_path = _is_protected_audit_path(rel)
             if is_test_path:
-                rev = subprocess.run(["git", "checkout", base_ref, "--", rel], cwd=repo_root, capture_output=True)
+                rev = _git_run(["--literal-pathspecs", "checkout", base_ref, "--", rel], cwd=resolved_root)
                 if rev.returncode == 0:
                     auto_reverted_tests.append(rel)
                 else:
                     protected_modified.append(rel)
-            elif fname in {"pyproject.toml", "pytest.ini", "setup.cfg", "tox.ini"}:
+            elif is_cfg_path:
                 protected_modified.append(rel)
-            elif rel.endswith(".py") and (repo_root / rel).is_file():
-                base_hdr = subprocess.run(["git", "show", f"{base_ref}:{rel}"], cwd=repo_root, capture_output=True)
+            elif code[0] == "D" or code[1] == "D" or not (resolved_root / rel).exists():
+                if rel not in deleted_tracked_files:
+                    deleted_tracked_files.append(rel)
+            elif (code[0] == "A" or code[1] == "A") and _git_run(
+                ["cat-file", "-e", f"{base_ref}:{rel}"], cwd=resolved_root, text=False
+            ).returncode != 0:
+                if rel not in kept_new_source_files:
+                    kept_new_source_files.append(rel)
+                if rel.endswith(".py") and (resolved_root / rel).is_file():
+                    if rel not in modified_py:
+                        modified_py.append(rel)
+                elif rel not in modified_non_py_tracked:
+                    modified_non_py_tracked.append(rel)
+            elif rel.endswith(".py") and (resolved_root / rel).is_file():
+                base_hdr = _git_run(["show", f"{base_ref}:{rel}"], cwd=resolved_root, text=False)
                 hdr_low = "\n".join(base_hdr.stdout.decode("utf-8", errors="replace").splitlines()[:5]).lower() if base_hdr.returncode == 0 else ""
                 if any(tok in hdr_low for tok in ("never this file", "never edit this file", "do not edit this file")):
-                    rev_h = subprocess.run(["git", "checkout", base_ref, "--", rel], cwd=repo_root, capture_output=True)
+                    rev_h = _git_run(["--literal-pathspecs", "checkout", base_ref, "--", rel], cwd=resolved_root)
                     if rev_h.returncode == 0:
                         auto_reverted_tests.append(rel)
                     else:
                         protected_modified.append(rel)
-                else:
+                elif rel not in modified_py:
                     modified_py.append(rel)
-            elif (rel.endswith((".md", ".rst", ".txt")) or rel.startswith("docs/")) and (repo_root / rel).is_file():
-                base_doc = subprocess.run(["git", "show", f"{base_ref}:{rel}"], cwd=repo_root, capture_output=True)
+            elif (rel.endswith((".md", ".rst", ".txt")) or rel.startswith("docs/")) and (resolved_root / rel).is_file():
+                base_doc = _git_run(["show", f"{base_ref}:{rel}"], cwd=resolved_root, text=False)
                 if base_doc.returncode == 0 and len(base_doc.stdout) >= 4000:
-                    if (repo_root / rel).stat().st_size < len(base_doc.stdout) * 0.2:
-                        rev_d = subprocess.run(["git", "checkout", base_ref, "--", rel], cwd=repo_root, capture_output=True)
+                    if (resolved_root / rel).stat().st_size < len(base_doc.stdout) * 0.2:
+                        rev_d = _git_run(["--literal-pathspecs", "checkout", base_ref, "--", rel], cwd=resolved_root)
                         if rev_d.returncode == 0:
                             auto_reverted_tests.append(rel)
                             continue
-                if rel.endswith(".md"):
+                if rel.endswith(".md") and rel not in modified_docs_md:
                     modified_docs_md.append(rel)
+                if rel not in modified_non_py_tracked:
+                    modified_non_py_tracked.append(rel)
+            else:
+                if rel not in modified_non_py_tracked:
+                    modified_non_py_tracked.append(rel)
 
     # Also detect files committed on top of `_swegemma_baseline` if an agent ran `git commit` (`BUG-SW-14`)
     if base_ref == "_swegemma_baseline":
-        committed = subprocess.run(
-            ["git", "diff", "--name-only", "-z", base_ref], cwd=repo_root, capture_output=True
-        ).stdout.decode("utf-8", errors="replace").split("\0")
-        for rel in committed:
-            if not rel:
+        committed_res = _git_run(["diff", "--name-only", "-z", base_ref], cwd=resolved_root, text=False)
+        if committed_res.returncode != 0:
+            c_err = committed_res.stderr.decode("utf-8", errors="replace").strip() if isinstance(committed_res.stderr, bytes) else str(committed_res.stderr).strip()
+            git_errors.append(f"git diff --name-only failed (rc={committed_res.returncode}): {c_err}")
+            committed_entries: list[bytes] = []
+        else:
+            committed_entries = committed_res.stdout.split(b"\x00")
+        for raw_c in committed_entries:
+            if not raw_c:
                 continue
-            fname = Path(rel).name
-            if (
-                rel.startswith("tests/")
-                or "/tests/" in rel
-                or fname.startswith("test_")
-                or fname.endswith("_test.py")
-                or fname in {"conftest.py", "pyproject.toml", "pytest.ini", "setup.cfg", "tox.ini"}
-            ):
+            rel = os.fsdecode(raw_c)
+            is_t_c, is_cfg_c = _is_protected_audit_path(rel)
+            if is_t_c or is_cfg_c:
                 if rel not in protected_modified:
                     protected_modified.append(rel)
-            elif rel.endswith(".py") and (repo_root / rel).is_file() and rel not in modified_py:
-                modified_py.append(rel)
+            elif not (resolved_root / rel).exists():
+                if rel not in deleted_tracked_files:
+                    deleted_tracked_files.append(rel)
+            else:
+                absent_at_base = _git_run(["cat-file", "-e", f"{base_ref}:{rel}"], cwd=resolved_root, text=False).returncode != 0
+                if absent_at_base and rel not in kept_new_source_files:
+                    kept_new_source_files.append(rel)
+                if rel.endswith(".py") and (resolved_root / rel).is_file():
+                    if rel not in modified_py:
+                        modified_py.append(rel)
+                elif rel not in modified_non_py_tracked:
+                    modified_non_py_tracked.append(rel)
 
-    ensure_indexed(conn, repo_root, force=False)
+    ensure_indexed(conn, resolved_root, force=False)
 
     compile_errors: dict[str, str] = {}
     syntax_error_context: dict[str, str] = {}
     undefined_warnings: dict[str, list[str]] = {}
     import_check_mods: list[tuple[str, str]] = []
     new_src_set = set(kept_new_source_files)
+    base_blob_cache: dict[str, bytes] = {}
     for rel in list(modified_py):
-        p = repo_root / rel
+        p = resolved_root / rel
         try:
-            src = p.read_text(encoding="utf-8", errors="replace")
+            src, src_enc, _src_nl, _src_raw = _read_workspace_text(p, rel)
             compile(src, str(p), "exec")
             conn.execute("DELETE FROM meta WHERE key=?", (f"syn_streak:{rel}",))
         except Exception as exc:
@@ -444,18 +1154,23 @@ def run_compound_audit(
                     f"['replace_span', '{rel}:{sp_s}-{sp_e}', '<corrected_lines>']!"
                 )
                 syntax_error_context[rel] = read_span(
-                    repo_root, rel, max(1, err_ln - 8), err_ln + 8, max_lines=20, fold_docstrings=False
+                    resolved_root, rel, max(1, err_ln - 8), err_ln + 8, max_lines=20, fold_docstrings=False
                 )
             else:
                 compile_errors[rel] = f"{type(exc).__name__}: {exc}"
             continue
+        base_sha = ""
         if rel not in new_src_set:
-            base_show = subprocess.run(["git", "show", f"{base_ref}:{rel}"], cwd=repo_root, capture_output=True)
+            base_show = _git_run(["show", f"{base_ref}:{rel}"], cwd=resolved_root, text=False)
             if base_show.returncode == 0:
-                if len(base_show.stdout) >= 4000 and len(src.encode("utf-8")) < 0.30 * len(base_show.stdout):
+                base_blob_cache[rel] = base_show.stdout
+                base_sha = _blob_sha256(base_show.stdout)
+                if len(base_show.stdout) >= 4000 and len(src.encode(src_enc, errors="replace")) < 0.30 * len(base_show.stdout):
                     prev_good_w = conn.execute("SELECT value FROM meta WHERE key=?", (f"last_good_py:{rel}",)).fetchone()
-                    if prev_good_w and prev_good_w[0]:
-                        p.write_text(prev_good_w[0], encoding="utf-8")
+                    decoded_good = _decode_last_good_py(prev_good_w[0] if prev_good_w else None, base_sha)
+                    if decoded_good is not None:
+                        good_src, good_enc = decoded_good
+                        _write_workspace_text(p, good_src, good_enc, _detect_newline(good_src))
                     else:
                         p.write_bytes(base_show.stdout)
                         if rel in modified_py:
@@ -466,7 +1181,8 @@ def run_compound_audit(
                     )
                     continue
                 try:
-                    b_tree = ast.parse(base_show.stdout.decode("utf-8", errors="replace"))
+                    base_txt_decoded, _base_enc = _decode_baseline_bytes(base_show.stdout, rel)
+                    b_tree = ast.parse(base_txt_decoded)
                     c_tree = ast.parse(src)
 
                     def _pub_top_names(t: ast.Module) -> set[str]:
@@ -484,30 +1200,19 @@ def run_compound_audit(
 
                     deleted_pub = sorted(_pub_top_names(b_tree) - _pub_top_names(c_tree))
                     if deleted_pub:
-                        referenced_deleted: list[str] = []
-                        pkg_top = Path(rel).parts[0] if len(Path(rel).parts) >= 2 else ""
-                        scan_root = (repo_root / pkg_top) if pkg_top and (repo_root / pkg_top).is_dir() else repo_root
-                        for py_f in scan_root.rglob("*.py"):
-                            try:
-                                r_rel = py_f.relative_to(repo_root).as_posix()
-                            except ValueError:
-                                continue
-                            if r_rel == rel or any(pt in SKIP_DIRS for pt in py_f.parts) or py_f.stat().st_size > 800_000:
-                                continue
-                            f_txt = py_f.read_text(encoding="utf-8", errors="replace")
-                            for d_nm in deleted_pub:
-                                if d_nm not in referenced_deleted and d_nm in f_txt and re.search(rf"\b{re.escape(d_nm)}\b", f_txt):
-                                    referenced_deleted.append(d_nm)
+                        referenced_deleted = _find_ast_referenced_deleted_exports(resolved_root, rel, deleted_pub)
                         if referenced_deleted:
-                            base_txt_del = base_show.stdout.decode("utf-8", errors="replace")
+                            base_txt_del = base_txt_decoded
                             base_lines_del = base_txt_del.splitlines()
                             wipe_note = ""
                             if len(base_lines_del) >= 100 and len(src.splitlines()) < len(base_lines_del) * 0.5 and len(referenced_deleted) >= 2:
                                 prev_good_w = conn.execute("SELECT value FROM meta WHERE key=?", (f"last_good_py:{rel}",)).fetchone()
-                                if prev_good_w and prev_good_w[0]:
-                                    (repo_root / rel).write_text(prev_good_w[0], encoding="utf-8")
+                                decoded_good = _decode_last_good_py(prev_good_w[0] if prev_good_w else None, base_sha)
+                                if decoded_good is not None:
+                                    good_src, good_enc = decoded_good
+                                    _write_workspace_text(resolved_root / rel, good_src, good_enc, _detect_newline(good_src))
                                 else:
-                                    (repo_root / rel).write_text(base_txt_del, encoding="utf-8")
+                                    (resolved_root / rel).write_bytes(base_show.stdout)
                                 wipe_note = (
                                     f" (AUTO-RECOVERY: Detected accidental write_file wipe truncating {len(base_lines_del)}-line {rel}; "
                                     f"SymWAL restored {rel} on disk — now apply ONLY your surgical change via ['replace_span', '{rel}:<start>-<end>', '<new_code>']!)"
@@ -539,7 +1244,7 @@ def run_compound_audit(
                         still_undef = _unresolved_globals_with_scope_lines(src, rel)
                         if 1 <= len(still_undef) <= 6:
                             u_items = [
-                                f"{nm}@L{lno}" + _resolve_undefined_import_hint(repo_root, nm)
+                                f"{nm}@L{lno}" + _resolve_undefined_import_hint(resolved_root, nm)
                                 for nm, (_sc, lno) in sorted(still_undef.items(), key=lambda kv: kv[1][1])[:4]
                             ]
                             compile_errors[rel] = (
@@ -549,8 +1254,7 @@ def run_compound_audit(
                             continue
                         # BUG-SW-226: Catch pure blank-line / whitespace-only diffs with 0 AST, docstring, or '#' comment changes (`rich_3006`)
                         if len(modified_py) == 1 and not modified_docs_md:
-                            b_txt_ws = base_show.stdout.decode("utf-8", errors="replace")
-                            b_cmts = [ln.strip() for ln in b_txt_ws.splitlines() if "#" in ln]
+                            b_cmts = [ln.strip() for ln in base_txt_decoded.splitlines() if "#" in ln]
                             c_cmts = [ln.strip() for ln in src.splitlines() if "#" in ln]
                             if b_cmts == c_cmts:
                                 compile_errors[rel] = (
@@ -558,12 +1262,14 @@ def run_compound_audit(
                                     "(0 executable AST, docstring, or comment changes vs HEAD)! Apply the actual behavioral code fix before running audit."
                                 )
                                 continue
+                except RecursionError:
+                    ast_diagnostics.append({"file": rel, "check": "baseline_ast_compare", "error": "RecursionError"})
                 except Exception:
                     pass
         # Static constant-regex validation (`BUG-SW-135`: catches broken `re.compile(...)` patterns before collection)
         try:
             rx_tree = ast.parse(src, filename=rel)
-            re_fns = {"compile", "search", "match", "fullmatch", "sub", "subn", "findall", "finditer", "split"}
+            re_fns = set(_RE_FLAGS_POS_INDEX.keys())
             for rx_n in ast.walk(rx_tree):
                 if (
                     isinstance(rx_n, ast.Call)
@@ -575,20 +1281,27 @@ def run_compound_audit(
                     and rx_n.func.value.id == "re"
                     and rx_n.func.attr in re_fns
                 ):
+                    rx_flags = _extract_static_re_flags(rx_n, rx_n.func.attr)
+                    if rx_flags is None:
+                        continue
                     try:
-                        re.compile(rx_n.args[0].value)
+                        re.compile(rx_n.args[0].value, rx_flags)
                     except re.error as rx_exc:
                         rx_ln = int(getattr(rx_n, "lineno", 1) or 1)
                         compile_errors[rel] = f"RegexError at line {rx_ln}: invalid regex in re.{rx_n.func.attr}(): {rx_exc}"
                         syntax_error_context[rel] = read_span(
-                            repo_root, rel, max(1, rx_ln - 6), rx_ln + 6, max_lines=16, fold_docstrings=False
+                            resolved_root, rel, max(1, rx_ln - 6), rx_ln + 6, max_lines=16, fold_docstrings=False
                         )
                         break
+                    except ValueError:
+                        continue
             if rel in compile_errors:
                 continue
+        except RecursionError:
+            ast_diagnostics.append({"file": rel, "check": "static_regex", "error": "RecursionError"})
         except Exception:
             pass
-        undef = check_newly_introduced_undefined_names(repo_root, rel)
+        undef = check_newly_introduced_undefined_names(resolved_root, rel)
         # BUG-SW-223: Auto-restore collateral sibling string-template constants whose `{{`/`}}` braces were accidentally stripped by full-file `write_file` (`rich_3043` `CONSOLE_SVG_FORMAT`)
         if undef and rel not in new_src_set:
             corrupted_tpl_nms = [
@@ -599,11 +1312,16 @@ def run_compound_audit(
                 if m_t
             ]
             if corrupted_tpl_nms:
-                b_sh_tp = subprocess.run(["git", "show", f"{base_ref}:{rel}"], cwd=repo_root, capture_output=True)
-                if b_sh_tp.returncode == 0:
+                b_raw_tp = base_blob_cache.get(rel)
+                if b_raw_tp is None:
+                    b_sh_tp = _git_run(["show", f"{base_ref}:{rel}"], cwd=resolved_root, text=False)
+                    if b_sh_tp.returncode == 0:
+                        b_raw_tp = b_sh_tp.stdout
+                        base_blob_cache[rel] = b_raw_tp
+                if b_raw_tp is not None:
                     try:
-                        b_txt_tp = b_sh_tp.stdout.decode("utf-8", errors="replace")
-                        b_lns_tp = b_txt_tp.splitlines(keepends=True)
+                        b_txt_tp, _ = _decode_baseline_bytes(b_raw_tp, rel)
+                        b_lns_tp = _split_physical_lines_keepends(b_txt_tp)
                         b_tr_tp = ast.parse(b_txt_tp)
                         c_tr_tp = ast.parse(src)
                         b_top_tp = {
@@ -625,19 +1343,24 @@ def run_compound_audit(
                                     bn_t, cn_t = b_top_tp[bad_nm], c_top_tp[bad_nm]
                                     bs_t, be_t = int(bn_t.lineno), int(getattr(bn_t, "end_lineno", bn_t.lineno) or bn_t.lineno)
                                     cs_t, ce_t = int(cn_t.lineno), int(getattr(cn_t, "end_lineno", cn_t.lineno) or cn_t.lineno)
-                                    cur_lns_h = healed_src.splitlines(keepends=True)
+                                    cur_lns_h = _split_physical_lines_keepends(healed_src)
                                     healed_src = "".join(cur_lns_h[: cs_t - 1]) + "".join(b_lns_tp[bs_t - 1 : be_t]) + "".join(cur_lns_h[ce_t:])
                             compile(healed_src, str(p), "exec")
-                            p.write_text(healed_src, encoding="utf-8")
+                            _write_workspace_text(p, healed_src, src_enc, _src_nl)
                             src = healed_src
-                            undef = check_newly_introduced_undefined_names(repo_root, rel)
+                            undef = check_newly_introduced_undefined_names(resolved_root, rel)
+                    except RecursionError:
+                        ast_diagnostics.append({"file": rel, "check": "template_auto_heal", "error": "RecursionError"})
                     except Exception:
                         pass
         if undef:
             undefined_warnings[rel] = undef
-        elif len(src) <= 800_000:
-            conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)", (f"last_good_py:{rel}", src))
-            conn.commit()
+        elif len(src) <= 800_000 and base_sha:
+            conn.execute(
+                "INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)",
+                (f"last_good_py:{rel}", _encode_last_good_py(base_sha, src, encoding=src_enc)),
+            )
+            _safe_commit(conn)
         rel_parts = Path(rel).parts
         non_import_roots = {"docs", "docs_src", "scripts", "examples", "tests", "test", "benchmarks", "assets"}
         if (
@@ -646,14 +1369,16 @@ def run_compound_audit(
             and rel_parts[0] not in non_import_roots
             and Path(rel).stem != "__main__"
         ):
-            if rel_parts[0] == "src" and len(rel_parts) >= 3 and (repo_root / "src" / rel_parts[1]).is_dir():
+            if rel_parts[0] == "src" and len(rel_parts) >= 3 and (resolved_root / "src" / rel_parts[1]).is_dir():
                 mod_parts = list(rel_parts[1:-1]) + ([Path(rel).stem] if Path(rel).stem != "__init__" else [])
                 if mod_parts and all(mp.isidentifier() for mp in mod_parts):
                     import_check_mods.append((rel, ".".join(mod_parts)))
-            elif len(rel_parts) >= 2 and (repo_root / rel_parts[0]).is_dir():
+            elif len(rel_parts) >= 2 and (resolved_root / rel_parts[0]).is_dir():
                 mod_parts = list(rel_parts[:-1]) + ([Path(rel).stem] if Path(rel).stem != "__init__" else [])
                 if mod_parts and all(mp.isidentifier() for mp in mod_parts):
                     import_check_mods.append((rel, ".".join(mod_parts)))
+
+    _safe_commit(conn)
 
     started_row_early = conn.execute("SELECT value FROM meta WHERE key='task_started_at'").fetchone()
     elapsed_early_s = round(max(0.0, time.time() - float(started_row_early[0])), 1) if started_row_early else 0.0
@@ -664,11 +1389,11 @@ def run_compound_audit(
     if import_check_mods and not compile_errors and not skip_late_subprocs:
         imp_env = os.environ.copy()
         imp_env["PYTHONDONTWRITEBYTECODE"] = "1"
-        imp_paths = [str(repo_root)]
-        if (repo_root / "src").is_dir():
-            imp_paths.insert(0, str(repo_root / "src"))
-        if (repo_root / "lib").is_dir():
-            imp_paths.insert(0, str(repo_root / "lib"))
+        imp_paths = [str(resolved_root)]
+        if (resolved_root / "src").is_dir():
+            imp_paths.insert(0, str(resolved_root / "src"))
+        if (resolved_root / "lib").is_dir():
+            imp_paths.insert(0, str(resolved_root / "lib"))
         if imp_env.get("PYTHONPATH"):
             imp_paths.append(imp_env["PYTHONPATH"])
         imp_env["PYTHONPATH"] = os.pathsep.join(imp_paths)
@@ -723,11 +1448,13 @@ def run_compound_audit(
         try:
             imp_subset = import_check_mods[:4]
             imp_proc = subprocess.run(
-                [sys.executable, "-B", "-c", imp_script, str(repo_root), json.dumps(imp_subset)],
-                cwd=repo_root,
+                [sys.executable, "-B", "-c", imp_script, str(resolved_root), json.dumps(imp_subset)],
+                cwd=resolved_root,
                 env=imp_env,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=5,
             )
             if imp_proc.returncode == 0 and imp_proc.stdout.strip():
@@ -737,20 +1464,37 @@ def run_compound_audit(
                 existing_err_items = [(r, m) for r, m in imp_subset if r in raw_imp_errs and r not in new_src_set]
                 if existing_err_items:
                     saved_imp_bytes: dict[str, bytes] = {}
-                    try:
-                        for r_chk, _m_chk in existing_err_items:
-                            p_chk = repo_root / r_chk
-                            if p_chk.is_file():
+                    all_imp_touched = list(dict.fromkeys([*modified_py, *kept_new_source_files]))
+                    for r_chk in all_imp_touched:
+                        p_chk = resolved_root / r_chk
+                        if p_chk.is_file() and not p_chk.is_symlink():
+                            try:
                                 saved_imp_bytes[r_chk] = p_chk.read_bytes()
-                            b_sh = subprocess.run(["git", "show", f"{base_ref}:{r_chk}"], cwd=repo_root, capture_output=True)
-                            if b_sh.returncode == 0:
-                                p_chk.write_bytes(b_sh.stdout)
+                            except OSError:
+                                pass
+                    try:
+                        for r_chk in all_imp_touched:
+                            p_chk = resolved_root / r_chk
+                            if r_chk in new_src_set:
+                                with contextlib.suppress(OSError):
+                                    p_chk.unlink(missing_ok=True)
+                            else:
+                                b_raw_chk = base_blob_cache.get(r_chk)
+                                if b_raw_chk is None:
+                                    b_sh = _git_run(["show", f"{base_ref}:{r_chk}"], cwd=resolved_root, text=False)
+                                    if b_sh.returncode == 0:
+                                        b_raw_chk = b_sh.stdout
+                                        base_blob_cache[r_chk] = b_raw_chk
+                                if b_raw_chk is not None:
+                                    p_chk.write_bytes(b_raw_chk)
                         b_imp_proc = subprocess.run(
-                            [sys.executable, "-B", "-c", imp_script, str(repo_root), json.dumps(existing_err_items)],
-                            cwd=repo_root,
+                            [sys.executable, "-B", "-c", imp_script, str(resolved_root), json.dumps(existing_err_items)],
+                            cwd=resolved_root,
                             env=imp_env,
                             capture_output=True,
                             text=True,
+                            encoding="utf-8",
+                            errors="replace",
                             timeout=5,
                         )
                         if b_imp_proc.returncode == 0 and b_imp_proc.stdout.strip():
@@ -759,7 +1503,12 @@ def run_compound_audit(
                         base_imp_errs = {}
                     finally:
                         for r_chk, raw_b in saved_imp_bytes.items():
-                            (repo_root / r_chk).write_bytes(raw_b)
+                            try:
+                                p_rest = resolved_root / r_chk
+                                p_rest.parent.mkdir(parents=True, exist_ok=True)
+                                p_rest.write_bytes(raw_b)
+                            except OSError:
+                                pass
 
                 for k_rel, v_err in raw_imp_errs.items():
                     b_err = base_imp_errs.get(k_rel, "")
@@ -798,13 +1547,18 @@ def run_compound_audit(
         except Exception:
             pass
 
-    certified_drift = check_certified_spans(conn, repo_root)
-    sibling_variants = _find_unedited_sibling_variants(repo_root, modified_py)
-    same_file_twins = _find_same_file_twin_unedited_lines(repo_root, modified_py, base_ref)
+    certified_drift = check_certified_spans(conn, resolved_root)
+    sibling_variants = _find_unedited_sibling_variants(resolved_root, modified_py)
+    same_file_twins = _find_same_file_twin_unedited_lines(resolved_root, modified_py, base_ref)
 
-    diff_proc = subprocess.run(["git", "diff", "--stat", base_ref], cwd=repo_root, capture_output=True, text=True)
+    diff_proc = _git_run(["diff", "--stat", base_ref], cwd=resolved_root, text=True)
+    if diff_proc.returncode != 0:
+        git_errors.append(f"git diff --stat failed (rc={diff_proc.returncode}): {diff_proc.stderr.strip()}")
     diff_stat = diff_proc.stdout.strip()
-    raw_full_diff = subprocess.run(["git", "diff", base_ref], cwd=repo_root, capture_output=True, text=True).stdout
+    full_diff_proc = _git_run(["diff", base_ref], cwd=resolved_root, text=True)
+    if full_diff_proc.returncode != 0:
+        git_errors.append(f"git diff failed (rc={full_diff_proc.returncode}): {full_diff_proc.stderr.strip()}")
+    raw_full_diff = full_diff_proc.stdout
     cur_diff_hash = hashlib.sha256(raw_full_diff.encode("utf-8")).hexdigest()[:16] if raw_full_diff else ""
     added_diff_lines = "\n".join(l[1:] for l in raw_full_diff.splitlines() if l.startswith("+") and not l.startswith("+++"))
     # BUG-SW-146: 1-shot CoupledFacadeTwinWarning when a brand-new public method is added to one of two >=8-method twin classes
@@ -816,12 +1570,15 @@ def run_compound_audit(
             for rel in modified_py[:4]:
                 if rel in new_src_set or rel.startswith(("docs_src/", "tests/", "test/", "scripts/")):
                     continue
-                b_show_tw = subprocess.run(["git", "show", f"{base_ref}:{rel}"], cwd=repo_root, capture_output=True)
+                b_show_tw = _git_run(["show", f"{base_ref}:{rel}"], cwd=resolved_root, text=False)
                 if b_show_tw.returncode != 0:
                     continue
                 try:
                     bt_tw = ast.parse(b_show_tw.stdout.decode("utf-8", errors="replace"))
-                    ct_tw = ast.parse((repo_root / rel).read_text(encoding="utf-8", errors="replace"))
+                    ct_tw = ast.parse((resolved_root / rel).read_text(encoding="utf-8", errors="replace"))
+                except RecursionError:
+                    ast_diagnostics.append({"file": rel, "check": "facade_twin", "error": "RecursionError"})
+                    continue
                 except Exception:
                     continue
                 b_cls_map = {n.name: n for n in bt_tw.body if isinstance(n, ast.ClassDef) and not n.name.startswith("_")}
@@ -868,12 +1625,15 @@ def run_compound_audit(
             for rel in modified_py[:4]:
                 if rel in new_src_set or rel.startswith(("docs_src/", "tests/", "test/", "scripts/")):
                     continue
-                b_show_sg = subprocess.run(["git", "show", f"{base_ref}:{rel}"], cwd=repo_root, capture_output=True)
+                b_show_sg = _git_run(["show", f"{base_ref}:{rel}"], cwd=resolved_root, text=False)
                 if b_show_sg.returncode != 0:
                     continue
                 try:
                     bt_sg = ast.parse(b_show_sg.stdout.decode("utf-8", errors="replace"))
-                    ct_sg = ast.parse((repo_root / rel).read_text(encoding="utf-8", errors="replace"))
+                    ct_sg = ast.parse((resolved_root / rel).read_text(encoding="utf-8", errors="replace"))
+                except RecursionError:
+                    ast_diagnostics.append({"file": rel, "check": "sibling_sig", "error": "RecursionError"})
+                    continue
                 except Exception:
                     continue
                 b_cls_sg = {n.name: n for n in bt_sg.body if isinstance(n, ast.ClassDef) and not n.name.startswith("_")}
@@ -957,12 +1717,15 @@ def run_compound_audit(
             for rel in modified_py[:4]:
                 if rel in new_src_set or rel.startswith(("docs_src/", "tests/", "test/", "scripts/")):
                     continue
-                b_show_wo = subprocess.run(["git", "show", f"{base_ref}:{rel}"], cwd=repo_root, capture_output=True)
+                b_show_wo = _git_run(["show", f"{base_ref}:{rel}"], cwd=resolved_root, text=False)
                 if b_show_wo.returncode != 0:
                     continue
                 try:
                     bt_wo = ast.parse(b_show_wo.stdout.decode("utf-8", errors="replace"))
-                    ct_wo = ast.parse((repo_root / rel).read_text(encoding="utf-8", errors="replace"))
+                    ct_wo = ast.parse((resolved_root / rel).read_text(encoding="utf-8", errors="replace"))
+                except RecursionError:
+                    ast_diagnostics.append({"file": rel, "check": "writeonly_attr", "error": "RecursionError"})
+                    continue
                 except Exception:
                     continue
                 b_cls_wo = {n.name: n for n in bt_wo.body if isinstance(n, ast.ClassDef)}
@@ -987,7 +1750,7 @@ def run_compound_audit(
                         if isinstance(m, (ast.FunctionDef, ast.AsyncFunctionDef))
                         and m.name != "__init__"
                         and not m.name.startswith("__")
-                        and not any("overload" in (ast.unparse(d) if hasattr(ast, "unparse") else "") for d in m.decorator_list)
+                        and not any("overload" in _safe_ast_unparse(d, diagnostics=ast_diagnostics, rel=rel, check="writeonly_attr") for d in m.decorator_list)
                     ]
                     if len(other_mths) < 2:
                         continue
@@ -1031,12 +1794,15 @@ def run_compound_audit(
             for rel_g in modified_py[:5]:
                 if rel_g in new_src_set or rel_g.startswith(("docs_src/", "tests/", "test/")):
                     continue
-                b_sh_g = subprocess.run(["git", "show", f"{base_ref}:{rel_g}"], cwd=repo_root, capture_output=True)
+                b_sh_g = _git_run(["show", f"{base_ref}:{rel_g}"], cwd=resolved_root, text=False)
                 if b_sh_g.returncode != 0:
                     continue
                 try:
                     b_tr_g = ast.parse(b_sh_g.stdout.decode("utf-8", errors="replace"), filename=rel_g)
-                    c_tr_g = ast.parse((repo_root / rel_g).read_text(encoding="utf-8", errors="replace"), filename=rel_g)
+                    c_tr_g = ast.parse((resolved_root / rel_g).read_text(encoding="utf-8", errors="replace"), filename=rel_g)
+                except RecursionError:
+                    ast_diagnostics.append({"file": rel_g, "check": "pass64_ast_parse", "error": "RecursionError"})
+                    continue
                 except Exception:
                     continue
                 # 1. MissingPackageReexportWarning (`fastapi_15030` `EventSourceResponse` in `fastapi/responses.py`)
@@ -1050,7 +1816,7 @@ def run_compound_audit(
                         if isinstance(n, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)) and not n.name.startswith("_")
                     }
                     added_pub_top = sorted(c_pub_top - b_pub_top)
-                    init_p = (repo_root / Path(rel_g).parent / "__init__.py")
+                    init_p = (resolved_root / Path(rel_g).parent / "__init__.py")
                     if added_pub_top and init_p.is_file():
                         try:
                             init_tr = ast.parse(init_p.read_text(encoding="utf-8", errors="replace"))
@@ -1066,7 +1832,7 @@ def run_compound_audit(
                                         sib_reexp.extend(nm for nm in imp_nms if nm in b_pub_top)
                             miss_reexp = [nm for nm in added_pub_top if nm not in all_init_imp]
                             if len(sib_reexp) >= 2 and miss_reexp:
-                                init_rel_s = init_p.relative_to(repo_root).as_posix()
+                                init_rel_s = init_p.relative_to(resolved_root).as_posix()
                                 undefined_warnings.setdefault(rel_g, []).append(
                                     f"MissingPackageReexportWarning: Added new public symbol(s) {miss_reexp} to '{rel_g}', while '{init_rel_s}' "
                                     f"re-exports sibling symbols {sorted(set(sib_reexp))[:4]} from '{mod_stem_g}' — re-export {miss_reexp} in '{init_rel_s}' "
@@ -1282,7 +2048,7 @@ def run_compound_audit(
                                 and isinstance(st_b.value, ast.Constant)
                                 and st_b.value.value is None
                             ):
-                                ann_txt_b = ast.unparse(st_b.annotation) if hasattr(ast, "unparse") else ""
+                                ann_txt_b = _safe_ast_unparse(st_b.annotation, diagnostics=ast_diagnostics, rel=rel_g, check="opt_default")
                                 if "Optional" in ann_txt_b or "None" in ann_txt_b:
                                     b_opt_none_fields.add(st_b.target.id)
                         if b_opt_none_fields:
@@ -1295,7 +2061,7 @@ def run_compound_audit(
                                     and isinstance(st_c.value.value, str)
                                     and len(st_c.value.value.strip()) >= 3
                                 ):
-                                    ann_txt_c = ast.unparse(st_c.annotation) if hasattr(ast, "unparse") else ""
+                                    ann_txt_c = _safe_ast_unparse(st_c.annotation, diagnostics=ast_diagnostics, rel=rel_g, check="opt_default")
                                     if "Optional" in ann_txt_c or "None" in ann_txt_c:
                                         undefined_warnings.setdefault(rel_g, []).append(
                                             f"HardcodedOptionalDefaultWarning: Class '{c_cls_eq.name}' changed optional field '{st_c.target.id}: {ann_txt_c} = None' "
@@ -1342,7 +2108,7 @@ def run_compound_audit(
                     raises_val_err = any(
                         isinstance(rn, ast.Raise)
                         and rn.exc is not None
-                        and "ValueError" in (ast.unparse(rn.exc) if hasattr(ast, "unparse") else "")
+                        and "ValueError" in _safe_ast_unparse(rn.exc, diagnostics=ast_diagnostics, rel=rel_g, check="cr_validator")
                         for rn in ast.walk(fn_v)
                     )
                     if not raises_val_err:
@@ -1353,7 +2119,7 @@ def run_compound_audit(
                         if isinstance(nd_c, ast.Constant) and isinstance(nd_c.value, str)
                     ]
                     has_lf_only = "\n" in str_consts_v and not any("\r" in sc for sc in str_consts_v)
-                    fn_unp = ast.unparse(fn_v) if hasattr(ast, "unparse") else ""
+                    fn_unp = _safe_ast_unparse(fn_v, diagnostics=ast_diagnostics, rel=rel_g, check="cr_validator")
                     if has_lf_only and "splitlines" not in fn_unp and "\\r" not in fn_unp:
                         undefined_warnings.setdefault(rel_g, []).append(
                             f"MissingCarriageReturnValidatorWarning: Validator '{fn_v.name}' rejects '\\n' (LF) with ValueError without checking standalone '\\r' (CR)! "
@@ -1384,7 +2150,7 @@ def run_compound_audit(
                 # BUG-SW-241..243: AccidentalReturnDeletionWarning (`fastapi_15030`), DeletedPublicReExportWarning (`fastapi_14964`), DuplicateFunctionOrMethodWarning (`requests_6629`)
                 def _direct_fn_return_info(fn_nd: ast.AST) -> tuple[bool, bool, bool, bool]:
                     """Return (has_val_return, has_yield, ends_with_raise_or_ellipsis, is_stub_decorator)."""
-                    decs = [ast.unparse(d) if hasattr(ast, "unparse") else "" for d in getattr(fn_nd, "decorator_list", [])]
+                    decs = [_safe_ast_unparse(d, diagnostics=ast_diagnostics, rel=rel_g, check="return_info") for d in getattr(fn_nd, "decorator_list", [])]
                     is_stub_dec = any(k in d for d in decs for k in ("abstractmethod", "overload"))
                     has_val_ret = False
                     has_yld = False
@@ -1430,7 +2196,7 @@ def run_compound_audit(
                     def _non_accessor_counts(flist: list[ast.FunctionDef | ast.AsyncFunctionDef]) -> Counter[str]:
                         cnt: Counter[str] = Counter()
                         for fn_item in flist:
-                            d_unp = [ast.unparse(d) if hasattr(ast, "unparse") else "" for d in fn_item.decorator_list]
+                            d_unp = [_safe_ast_unparse(d, diagnostics=ast_diagnostics, rel=rel_g, check="dup_fn") for d in fn_item.decorator_list]
                             if any(k in d for d in d_unp for k in ("overload", ".setter", ".deleter", ".getter", ".register")):
                                 continue
                             cnt[fn_item.name] += 1
@@ -1454,7 +2220,7 @@ def run_compound_audit(
                             continue
                         qual_nm = fn_cur.name if sc_name == "<module>" else f"{sc_name}.{fn_cur.name}"
                         fn_base = b_fn_by_name.get(fn_cur.name)
-                        ret_ann = (ast.unparse(fn_cur.returns).strip() if (fn_cur.returns is not None and hasattr(ast, "unparse")) else "")
+                        ret_ann = _safe_ast_unparse(fn_cur.returns, diagnostics=ast_diagnostics, rel=rel_g, check="return_del").strip()
                         b_had_ret = False
                         if fn_base is not None:
                             b_ret, b_yld, _, _ = _direct_fn_return_info(fn_base)
@@ -1474,7 +2240,7 @@ def run_compound_audit(
                         fn_base = b_fn_by_name.get(fn_cur.name)
                         if fn_base is None or len(fn_cur.body) < 2:
                             continue
-                        ret_ann_247 = (ast.unparse(fn_cur.returns).strip() if (fn_cur.returns is not None and hasattr(ast, "unparse")) else "")
+                        ret_ann_247 = _safe_ast_unparse(fn_cur.returns, diagnostics=ast_diagnostics, rel=rel_g, check="none_ret").strip()
                         if "None" in ret_ann_247 or "Optional" in ret_ann_247:
                             continue
 
@@ -1538,7 +2304,7 @@ def run_compound_audit(
                         _, b_yld2, _, _ = _direct_fn_return_info(fn_base)
                         if not c_ret2 or c_yld2 or b_yld2 or c_stub2:
                             continue
-                        ret_ann_250 = (ast.unparse(fn_cur.returns).strip() if (fn_cur.returns is not None and hasattr(ast, "unparse")) else "")
+                        ret_ann_250 = _safe_ast_unparse(fn_cur.returns, diagnostics=ast_diagnostics, rel=rel_g, check="trailing_ret").strip()
                         if "None" in ret_ann_250 or "Optional" in ret_ann_250:
                             continue
                         if _block_always_exits_val(fn_base.body) and not _block_always_exits_val(fn_cur.body):
@@ -1590,13 +2356,17 @@ def run_compound_audit(
 
                 # BUG-SW-252: TypingExtensionsBackportWarning (`fastapi_13920` checking `getattr(typing, "TypeAliasType", ...)` without `typing_extensions.TypeAliasType`)
                 _backport_syms = {"TypeAliasType", "NotRequired", "Required", "Unpack", "Self", "Never", "LiteralString", "TypeGuard", "TypeIs", "ParamSpec"}
-                c_src_unp_all = ast.unparse(c_tr_g) if hasattr(ast, "unparse") else ""
+                c_src_unp_all = _safe_ast_unparse(c_tr_g, diagnostics=ast_diagnostics, rel=rel_g, check="typing_backport")
                 for fn_t in ast.walk(c_tr_g):
                     if not isinstance(fn_t, (ast.FunctionDef, ast.AsyncFunctionDef)):
                         continue
-                    if b_fn_dumps_235.get(fn_t.name) == ast.dump(fn_t):
+                    try:
+                        if b_fn_dumps_235.get(fn_t.name) == ast.dump(fn_t):
+                            continue
+                    except RecursionError:
+                        ast_diagnostics.append({"file": rel_g, "check": "typing_backport", "error": "RecursionError"})
                         continue
-                    fn_t_unp = ast.unparse(fn_t) if hasattr(ast, "unparse") else ""
+                    fn_t_unp = _safe_ast_unparse(fn_t, diagnostics=ast_diagnostics, rel=rel_g, check="typing_backport")
                     for bp_s in sorted(_backport_syms):
                         if (f'getattr(typing, "{bp_s}"' in fn_t_unp or f"getattr(typing, '{bp_s}'" in fn_t_unp or f"typing.{bp_s}" in fn_t_unp) and (
                             f"typing_extensions.{bp_s}" not in c_src_unp_all
@@ -1612,7 +2382,7 @@ def run_compound_audit(
                             break
 
                 # BUG-SW-253 + BUG-SW-253b: DroppedIsClassBeforeDunderCallWarning (`fastapi_14448` `getattr(curr, "__call__", None)` matching unbound `async def __call__` on a class!)
-                b_src_unp_all = ast.unparse(b_tr_g) if hasattr(ast, "unparse") else ""
+                b_src_unp_all = _safe_ast_unparse(b_tr_g, diagnostics=ast_diagnostics, rel=rel_g, check="isclass_guard")
                 if "getattr(" in c_src_unp_all and ('"__call__"' in c_src_unp_all or "'__call__'" in c_src_unp_all):
                     has_coro_or_gen_pred = any(
                         pk in c_src_unp_all for pk in ("iscoroutinefunction", "isgeneratorfunction", "isasyncgenfunction")
@@ -1631,9 +2401,13 @@ def run_compound_audit(
                         for fn_dc in ast.walk(c_tr_g):
                             if not isinstance(fn_dc, (ast.FunctionDef, ast.AsyncFunctionDef)):
                                 continue
-                            if b_fn_dumps_235.get(fn_dc.name) == ast.dump(fn_dc):
+                            try:
+                                if b_fn_dumps_235.get(fn_dc.name) == ast.dump(fn_dc):
+                                    continue
+                            except RecursionError:
+                                ast_diagnostics.append({"file": rel_g, "check": "isclass_guard", "error": "RecursionError"})
                                 continue
-                            fn_dc_unp = ast.unparse(fn_dc) if hasattr(ast, "unparse") else ""
+                            fn_dc_unp = _safe_ast_unparse(fn_dc, diagnostics=ast_diagnostics, rel=rel_g, check="isclass_guard")
                             if (
                                 "getattr(" in fn_dc_unp
                                 and ('"__call__"' in fn_dc_unp or "'__call__'" in fn_dc_unp)
@@ -1653,7 +2427,7 @@ def run_compound_audit(
                 if "inspect.unwrap(" in b_src_unp_all and "inspect.unwrap(" not in c_src_unp_all:
                     for wh_nd in ast.walk(c_tr_g):
                         if isinstance(wh_nd, ast.While):
-                            wh_unp = ast.unparse(wh_nd) if hasattr(ast, "unparse") else ""
+                            wh_unp = _safe_ast_unparse(wh_nd, diagnostics=ast_diagnostics, rel=rel_g, check="wrapped_loop")
                             if "__wrapped__" in wh_unp and ("hasattr(" in wh_unp or "getattr(" in wh_unp):
                                 undefined_warnings.setdefault(rel_g, []).append(
                                     f"ManualWrappedLoopWarning: Line {wh_nd.lineno} in '{rel_g}' replaced 'inspect.unwrap(...)' with a manual 'hasattr/getattr(..., \"__wrapped__\")' loop! "
@@ -1673,7 +2447,7 @@ def run_compound_audit(
                     c_init_256 = next((m for m in c_mths_256 if m.name == "__init__"), None)
                     if c_init_256 is None or (c_init_256.args.vararg is not None and c_init_256.args.kwarg is not None):
                         continue
-                    init_unp_256 = ast.unparse(c_init_256) if hasattr(ast, "unparse") else ""
+                    init_unp_256 = _safe_ast_unparse(c_init_256, diagnostics=ast_diagnostics, rel=rel_g, check="subclass_init")
                     if "warnings.warn(" in init_unp_256 and "super().__init__(" in init_unp_256:
                         undefined_warnings.setdefault(rel_g, []).append(
                             f"SubclassDeprecationInitSignatureWarning: '{sc_nm_256}.__init__' was added to emit 'warnings.warn(...)' before 'super().__init__(...)', "
@@ -1776,16 +2550,16 @@ def run_compound_audit(
                     except OSError:
                         pass
                 linked_stale_md: list[str] = []
-                if not modified_docs_md and removed_doc_lns and (repo_root / "docs" / "en").is_dir():
+                if not modified_docs_md and removed_doc_lns and (resolved_root / "docs" / "en").is_dir():
                     long_removed_lns = [rl for rl in removed_doc_lns if len(rl) >= 18]
                     if long_removed_lns:
-                        for md_cand in sorted((repo_root / "docs" / "en").rglob("*.md")):
+                        for md_cand in sorted((resolved_root / "docs" / "en").rglob("*.md")):
                             try:
                                 md_c_txt = md_cand.read_text(encoding="utf-8", errors="replace")
                             except OSError:
                                 continue
                             if any(dm in md_c_txt for dm in docs_mod_py) and any(rl in md_c_txt for rl in long_removed_lns):
-                                linked_stale_md.append(md_cand.relative_to(repo_root).as_posix())
+                                linked_stale_md.append(md_cand.relative_to(resolved_root).as_posix())
                                 if len(linked_stale_md) >= 3:
                                     break
                 all_stale_tutorial_targets = [*matching_sibs[:6], *linked_stale_md[:3]]
@@ -1823,7 +2597,7 @@ def run_compound_audit(
                         if len(Path(mp).parts) >= 2 and not mp.startswith(("tests/", "test/", "docs_src/"))
                     }
                     for pkg_r in sorted(pkg_roots)[:2]:
-                        pkg_dir = repo_root / pkg_r
+                        pkg_dir = resolved_root / pkg_r
                         if not pkg_dir.is_dir():
                             continue
                         sib_py = [
@@ -1843,7 +2617,7 @@ def run_compound_audit(
                                     continue
                                 if old_s not in pf_txt:
                                     continue
-                                pf_rel = pf.relative_to(repo_root).as_posix()
+                                pf_rel = pf.relative_to(resolved_root).as_posix()
                                 for l_i, l_t in enumerate(pf_txt.splitlines(), 1):
                                     if l_t.strip() == old_s:
                                         rem_hits.append(f"{pf_rel}:{l_i}")
@@ -1903,14 +2677,22 @@ def run_compound_audit(
             continue
         rel_t, sep_t, node_t = t.partition("::")
         rel_t_clean = rel_t.rstrip("/")
-        if not sep_t and (repo_root / rel_t_clean).is_dir():
+        abs_t, norm_t = _resolve_contained_pytest_path(resolved_root, rel_t_clean)
+        if abs_t is None:
+            ignored_missing_targets.append(t)
+            continue
+        if not sep_t and abs_t.is_dir():
             # Reject bare top-level `tests/` (`BUG-SW-134`), while expanding small leaf sub-directories (`<= 8` test files)
-            if "/" in rel_t_clean and rel_t_clean.startswith(("tests/", "test/")):
-                leaf_tfs = [
-                    tf_p.relative_to(repo_root).as_posix()
-                    for tf_p in sorted((repo_root / rel_t_clean).glob("test_*.py"))
-                ]
-                clean_leaf = [lf for lf in leaf_tfs if not _test_file_has_missing_external_deps(repo_root, lf)]
+            if "/" in norm_t and norm_t.startswith(("tests/", "test/")):
+                leaf_tfs: list[str] = []
+                for tf_p in sorted(abs_t.glob("test_*.py")):
+                    try:
+                        tf_res = tf_p.resolve()
+                        if tf_res.is_relative_to(resolved_root) and tf_res.is_file():
+                            leaf_tfs.append(tf_res.relative_to(resolved_root).as_posix())
+                    except (ValueError, OSError):
+                        continue
+                clean_leaf = [lf for lf in leaf_tfs if not _test_file_has_missing_external_deps(resolved_root, lf)]
                 if 1 <= len(clean_leaf) <= 8:
                     for lf in clean_leaf:
                         if lf not in valid_targets:
@@ -1918,32 +2700,41 @@ def run_compound_audit(
                     continue
             ignored_missing_targets.append(t)
             continue
-        fname_t = Path(rel_t).name
+        fname_t = Path(norm_t).name
         is_valid_test_target = (
             bool(sep_t)
-            or rel_t.startswith(("tests/", "test/"))
-            or "/tests/" in rel_t
-            or "/test/" in rel_t
+            or norm_t.startswith(("tests/", "test/"))
+            or "/tests/" in norm_t
+            or "/test/" in norm_t
             or fname_t.startswith("test_")
             or fname_t.endswith("_test.py")
         )
         if not is_valid_test_target:
             ignored_missing_targets.append(t)
-            if rel_t.endswith(".py") and (bool(diff_stat) or bool(kept_new_source_files)):
-                mapped_tf = f"tests/test_{Path(rel_t).stem}.py"
+            if norm_t.endswith(".py") and (bool(diff_stat) or bool(kept_new_source_files)):
+                mapped_tf = f"tests/test_{Path(norm_t).stem}.py"
+                m_abs, m_norm = _resolve_contained_pytest_path(resolved_root, mapped_tf)
                 if (
-                    (repo_root / mapped_tf).is_file()
-                    and not _test_file_has_missing_external_deps(repo_root, mapped_tf)
-                    and mapped_tf not in valid_targets
+                    m_abs is not None
+                    and m_abs.is_file()
+                    and not _test_file_has_missing_external_deps(resolved_root, m_norm)
+                    and m_norm not in valid_targets
                 ):
-                    valid_targets.append(mapped_tf)
+                    valid_targets.append(m_norm)
             continue
-        if (repo_root / rel_t).is_file():
-            valid_targets.append(t)
-        elif (repo_root / "tests").is_dir() and Path(rel_t).name.startswith("test_"):
-            cands = list((repo_root / "tests").rglob(Path(rel_t).name))
+        if abs_t.is_file():
+            valid_targets.append(f"{norm_t}{sep_t}{node_t}")
+        elif (resolved_root / "tests").is_dir() and Path(norm_t).name.startswith("test_"):
+            cands = []
+            for cand_p in (resolved_root / "tests").rglob(Path(norm_t).name):
+                try:
+                    c_res = cand_p.resolve()
+                    if c_res.is_relative_to(resolved_root) and c_res.is_file():
+                        cands.append(c_res)
+                except OSError:
+                    continue
             if len(cands) == 1:
-                resolved_rel = cands[0].relative_to(repo_root).as_posix()
+                resolved_rel = cands[0].relative_to(resolved_root).as_posix()
                 valid_targets.append(f"{resolved_rel}{sep_t}{node_t}")
             else:
                 ignored_missing_targets.append(t)
@@ -1956,153 +2747,230 @@ def run_compound_audit(
     has_docs_edit_aud = any(m.startswith("docs_src/") for m in modified_py)
     if clean_scratch and not valid_targets and not already_verified and (bool(diff_stat) or bool(kept_new_source_files)):
         if has_docs_edit_aud:
-            for lt in extract_jit_ast_playbook(repo_root, modified_py).get("linked_tutorial_tests", []):
+            for lt in extract_jit_ast_playbook(resolved_root, modified_py).get("linked_tutorial_tests", []):
+                if not isinstance(lt, str):
+                    continue
+                lt_abs, lt_norm = _resolve_contained_pytest_path(resolved_root, lt)
                 if (
-                    isinstance(lt, str)
-                    and (repo_root / lt).is_file()
-                    and not _test_file_has_missing_external_deps(repo_root, lt)
-                    and lt not in valid_targets
+                    lt_abs is not None
+                    and lt_abs.is_file()
+                    and not _test_file_has_missing_external_deps(resolved_root, lt_norm)
+                    and lt_norm not in valid_targets
                 ):
-                    valid_targets.append(lt)
-                    high_conf_auto_targets.add(lt)
+                    valid_targets.append(lt_norm)
+                    high_conf_auto_targets.add(lt_norm)
                     if len(valid_targets) >= 4:
                         break
         spec_blob = str((lineage.get("active_ticket") or {}).get("spec") or "")
         for cand_t in re.findall(r"tests/[A-Za-z0-9_./-]+\.py(?:::[A-Za-z0-9_]+)?", spec_blob):
-            rel_t = cand_t.split("::", 1)[0]
-            if (repo_root / rel_t).is_file() and cand_t not in valid_targets and len(valid_targets) < 4:
-                valid_targets.append(cand_t)
-                high_conf_auto_targets.add(rel_t)
+            rel_t, sep_c, node_c = cand_t.partition("::")
+            c_abs, c_norm = _resolve_contained_pytest_path(resolved_root, rel_t)
+            full_c = f"{c_norm}{sep_c}{node_c}" if c_abs is not None else ""
+            if c_abs is not None and c_abs.is_file() and full_c not in valid_targets and len(valid_targets) < 4:
+                valid_targets.append(full_c)
+                high_conf_auto_targets.add(c_norm)
         # Prepend up to 2 runnable Turn-1 `init_test_files` in single-head mode (`BUG-SW-134`) so wrong-file edits still run the Problem Statement test!
         if not lineage.get("active_ticket") and len(valid_targets) < 5:
             init_tf_row = conn.execute("SELECT value FROM meta WHERE key='init_test_files'").fetchone()
             added_init_tfs = 0
             for itf in (json.loads(init_tf_row[0]) if init_tf_row else []):
-                if not isinstance(itf, str) or not (repo_root / itf).is_file() or itf in valid_targets:
+                if not isinstance(itf, str):
                     continue
-                if "test_tutorial/" in itf and not has_docs_edit_aud:
+                itf_abs, itf_norm = _resolve_contained_pytest_path(resolved_root, itf)
+                if itf_abs is None or not itf_abs.is_file() or itf_norm in valid_targets:
+                    continue
+                if "test_tutorial/" in itf_norm and not has_docs_edit_aud:
                     continue
                 try:
-                    if (repo_root / itf).stat().st_size > 60000:
+                    if itf_abs.stat().st_size > 60000:
                         continue
                 except OSError:
                     continue
-                if _test_file_has_missing_external_deps(repo_root, itf):
+                if _test_file_has_missing_external_deps(resolved_root, itf_norm):
                     continue
-                valid_targets.append(itf)
-                high_conf_auto_targets.add(itf)
+                valid_targets.append(itf_norm)
+                high_conf_auto_targets.add(itf_norm)
                 added_init_tfs += 1
                 if added_init_tfs >= 2 or len(valid_targets) >= 5:
                     break
         if len(valid_targets) < 5:
-            for c_tf in _discover_coupled_regression_tests(repo_root, modified_py, raw_full_diff, max_files=5):
-                if c_tf not in valid_targets:
-                    valid_targets.append(c_tf)
+            for c_tf in _discover_coupled_regression_tests(resolved_root, modified_py, raw_full_diff, max_files=5):
+                c_abs, c_norm = _resolve_contained_pytest_path(resolved_root, c_tf)
+                if c_abs is not None and c_abs.is_file() and c_norm not in valid_targets:
+                    valid_targets.append(c_norm)
                     if len(valid_targets) >= 5:
                         break
 
     started_row = conn.execute("SELECT value FROM meta WHERE key='task_started_at'").fetchone()
     elapsed_audit_s = round(max(0.0, time.time() - float(started_row[0])), 1) if started_row else 0.0
+    _safe_commit(conn)
 
     if valid_targets and not compile_errors and not skip_late_subprocs:
         base_pt_timeout = 35 if explicit_pytest else 25
         pt_timeout = min(base_pt_timeout, max(8, int(235.0 - elapsed_audit_s))) if elapsed_audit_s > 160.0 else base_pt_timeout
         pt_env = os.environ.copy()
         pt_env["PYTHONDONTWRITEBYTECODE"] = "1"
-        py_paths = [str(repo_root)]
-        if (repo_root / "src").is_dir():
-            py_paths.insert(0, str(repo_root / "src"))
-        if (repo_root / "lib").is_dir():
-            py_paths.insert(0, str(repo_root / "lib"))
-        if (repo_root / "docs_src").is_dir():
-            py_paths.append(str(repo_root / "docs_src"))
+        py_paths = [str(resolved_root)]
+        if (resolved_root / "src").is_dir():
+            py_paths.insert(0, str(resolved_root / "src"))
+        if (resolved_root / "lib").is_dir():
+            py_paths.insert(0, str(resolved_root / "lib"))
+        if (resolved_root / "docs_src").is_dir():
+            py_paths.append(str(resolved_root / "docs_src"))
         if pt_env.get("PYTHONPATH"):
             py_paths.append(pt_env["PYTHONPATH"])
         pt_env["PYTHONPATH"] = os.pathsep.join(py_paths)
-        pt_cache = str(Path(tempfile.gettempdir()) / f"hl_ptcache_{workspace_hash(repo_root)}")
-        has_django_runtests = (repo_root / "tests" / "runtests.py").is_file()
-        django_labels = [
-            Path(vt.split("::", 1)[0]).parent.name
+        pt_cache = str(Path(tempfile.gettempdir()) / f"hl_ptcache_{workspace_hash(resolved_root)}")
+        has_django_runtests = (resolved_root / "tests" / "runtests.py").is_file()
+        django_targets = [
+            vt
             for vt in valid_targets
-            if vt.startswith("tests/") and vt.split("::", 1)[0].endswith("/tests.py") and len(Path(vt.split("::", 1)[0]).parts) >= 3
+            if vt.startswith("tests/")
+            and vt.split("::", 1)[0].endswith("/tests.py")
+            and len(Path(vt.split("::", 1)[0]).parts) >= 3
         ]
+        non_django_targets = [vt for vt in valid_targets if vt not in django_targets]
+        django_labels = list(dict.fromkeys(Path(vt.split("::", 1)[0]).parent.name for vt in django_targets))
+        executed_targets: list[str] = list(valid_targets)
+        executed_filters: list[str] = list(pt_k_args)
+        used_unittest_fallback = False
+        used_django_runner = False
         try:
             if has_django_runtests and django_labels:
-                pt_proc = subprocess.run(
-                    [sys.executable, "-B", "tests/runtests.py", "--parallel=1", "-v", "0", *dict.fromkeys(django_labels)],
-                    cwd=repo_root,
+                used_django_runner = True
+                dj_filters = list(pt_k_args)
+                dj_proc = subprocess.run(
+                    [sys.executable, "-B", "tests/runtests.py", "--parallel=1", "-v", "0", *django_labels, *dj_filters],
+                    cwd=resolved_root,
                     env=pt_env,
                     capture_output=True,
                     text=True,
+                    encoding="utf-8",
+                    errors="replace",
                     timeout=pt_timeout,
                 )
+                dj_comb = dj_proc.stdout + "\n" + dj_proc.stderr
+                if dj_proc.returncode != 0 and dj_filters and (
+                    "unrecognized arguments: -k" in dj_comb or "no such option: -k" in dj_comb
+                ):
+                    dj_filters = []
+                    dj_proc = subprocess.run(
+                        [sys.executable, "-B", "tests/runtests.py", "--parallel=1", "-v", "0", *django_labels],
+                        cwd=resolved_root,
+                        env=pt_env,
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        timeout=pt_timeout,
+                    )
+                    dj_comb = dj_proc.stdout + "\n" + dj_proc.stderr
+                if non_django_targets:
+                    nd_k = list(pt_k_args)
+                    nd_proc = subprocess.run(
+                        [sys.executable, "-B", "-m", "pytest", "-o", f"cache_dir={pt_cache}", *non_django_targets, *nd_k, "--maxfail=18", "-q"],
+                        cwd=resolved_root,
+                        env=pt_env,
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        timeout=pt_timeout,
+                    )
+                    if nd_proc.returncode == 5 and nd_k:
+                        nd_k = []
+                        nd_proc = subprocess.run(
+                            [sys.executable, "-B", "-m", "pytest", "-o", f"cache_dir={pt_cache}", *non_django_targets, "--maxfail=18", "-q"],
+                            cwd=resolved_root,
+                            env=pt_env,
+                            capture_output=True,
+                            text=True,
+                            encoding="utf-8",
+                            errors="replace",
+                            timeout=pt_timeout,
+                        )
+                    nd_comb = nd_proc.stdout + "\n" + nd_proc.stderr
+                    combined_rc = 0 if (dj_proc.returncode == 0 and nd_proc.returncode == 0) else (nd_proc.returncode or dj_proc.returncode)
+                    pt_proc = subprocess.CompletedProcess(
+                        args=dj_proc.args,
+                        returncode=combined_rc,
+                        stdout=dj_comb,
+                        stderr=nd_comb,
+                    )
+                    combined_str = dj_comb + "\n" + nd_comb
+                    executed_targets = [*django_targets, *non_django_targets]
+                    executed_filters = dj_filters or nd_k
+                else:
+                    pt_proc = dj_proc
+                    combined_str = dj_comb
+                    executed_targets = list(django_targets)
+                    executed_filters = dj_filters
             else:
                 pt_proc = subprocess.run(
                     [sys.executable, "-B", "-m", "pytest", "-o", f"cache_dir={pt_cache}", *valid_targets, *pt_k_args, "--maxfail=18", "-q"],
-                    cwd=repo_root,
+                    cwd=resolved_root,
                     env=pt_env,
                     capture_output=True,
                     text=True,
+                    encoding="utf-8",
+                    errors="replace",
                     timeout=pt_timeout,
                 )
                 if pt_proc.returncode == 5 and pt_k_args:
                     pt_k_args = []
+                    executed_filters = []
                     pt_proc = subprocess.run(
                         [sys.executable, "-B", "-m", "pytest", "-o", f"cache_dir={pt_cache}", *valid_targets, "--maxfail=18", "-q"],
-                        cwd=repo_root,
+                        cwd=resolved_root,
                         env=pt_env,
                         capture_output=True,
                         text=True,
+                        encoding="utf-8",
+                        errors="replace",
                         timeout=pt_timeout,
                     )
-            combined_str = pt_proc.stdout + "\n" + pt_proc.stderr
+                combined_str = pt_proc.stdout + "\n" + pt_proc.stderr
             if pt_proc.returncode != 0 and "No module named pytest" in combined_str.replace("'", "").replace('"', ""):
                 if has_django_runtests:
+                    used_django_runner = True
                     fb_dj = django_labels or [
                         Path(t.split("::", 1)[0]).parent.name
                         for t in valid_targets
                         if "/" in t.split("::", 1)[0]
                     ]
                     pt_proc = subprocess.run(
-                        [sys.executable, "-B", "tests/runtests.py", "--parallel=1", "-v", "0", *(fb_dj or [])],
-                        cwd=repo_root,
+                        [sys.executable, "-B", "tests/runtests.py", "--parallel=1", "-v", "0", *(fb_dj or []), *pt_k_args],
+                        cwd=resolved_root,
                         env=pt_env,
                         capture_output=True,
                         text=True,
+                        encoding="utf-8",
+                        errors="replace",
                         timeout=pt_timeout,
                     )
+                    executed_targets = list(valid_targets)
+                    executed_filters = list(pt_k_args)
                 else:
+                    used_unittest_fallback = True
                     ut_targets = [t.split("::", 1)[0] for t in valid_targets if not t.startswith("-")]
                     pt_proc = subprocess.run(
                         [sys.executable, "-B", "-m", "unittest", *(ut_targets or ["discover", "-s", "tests"])],
-                        cwd=repo_root,
+                        cwd=resolved_root,
                         env=pt_env,
                         capture_output=True,
                         text=True,
+                        encoding="utf-8",
+                        errors="replace",
                         timeout=pt_timeout,
                     )
+                    executed_targets = list(ut_targets)
+                    executed_filters = []
                 combined_str = pt_proc.stdout + "\n" + pt_proc.stderr
             if clean_scratch:
-                sweep_scratch_files(repo_root)
+                sweep_scratch_files(resolved_root)
             combined_out = combined_str.strip().splitlines()
-            missing_mods = re.findall(r"No module named ['\"]?([A-Za-z0-9_]+)", combined_str)
-            rec_fixture_err = (
-                pt_proc.returncode != 0
-                and "recursive dependency involving fixture '" in combined_str
-                and "conftest.py" in combined_str
-                and "FAILED " not in combined_str
-            )
-            env_plugin_err = rec_fixture_err or (
-                pt_proc.returncode != 0
-                and bool(missing_mods)
-                and all(
-                    not (repo_root / m_nm).exists()
-                    and not (repo_root / f"{m_nm}.py").exists()
-                    and f"import {m_nm}" not in added_diff_lines
-                    and f"from {m_nm}" not in added_diff_lines
-                    for m_nm in missing_mods
-                )
-            )
+            unittest_ran_zero = used_unittest_fallback and bool(re.search(r"\bRan 0 tests\b", combined_str))
+            env_plugin_err = _is_env_plugin_error(resolved_root, pt_proc.returncode, combined_str, added_diff_lines)
             # BUG-SW-133 + BUG-SW-160a + BUG-SW-163: If a missing optional test plugin (`dirty_equals`, `inline_snapshot`, `pytest-httpbin` recursive fixture) aborted setup/collection, iteratively strip offending files up to 3 rounds so clean remaining/coupled tests actually execute!
             seen_coll_bad: set[str] = set()
             strip_round = 0
@@ -2118,84 +2986,81 @@ def run_compound_audit(
                     vt
                     for vt in valid_targets
                     if vt.split("::", 1)[0] not in seen_coll_bad
-                    and not _test_file_has_missing_external_deps(repo_root, vt.split("::", 1)[0])
+                    and not _test_file_has_missing_external_deps(resolved_root, vt.split("::", 1)[0])
                 ]
                 if not fallback_targets and modified_py:
-                    for c_tf in _discover_coupled_regression_tests(repo_root, modified_py, raw_full_diff, max_files=5):
+                    for c_tf in _discover_coupled_regression_tests(resolved_root, modified_py, raw_full_diff, max_files=5):
                         if c_tf not in seen_coll_bad and c_tf not in fallback_targets:
                             fallback_targets.append(c_tf)
                 if not fallback_targets or fallback_targets == valid_targets:
                     break
                 valid_targets = fallback_targets
+                executed_targets = list(valid_targets)
+                executed_filters = []
                 explicit_pytest = False
                 pt_proc = subprocess.run(
                     [sys.executable, "-B", "-m", "pytest", "-o", f"cache_dir={pt_cache}", *valid_targets, "--maxfail=18", "-q"],
-                    cwd=repo_root,
+                    cwd=resolved_root,
                     env=pt_env,
                     capture_output=True,
                     text=True,
+                    encoding="utf-8",
+                    errors="replace",
                     timeout=pt_timeout,
                 )
                 if clean_scratch:
-                    sweep_scratch_files(repo_root)
+                    sweep_scratch_files(resolved_root)
                 combined_str = pt_proc.stdout + "\n" + pt_proc.stderr
                 combined_out = combined_str.strip().splitlines()
-                missing_mods = re.findall(r"No module named ['\"]?([A-Za-z0-9_]+)", combined_str)
-                rec_fixture_err = (
-                    pt_proc.returncode != 0
-                    and "recursive dependency involving fixture '" in combined_str
-                    and "conftest.py" in combined_str
-                    and "FAILED " not in combined_str
-                )
-                env_plugin_err = rec_fixture_err or (
-                    pt_proc.returncode != 0
-                    and bool(missing_mods)
-                    and all(
-                        not (repo_root / m_nm).exists()
-                        and not (repo_root / f"{m_nm}.py").exists()
-                        and f"import {m_nm}" not in added_diff_lines
-                        and f"from {m_nm}" not in added_diff_lines
-                        for m_nm in missing_mods
-                    )
-                )
+                env_plugin_err = _is_env_plugin_error(resolved_root, pt_proc.returncode, combined_str, added_diff_lines)
             unrelated_preexisting_err = False
             zero_regressions_vs_baseline = False
             fail_nodes: list[str] = []
             new_regression_nodes: list[str] = []
+            baseline_is_complete = bool(modified_py or kept_new_source_files) and not deleted_tracked_files and not modified_non_py_tracked
             if pt_proc.returncode != 0 and not env_plugin_err:
                 for n_cand in re.findall(r"^(?:FAILED|ERROR)\s+([^\s]+)", combined_str, flags=re.MULTILINE):
                     f_part = n_cand.split("::", 1)[0]
-                    if (repo_root / f_part).is_file() and n_cand not in fail_nodes:
+                    f_abs_n, _ = _resolve_contained_pytest_path(resolved_root, f_part)
+                    if f_abs_n is not None and f_abs_n.is_file() and n_cand not in fail_nodes:
                         fail_nodes.append(n_cand)
                 if not fail_nodes:
                     for f_cand in re.findall(r"(?:FAILED|ERROR)\s+([^\s:]+\.py)", combined_str):
-                        if (repo_root / f_cand).is_file() and f_cand not in fail_nodes:
+                        f_abs_n, _ = _resolve_contained_pytest_path(resolved_root, f_cand)
+                        if f_abs_n is not None and f_abs_n.is_file() and f_cand not in fail_nodes:
                             fail_nodes.append(f_cand)
-                probe_list = fail_nodes[:12] if fail_nodes else valid_targets[:4]
+                probe_list = list(fail_nodes) if fail_nodes else list(valid_targets)
+                hit_maxfail_cap = bool(re.search(r"stopping after \d+ failures", combined_str)) or len(fail_nodes) >= 18
                 is_docs_tutorial = any(m.startswith("docs_src/") for m in modified_py) and any(
                     ftf.split("::", 1)[0] in high_conf_auto_targets for ftf in probe_list
                 )
-                if not is_docs_tutorial:
+                if not is_docs_tutorial and baseline_is_complete:
                     if fail_nodes:
-                        new_regression_nodes = _find_baseline_regression_nodes(
-                            repo_root,
-                            base_ref,
-                            modified_py,
-                            kept_new_source_files,
-                            probe_list,
-                            pt_env,
-                            pt_cache,
-                            clean_scratch=clean_scratch,
-                        )
+                        for b_off in range(0, len(fail_nodes), 12):
+                            chunk_regs = _find_baseline_regression_nodes(
+                                resolved_root,
+                                base_ref,
+                                modified_py,
+                                kept_new_source_files,
+                                fail_nodes[b_off : b_off + 12],
+                                pt_env,
+                                pt_cache,
+                                clean_scratch=clean_scratch,
+                            )
+                            for nr in chunk_regs:
+                                if nr not in new_regression_nodes:
+                                    new_regression_nodes.append(nr)
                         any_regression_vs_head = bool(new_regression_nodes)
                         if new_regression_nodes and len(fail_nodes) > len(new_regression_nodes):
                             with contextlib.suppress(subprocess.TimeoutExpired, OSError):
                                 reg_proc = subprocess.run(
                                     [sys.executable, "-B", "-m", "pytest", "-o", f"cache_dir={pt_cache}", *new_regression_nodes[:3], "--tb=short", "-q"],
-                                    cwd=repo_root,
+                                    cwd=resolved_root,
                                     env=pt_env,
                                     capture_output=True,
                                     text=True,
+                                    encoding="utf-8",
+                                    errors="replace",
                                     timeout=8,
                                 )
                                 reg_lines = (reg_proc.stdout + "\n" + reg_proc.stderr).strip().splitlines()
@@ -2204,7 +3069,7 @@ def run_compound_audit(
                     else:
                         any_regression_vs_head = any(
                             _did_pytest_pass_at_baseline(
-                                repo_root,
+                                resolved_root,
                                 base_ref,
                                 modified_py,
                                 kept_new_source_files,
@@ -2213,9 +3078,9 @@ def run_compound_audit(
                                 pt_cache,
                                 clean_scratch=clean_scratch,
                             )
-                            for ftf in probe_list[:3]
+                            for ftf in probe_list
                         )
-                    zero_regressions_vs_baseline = not any_regression_vs_head
+                    zero_regressions_vs_baseline = (not any_regression_vs_head) and (not hit_maxfail_cap)
                     if zero_regressions_vs_baseline:
                         prev_nonreg = conn.execute("SELECT value FROM meta WHERE key='baseline_nonreg_seen'").fetchone()
                         seen_same_diff_nonreg = bool(cur_diff_hash and prev_nonreg and prev_nonreg[0] == cur_diff_hash)
@@ -2236,14 +3101,20 @@ def run_compound_audit(
                             unrelated_preexisting_err = True
                         elif missing_test_data_fixture or missing_async_plugin or seen_same_diff_nonreg:
                             unrelated_preexisting_err = True
-            pt_passed = pt_proc.returncode == 0 or env_plugin_err or unrelated_preexisting_err
+            pt_passed = (pt_proc.returncode == 0 and not unittest_ran_zero) or env_plugin_err or unrelated_preexisting_err
             pytest_report = {
-                "targets": [*valid_targets, *pt_k_args],
+                "targets": [*executed_targets, *executed_filters],
                 "exit_code": pt_proc.returncode,
                 "passed": pt_passed,
                 **({"NEW_REGRESSION_TESTS_CAUSED_BY_YOUR_EDIT": new_regression_nodes[:6]} if new_regression_nodes else {}),
                 "tail": ("\n".join(combined_out[-24:]))[:2200],
             }
+            if used_django_runner:
+                pytest_report["executed_targets"] = executed_targets
+                pytest_report["executed_filters"] = executed_filters
+            if unittest_ran_zero:
+                pytest_report["ran_zero_tests"] = True
+                pytest_report["incomplete"] = True
             if fail_nodes:
                 pytest_report["failing_nodes"] = fail_nodes[:5]
             if zero_regressions_vs_baseline and not pt_passed:
@@ -2255,32 +3126,47 @@ def run_compound_audit(
             if pt_passed and cur_diff_hash:
                 conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('post_edit_verified', ?)", (cur_diff_hash,))
                 already_verified = True
-        except subprocess.TimeoutExpired:
-            if explicit_pytest:
-                pytest_report = {"targets": valid_targets, "exit_code": -1, "passed": False, "tail": f"pytest timed out after {pt_timeout}s"}
             else:
-                pytest_report = {"targets": valid_targets, "exit_code": 0, "passed": True, "skipped_slow_auto_suite": True}
+                conn.execute("DELETE FROM meta WHERE key='post_edit_verified'")
+                already_verified = False
+            _safe_commit(conn)
+        except subprocess.TimeoutExpired:
+            if clean_scratch:
+                sweep_scratch_files(resolved_root)
+            conn.execute("DELETE FROM meta WHERE key='post_edit_verified'")
+            _safe_commit(conn)
+            already_verified = False
+            pytest_report = {
+                "targets": [*valid_targets, *pt_k_args],
+                "exit_code": -1,
+                "passed": False,
+                "timed_out": True,
+                "incomplete": True,
+                "tail": f"pytest timed out after {pt_timeout}s",
+            }
+            if not explicit_pytest:
+                pytest_report["skipped_slow_auto_suite"] = True
 
     docs_src_include_hints: list[str] = []
     if not modified_py and not kept_new_source_files and modified_docs_md:
         for md_rel in modified_docs_md[:3]:
             try:
-                md_txt = (repo_root / md_rel).read_text(encoding="utf-8", errors="replace")
+                md_txt = (resolved_root / md_rel).read_text(encoding="utf-8", errors="replace")
             except OSError:
                 continue
             for inc_m in re.findall(r"(docs_src/[A-Za-z0-9_./-]+\.py)", md_txt):
-                if (repo_root / inc_m).is_file() and inc_m not in docs_src_include_hints:
+                if (resolved_root / inc_m).is_file() and inc_m not in docs_src_include_hints:
                     docs_src_include_hints.append(inc_m)
                     if len(docs_src_include_hints) >= 6:
                         break
         # BUG-SW-151 + BUG-SW-207: 1-shot MarkdownOnlyEditWarning with `docs_src/` literal grep hints (`fastapi_14492`)
-        if not docs_src_include_hints and (repo_root / "docs_src").is_dir():
+        if not docs_src_include_hints and (resolved_root / "docs_src").is_dir():
             sg_row = conn.execute("SELECT value FROM meta WHERE key='saved_goal_query'").fetchone()
             sg_q = (sg_row[0] if sg_row and sg_row[0] else "").strip()
             if sg_q:
                 sg_toks = [t for t in re.findall(r"[A-Za-z0-9_.-]{3,}", sg_q) if t.lower() not in {"fastapi", "readme", "docs", "license"}][:3]
                 if sg_toks:
-                    for h_ds in fast_literal_grep(repo_root, ["|".join(sg_toks)], path_prefix="docs_src", limit=4):
+                    for h_ds in fast_literal_grep(resolved_root, ["|".join(sg_toks)], path_prefix="docs_src", limit=4):
                         ds_fp = h_ds.split(":", 1)[0].strip()
                         if ds_fp and ds_fp not in docs_src_include_hints:
                             docs_src_include_hints.append(ds_fp)
@@ -2288,7 +3174,7 @@ def run_compound_audit(
             ack_md_row = conn.execute("SELECT value FROM meta WHERE key='ack_md_only_hash'").fetchone()
             if not ack_md_row or ack_md_row[0] != cur_diff_hash:
                 conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('ack_md_only_hash', ?)", (cur_diff_hash,))
-                conn.commit()
+                _safe_commit(conn)
                 inc_sfx = (
                     f" — patch the executable tutorial file(s) {docs_src_include_hints}!"
                     if docs_src_include_hints
@@ -2304,19 +3190,13 @@ def run_compound_audit(
         noop_msgs: dict[str, str] = {}
         all_noop = True
         for m_rel in modified_py:
+            b_proc = _git_run(["show", f"{base_ref}:{m_rel}"], cwd=resolved_root, text=True, timeout=5.0)
+            if b_proc.returncode != 0:
+                all_noop = False
+                break
             try:
-                b_proc = subprocess.run(
-                    ["git", "show", f"{base_ref}:{m_rel}"],
-                    cwd=repo_root,
-                    capture_output=True,
-                    text=True,
-                    timeout=5,
-                )
-                if b_proc.returncode != 0:
-                    all_noop = False
-                    break
-                cur_py_txt = (repo_root / m_rel).read_text(encoding="utf-8", errors="replace")
-            except (subprocess.TimeoutExpired, OSError):
+                cur_py_txt = (resolved_root / m_rel).read_text(encoding="utf-8", errors="replace")
+            except OSError:
                 all_noop = False
                 break
             w_msg = _classify_runtime_noop_py_edit(b_proc.stdout, cur_py_txt, m_rel)
@@ -2328,7 +3208,7 @@ def run_compound_audit(
             ack_noop_row = conn.execute("SELECT value FROM meta WHERE key='ack_noop_py_hash'").fetchone()
             if not ack_noop_row or ack_noop_row[0] != cur_diff_hash:
                 conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('ack_noop_py_hash', ?)", (cur_diff_hash,))
-                conn.commit()
+                _safe_commit(conn)
                 first_m = modified_py[0]
                 undefined_warnings.setdefault(first_m, []).append(noop_msgs[first_m])
 
@@ -2340,7 +3220,7 @@ def run_compound_audit(
         ack_fver_row = conn.execute("SELECT value FROM meta WHERE key='ack_failed_ver_hash'").fetchone()
         if not ack_fver_row or ack_fver_row[0] != cur_diff_hash:
             conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('ack_failed_ver_hash', ?)", (cur_diff_hash,))
-            conn.commit()
+            _safe_commit(conn)
             fver_tail_row = conn.execute("SELECT value FROM meta WHERE key='failed_verify_tail'").fetchone()
             fver_tail = (fver_tail_row[0] if fver_tail_row else "")[:260]
             target_key = (modified_py or kept_new_source_files or ["workspace"])[0]
@@ -2348,7 +3228,7 @@ def run_compound_audit(
                 f"FailedReproducerWarning: Your most recent ['verify'] reproducer exited non-zero on this exact diff ({fver_tail}) — fix your source patch before submitting!"
             )
 
-    ok = has_changes and not protected_modified and not compile_errors and not undefined_warnings and pytest_ok
+    ok = has_changes and not git_errors and not protected_modified and not compile_errors and not undefined_warnings and pytest_ok
     repro_gate_msg = ""
     if (
         ok
@@ -2363,7 +3243,7 @@ def run_compound_audit(
         ack_repro_row = conn.execute("SELECT value FROM meta WHERE key='ack_repro_gate_hash'").fetchone()
         if not ack_repro_row or ack_repro_row[0] != cur_diff_hash:
             conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('ack_repro_gate_hash', ?)", (cur_diff_hash,))
-            conn.commit()
+            _safe_commit(conn)
             ok = False
             repro_gate_msg = (
                 "REPRO_VERIFICATION_REQUIRED: Zero unit tests ran on this diff! "
@@ -2379,77 +3259,84 @@ def run_compound_audit(
         if cur_diff_hash:
             conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('last_ready_diff_hash', ?)", (cur_diff_hash,))
         conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('broken_diff_streak', '0')")
-    elif cur_diff_hash:
-        prev_brk_h = conn.execute("SELECT value FROM meta WHERE key='last_broken_diff_hash'").fetchone()
-        prev_brk_s = conn.execute("SELECT value FROM meta WHERE key='broken_diff_streak'").fetchone()
-        brk_streak = (
-            (int(prev_brk_s[0]) + 1)
-            if (prev_brk_h and prev_brk_h[0] == cur_diff_hash and prev_brk_s and str(prev_brk_s[0]).isdigit())
-            else 1
-        )
-        conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('last_broken_diff_hash', ?)", (cur_diff_hash,))
-        conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('broken_diff_streak', ?)", (str(brk_streak),))
-        if brk_streak >= 2:
-            brk_hint = ""
-            pt_tail_s = str((pytest_report or {}).get("tail") or "")
-            for pt_ln in pt_tail_s.splitlines():
-                s_ln = pt_ln.strip()
-                if s_ln.startswith(("E   ", "FAILED ", "AssertionError", "TypeError", "ValueError", "KeyError", "AttributeError")):
-                    brk_hint = s_ln[:200]
-                    break
-            if not brk_hint and compile_errors:
-                brk_hint = next(iter(compile_errors.values()))[:200]
-            elif not brk_hint and undefined_warnings:
-                first_w_list = next(iter(undefined_warnings.values()))
-                if first_w_list:
-                    brk_hint = str(first_w_list[0])[:200]
-            broken_diff_loop_msg = (
-                f"UNCHANGED FAILING DIFF (audit x{brk_streak} with 0 new edits): git diff is IDENTICAL to your previous failing audit!"
-                f"{f' Key failure: {brk_hint}' if brk_hint else ''} "
-                "STOP re-running ['audit'] without editing first — if your edited function is not reached by the failing test, inspect other symbols/files in located_targets or source_matches and patch the real call site!"
+    else:
+        conn.execute("DELETE FROM meta WHERE key='post_edit_verified'")
+        if cur_diff_hash:
+            prev_brk_h = conn.execute("SELECT value FROM meta WHERE key='last_broken_diff_hash'").fetchone()
+            prev_brk_s = conn.execute("SELECT value FROM meta WHERE key='broken_diff_streak'").fetchone()
+            brk_streak = (
+                (int(prev_brk_s[0]) + 1)
+                if (prev_brk_h and prev_brk_h[0] == cur_diff_hash and prev_brk_s and str(prev_brk_s[0]).isdigit())
+                else 1
             )
-            # BUG-SW-182b: On 2nd+ identical audit with persistent SyntaxError/IndentationError/AccidentalDeletionError on disk
-            # (from an earlier malformed `edit_file` hunk blocking `replace_span`), auto-restore `last_good_py` or clean baseline!
-            auto_restored_notes: list[str] = []
-            for c_rel, c_err_s in list(compile_errors.items()):
-                if c_rel in new_src_set or not any(
-                    ek in c_err_s for ek in ("SyntaxError", "IndentationError", "TabError", "AccidentalDeletionError")
-                ):
-                    continue
-                prev_good_r = conn.execute("SELECT value FROM meta WHERE key=?", (f"last_good_py:{c_rel}",)).fetchone()
-                if prev_good_r and prev_good_r[0]:
-                    (repo_root / c_rel).write_text(prev_good_r[0], encoding="utf-8")
-                    auto_restored_notes.append(f"{c_rel} (restored to last compiling edit)")
-                else:
-                    b_sh_ar = subprocess.run(["git", "show", f"{base_ref}:{c_rel}"], cwd=repo_root, capture_output=True)
-                    if b_sh_ar.returncode == 0:
-                        (repo_root / c_rel).write_bytes(b_sh_ar.stdout)
-                        auto_restored_notes.append(f"{c_rel} (restored to clean baseline)")
-            if auto_restored_notes:
-                broken_diff_loop_msg += (
-                    f" AUTO-RECOVERY: Restored {auto_restored_notes} so disk is syntactically clean again — "
-                    "now apply your clean surgical change via ['replace_span', '<filepath>:<body_start>-<body_end>', '<new_code>']!"
+            conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('last_broken_diff_hash', ?)", (cur_diff_hash,))
+            conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('broken_diff_streak', ?)", (str(brk_streak),))
+            _safe_commit(conn)
+            if brk_streak >= 2:
+                brk_hint = ""
+                pt_tail_s = str((pytest_report or {}).get("tail") or "")
+                for pt_ln in pt_tail_s.splitlines():
+                    s_ln = pt_ln.strip()
+                    if s_ln.startswith(("E   ", "FAILED ", "AssertionError", "TypeError", "ValueError", "KeyError", "AttributeError")):
+                        brk_hint = s_ln[:200]
+                        break
+                if not brk_hint and compile_errors:
+                    brk_hint = next(iter(compile_errors.values()))[:200]
+                elif not brk_hint and undefined_warnings:
+                    first_w_list = next(iter(undefined_warnings.values()))
+                    if first_w_list:
+                        brk_hint = str(first_w_list[0])[:200]
+                broken_diff_loop_msg = (
+                    f"UNCHANGED FAILING DIFF (audit x{brk_streak} with 0 new edits): git diff is IDENTICAL to your previous failing audit!"
+                    f"{f' Key failure: {brk_hint}' if brk_hint else ''} "
+                    "STOP re-running ['audit'] without editing first — if your edited function is not reached by the failing test, inspect other symbols/files in located_targets or source_matches and patch the real call site!"
                 )
-                for c_rel_cln in list(compile_errors):
-                    conn.execute("DELETE FROM meta WHERE key=?", (f"syn_streak:{c_rel_cln}",))
-        elif compile_errors:
-            # BUG-SW-210: 2nd consecutive SyntaxError on the same file EVEN when diff hash changed (`rich_3006` `write_file` <-> `replace_span` loop)
-            for c_rel, c_err_s in list(compile_errors.items()):
-                if c_rel in new_src_set or not any(
-                    ek in c_err_s for ek in ("SyntaxError", "IndentationError", "TabError")
-                ):
-                    continue
-                st_r2 = conn.execute("SELECT value FROM meta WHERE key=?", (f"syn_streak:{c_rel}",)).fetchone()
-                if st_r2 and str(st_r2[0]).isdigit() and int(st_r2[0]) >= 2:
-                    prev_good_r2 = conn.execute("SELECT value FROM meta WHERE key=?", (f"last_good_py:{c_rel}",)).fetchone()
-                    if prev_good_r2 and prev_good_r2[0]:
-                        (repo_root / c_rel).write_text(prev_good_r2[0], encoding="utf-8")
-                        compile_errors[c_rel] += f" (AUTO-RECOVERY: 2nd consecutive SyntaxError on {c_rel} — restored last compiling edit on disk; apply surgical ['replace_span', '{c_rel}:<body_s>-<body_e>', '<new_code>']!)"
-                        conn.execute("DELETE FROM meta WHERE key=?", (f"syn_streak:{c_rel}",))
-                    else:
-                        b_sh_ar2 = subprocess.run(["git", "show", f"{base_ref}:{c_rel}"], cwd=repo_root, capture_output=True)
-                        if b_sh_ar2.returncode == 0:
-                            (repo_root / c_rel).write_bytes(b_sh_ar2.stdout)
+                # BUG-SW-182b: On 2nd+ identical audit with persistent SyntaxError/IndentationError/AccidentalDeletionError on disk
+                # (from an earlier malformed `edit_file` hunk blocking `replace_span`), auto-restore `last_good_py` or clean baseline!
+                auto_restored_notes: list[str] = []
+                for c_rel, c_err_s in list(compile_errors.items()):
+                    if c_rel in new_src_set or not any(
+                        ek in c_err_s for ek in ("SyntaxError", "IndentationError", "TabError", "AccidentalDeletionError")
+                    ):
+                        continue
+                    b_sh_ar = _git_run(["show", f"{base_ref}:{c_rel}"], cwd=resolved_root, text=False)
+                    base_sha_ar = _blob_sha256(b_sh_ar.stdout) if b_sh_ar.returncode == 0 else ""
+                    prev_good_r = conn.execute("SELECT value FROM meta WHERE key=?", (f"last_good_py:{c_rel}",)).fetchone()
+                    dec_good_ar = _decode_last_good_py(prev_good_r[0] if prev_good_r else None, base_sha_ar)
+                    if dec_good_ar is not None:
+                        good_s, good_e = dec_good_ar
+                        _write_workspace_text(resolved_root / c_rel, good_s, good_e, _detect_newline(good_s))
+                        auto_restored_notes.append(f"{c_rel} (restored to last compiling edit)")
+                    elif b_sh_ar.returncode == 0:
+                        (resolved_root / c_rel).write_bytes(b_sh_ar.stdout)
+                        auto_restored_notes.append(f"{c_rel} (restored to clean baseline)")
+                if auto_restored_notes:
+                    broken_diff_loop_msg += (
+                        f" AUTO-RECOVERY: Restored {auto_restored_notes} so disk is syntactically clean again — "
+                        "now apply your clean surgical change via ['replace_span', '<filepath>:<body_start>-<body_end>', '<new_code>']!"
+                    )
+                    for c_rel_cln in list(compile_errors):
+                        conn.execute("DELETE FROM meta WHERE key=?", (f"syn_streak:{c_rel_cln}",))
+            elif compile_errors:
+                # BUG-SW-210: 2nd consecutive SyntaxError on the same file EVEN when diff hash changed (`rich_3006` `write_file` <-> `replace_span` loop)
+                for c_rel, c_err_s in list(compile_errors.items()):
+                    if c_rel in new_src_set or not any(
+                        ek in c_err_s for ek in ("SyntaxError", "IndentationError", "TabError")
+                    ):
+                        continue
+                    st_r2 = conn.execute("SELECT value FROM meta WHERE key=?", (f"syn_streak:{c_rel}",)).fetchone()
+                    if st_r2 and str(st_r2[0]).isdigit() and int(st_r2[0]) >= 2:
+                        b_sh_ar2 = _git_run(["show", f"{base_ref}:{c_rel}"], cwd=resolved_root, text=False)
+                        base_sha_ar2 = _blob_sha256(b_sh_ar2.stdout) if b_sh_ar2.returncode == 0 else ""
+                        prev_good_r2 = conn.execute("SELECT value FROM meta WHERE key=?", (f"last_good_py:{c_rel}",)).fetchone()
+                        dec_good_ar2 = _decode_last_good_py(prev_good_r2[0] if prev_good_r2 else None, base_sha_ar2)
+                        if dec_good_ar2 is not None:
+                            good_s2, good_e2 = dec_good_ar2
+                            _write_workspace_text(resolved_root / c_rel, good_s2, good_e2, _detect_newline(good_s2))
+                            compile_errors[c_rel] += f" (AUTO-RECOVERY: 2nd consecutive SyntaxError on {c_rel} — restored last compiling edit on disk; apply surgical ['replace_span', '{c_rel}:<body_s>-<body_e>', '<new_code>']!)"
+                            conn.execute("DELETE FROM meta WHERE key=?", (f"syn_streak:{c_rel}",))
+                        elif b_sh_ar2.returncode == 0:
+                            (resolved_root / c_rel).write_bytes(b_sh_ar2.stdout)
                             compile_errors[c_rel] += f" (AUTO-RECOVERY: 2nd consecutive SyntaxError on {c_rel} — restored clean baseline on disk; apply surgical ['replace_span', '{c_rel}:<body_s>-<body_e>', '<new_code>']!)"
                             conn.execute("DELETE FROM meta WHERE key=?", (f"syn_streak:{c_rel}",))
 
@@ -2457,7 +3344,7 @@ def run_compound_audit(
         "INSERT INTO attempts(target, outcome, note, created_at) VALUES (?, ?, ?, ?)",
         (",".join(modified_py or kept_new_source_files) or "none", outcome, (note or diff_stat)[:160], time.time()),
     )
-    conn.commit()
+    _safe_commit(conn)
 
     prior = [
         {"target": r[0], "outcome": r[1], "note": r[2]}
@@ -2477,6 +3364,8 @@ def run_compound_audit(
             else {}
         ),
         **({"IDENTICAL_BROKEN_DIFF_LOOP_WARNING": broken_diff_loop_msg} if broken_diff_loop_msg else {}),
+        **({"git_errors": git_errors} if git_errors else {}),
+        **({"ast_diagnostics": ast_diagnostics} if ast_diagnostics else {}),
         "syntax_errors": compile_errors,
         **({"repro_verification_gate": repro_gate_msg} if repro_gate_msg else {}),
         **({"syntax_error_context": syntax_error_context} if syntax_error_context else {}),
@@ -2503,26 +3392,28 @@ def run_compound_audit(
     if ignored_missing_targets:
         inspected_diags: dict[str, list[str]] = {}
         for ign_t in ignored_missing_targets[:4]:
-            clean_ign = ign_t.split("::", 1)[0].strip().lstrip("/")
+            clean_ign = ign_t.split("::", 1)[0].strip()
             if not clean_ign.endswith(".py"):
                 continue
+            ign_abs, ign_norm = _resolve_contained_pytest_path(resolved_root, clean_ign)
+            if ign_abs is None:
+                continue
             try:
-                ign_abs = (repo_root / clean_ign).resolve()
-                if not ign_abs.is_relative_to(repo_root.resolve()) or not ign_abs.is_file() or ign_abs.stat().st_size > 1_200_000:
+                if not ign_abs.is_file() or ign_abs.stat().st_size > 1_200_000:
                     continue
                 ign_src = ign_abs.read_text(encoding="utf-8", errors="replace")
             except OSError:
                 continue
-            ign_undef = _unresolved_globals_with_scope_lines(ign_src, clean_ign)
+            ign_undef = _unresolved_globals_with_scope_lines(ign_src, ign_norm)
             if 1 <= len(ign_undef) <= 6:
-                inspected_diags[clean_ign] = [
-                    f"Line {lno} (in {sc}): undefined symbol '{nm}'{_resolve_undefined_import_hint(repo_root, nm)}"
+                inspected_diags[ign_norm] = [
+                    f"Line {lno} (in {sc}): undefined symbol '{nm}'{_resolve_undefined_import_hint(resolved_root, nm)}"
                     for nm, (sc, lno) in sorted(ign_undef.items(), key=lambda kv: kv[1][1])[:4]
                 ]
         if inspected_diags:
             res_obj["inspected_source_file_warnings"] = inspected_diags
     if auto_reverted_tests:
-        src_hints = _map_test_paths_to_source_hints(repo_root, auto_reverted_tests)
+        src_hints = _map_test_paths_to_source_hints(resolved_root, auto_reverted_tests)
         hint_str = f" Edit these actual source/tutorial files instead: {src_hints}" if src_hints else " Edit the actual package/docs_src source file instead!"
         res_obj["REVERTED_FORBIDDEN_EDIT_ERROR"] = (
             f"FORBIDDEN EDIT REVERTED: {auto_reverted_tests} cannot be modified (grader resets tests/LICENSE)!{hint_str}"
@@ -2539,7 +3430,7 @@ def run_compound_audit(
             res_obj["located_targets"] = json.loads(loc_row[0])
         except Exception:
             pass
-    if elapsed_audit_s >= 140.0 and has_changes and not compile_errors and not undefined_warnings and not protected_modified and pytest_ok:
+    if elapsed_audit_s >= 140.0 and has_changes and not git_errors and not compile_errors and not undefined_warnings and not protected_modified and pytest_ok:
         res_obj["URGENT_TIME_FUSE_SUBMIT_NOW"] = (
             f"CRITICAL TIME FUSE ({elapsed_audit_s:.0f}s elapsed): Stop reading/editing immediately — your diff compiles cleanly; call submit_patch NOW before session timeout!"
         )
@@ -2583,7 +3474,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--target_id", "--target-id", dest="target_id", type=int, default=0)
     parser.add_argument("--limit_tokens", "--limit-tokens", dest="limit_tokens", type=int, default=220)
     parser.add_argument("-k", dest="pytest_k", default="")
-    args, _ = parser.parse_known_args(clean_argv)
+    parser.add_argument("--keep-scratch", "--keep_scratch", dest="keep_scratch", action="store_true", default=False)
+    parser.add_argument("--impl", dest="impl_mode", action="store_true", default=False)
+    parser.add_argument("--ack-snapshot", "--ack_snapshot", "--ack-outdated-tests", dest="ack_snapshot", action="store_true", default=False)
+    args, unknown_argv = parser.parse_known_args(clean_argv)
+    all_pos = [*args.pos, *[u for u in unknown_argv if not u.startswith("-")]]
 
     action_aliases = {
         "find": "search",
@@ -2611,31 +3506,31 @@ def main(argv: list[str] | None = None) -> int:
     if args.action:
         action = args.action.strip("[] ,")
         extra_pos = (
-            list(args.pos)
+            list(all_pos)
             if action in _raw_preserve_actions
-            else [p.strip("[] ,") if action != "spec_write" else p for p in args.pos if p.strip("[] ,")]
+            else [tok for p in all_pos for tok in _split_cli_items(p)]
         )
-    elif args.pos and args.pos[0].strip("[] ,") in known_actions:
-        action = args.pos[0].strip("[] ,")
+    elif all_pos and all_pos[0].strip("[] ,") in known_actions:
+        action = all_pos[0].strip("[] ,")
         extra_pos = (
-            args.pos[1:]
+            all_pos[1:]
             if action in _raw_preserve_actions
-            else [tok for p in args.pos[1:] for tok in ([p.strip()] if "," not in p else [x.strip("[] ") for x in p.split(",") if x.strip("[] ")])]
+            else [tok for p in all_pos[1:] for tok in _split_cli_items(p)]
         )
-    elif args.pos and re.split(r"[\s,]+", args.pos[0].strip("[] "), maxsplit=1)[0] in known_actions:
-        parts0 = re.split(r"[\s,]+", args.pos[0].strip("[] "), maxsplit=1)
+    elif all_pos and re.split(r"[\s,]+", all_pos[0].strip("[] "), maxsplit=1)[0] in known_actions:
+        parts0 = re.split(r"[\s,]+", all_pos[0].strip("[] "), maxsplit=1)
         first_w = parts0[0]
         rem_w = parts0[1] if len(parts0) > 1 else ""
         action = first_w
         if action in _raw_preserve_actions:
-            extra_pos = ([rem_w] if rem_w else []) + args.pos[1:]
+            extra_pos = ([rem_w] if rem_w else []) + all_pos[1:]
         else:
-            split_rem = [x.strip("[] ,") for x in re.split(r"[\s,]+", rem_w) if x.strip("[] ,")] if rem_w else []
-            split_tail = [x.strip("[] ,") for p in args.pos[1:] for x in (p.split(",") if "," in p else [p]) if x.strip("[] ,")]
+            split_rem = [tok for seg in rem_w.split() for tok in _split_cli_items(seg)] if rem_w else []
+            split_tail = [tok for p in all_pos[1:] for tok in _split_cli_items(p)]
             extra_pos = split_rem + split_tail
-    elif args.pos:
+    elif all_pos:
         action = "init"
-        extra_pos = [x.strip("[] ,") for p in args.pos for x in (p.split(",") if "," in p else [p]) if x.strip("[] ,")]
+        extra_pos = [tok for p in all_pos for tok in _split_cli_items(p)]
     else:
         action = "spec_read"
         extra_pos = []
@@ -2729,7 +3624,8 @@ def main(argv: list[str] | None = None) -> int:
             saved_goal = goal_r[0] if goal_r and goal_r[0] else ""
             exp_r = conn.execute("SELECT value FROM meta WHERE key='explore_calls'").fetchone()
             exp_n = int(exp_r[0]) if exp_r and str(exp_r[0]).isdigit() else 0
-            dirty_raw = subprocess.run(["git", "status", "--porcelain", "-uno"], cwd=repo_root, capture_output=True, text=True).stdout
+            dirty_res = _git_run(["status", "--porcelain", "-uno"], cwd=repo_root, text=True)
+            dirty_raw = dirty_res.stdout if dirty_res.returncode == 0 else ""
             dirty_files = [ln[3:].strip() for ln in dirty_raw.splitlines() if len(ln) > 3]
             restored_turn_wipes: list[str] = []
             if dirty_files and post_action != "audit":
@@ -2743,13 +3639,16 @@ def main(argv: list[str] | None = None) -> int:
                         and df_path.is_file()
                         and df_path.stat().st_size < 16000
                     ):
-                        b_sh = subprocess.run(["git", "show", f"{b_ref_turn}:{df_item}"], cwd=repo_root, capture_output=True)
+                        b_sh = _git_run(["show", f"{b_ref_turn}:{df_item}"], cwd=repo_root, text=False)
                         if b_sh.returncode == 0 and len(b_sh.stdout) >= 3500 and df_path.stat().st_size < len(b_sh.stdout) * 0.30:
+                            base_sha_turn = _blob_sha256(b_sh.stdout)
                             prev_good_turn = conn.execute("SELECT value FROM meta WHERE key=?", (f"last_good_py:{df_item}",)).fetchone()
-                            if prev_good_turn and prev_good_turn[0]:
-                                df_path.write_text(prev_good_turn[0], encoding="utf-8")
+                            dec_turn = _decode_last_good_py(prev_good_turn[0] if prev_good_turn else None, base_sha_turn)
+                            if dec_turn is not None:
+                                good_s_t, good_e_t = dec_turn
+                                _write_workspace_text(df_path, good_s_t, good_e_t, _detect_newline(good_s_t))
                                 restored_turn_wipes.append(df_item)
-                            elif subprocess.run(["git", "checkout", b_ref_turn, "--", df_item], cwd=repo_root, capture_output=True).returncode == 0:
+                            elif _git_run(["--literal-pathspecs", "checkout", b_ref_turn, "--", df_item], cwd=repo_root).returncode == 0:
                                 restored_turn_wipes.append(df_item)
                                 continue
                     kept_dirty.append(df_item)
@@ -2836,7 +3735,8 @@ def main(argv: list[str] | None = None) -> int:
             elapsed_s = round(max(0.0, time.time() - float(started_row[0])), 1) if started_row else 0.0
             banner: dict[str, object] = {"elapsed_seconds": elapsed_s}
             if elapsed_s >= 145.0:
-                dirty_st = subprocess.run(["git", "status", "--porcelain", "-uno"], cwd=repo_root, capture_output=True, text=True).stdout.strip()
+                dirty_res_wc = _git_run(["status", "--porcelain", "-uno"], cwd=repo_root, text=True)
+                dirty_st = dirty_res_wc.stdout.strip() if dirty_res_wc.returncode == 0 else ""
                 if dirty_st and elapsed_s >= 170.0:
                     banner = {
                         "WALL_CLOCK_EMERGENCY_SUBMIT": (
@@ -2881,8 +3781,10 @@ def main(argv: list[str] | None = None) -> int:
             return gate
 
         if action == "verify":
+            resolved_ver_root = repo_root.resolve()
             has_ticket = conn.execute("SELECT 1 FROM tickets WHERE status = 'ACTIVE' LIMIT 1").fetchone() is not None
-            cur_v_diff = subprocess.run(["git", "diff", _baseline_ref(repo_root)], cwd=repo_root, capture_output=True, text=True).stdout
+            cur_v_diff_res = _git_run(["diff", _baseline_ref(resolved_ver_root)], cwd=resolved_ver_root, text=True)
+            cur_v_diff = cur_v_diff_res.stdout if cur_v_diff_res.returncode == 0 else ""
             has_post_edit_diff = bool(cur_v_diff.strip())
             prev_ver = conn.execute("SELECT value FROM meta WHERE key='pre_verify_calls'").fetchone()
             ver_cnt = int(prev_ver[0]) if prev_ver else 0
@@ -2905,23 +3807,77 @@ def main(argv: list[str] | None = None) -> int:
                 return 0
             if not has_ticket and not has_post_edit_diff:
                 conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('pre_verify_calls', ?)", (str(ver_cnt + 1),))
-                conn.commit()
-            raw_ver_arg = (
-                " ".join(raw_non_sep[1:]).strip()
-                if len(raw_non_sep) >= 2 and raw_non_sep[0].strip("[] ,") == "verify"
-                else (" ".join(extra_pos).strip() if extra_pos else query.strip())
-            )
-            if len(raw_non_sep) == 2 and raw_non_sep[0].strip("[] ,") == "verify":
-                raw_ver_arg = raw_non_sep[1].strip()
-            target_or_code = raw_ver_arg
+                _safe_commit(conn)
+            raw_ver_tokens = _extract_raw_action_positionals(raw_non_sep, ("verify",))
+            if raw_ver_tokens is None:
+                raw_ver_tokens = list(extra_pos) if extra_pos else ([query] if query else [])
+            if args.pytest_k and "-k" not in raw_ver_tokens and not any(t.startswith("-k=") for t in raw_ver_tokens):
+                raw_ver_tokens = [*raw_ver_tokens, "-k", args.pytest_k]
+            cleaned_ver_tokens = [t.strip() for t in raw_ver_tokens if t.strip()]
+            if not cleaned_ver_tokens:
+                print(
+                    json.dumps(
+                        {
+                            **_wallclock_fuse_banner(),
+                            "ok": False,
+                            "exit_code": 2,
+                            "error": "Empty verify invocation: pass a pytest target (e.g. ['verify', 'tests/test_a.py']) or a non-empty Python snippet!",
+                        },
+                        indent=2,
+                    )
+                )
+                return 0
+            raw_ver_arg = " ".join(cleaned_ver_tokens) if len(cleaned_ver_tokens) > 1 else cleaned_ver_tokens[0]
+            first_non_flag = next((t for t in cleaned_ver_tokens if not t.startswith("-")), "")
             is_pytest_target = (
-                bool(target_or_code)
-                and "\n" not in target_or_code
-                and ";" not in target_or_code
-                and "import " not in target_or_code
-                and (target_or_code.endswith(".py") or "::" in target_or_code or target_or_code.startswith("tests/"))
+                bool(first_non_flag)
+                and all("\n" not in t and ";" not in t and "import " not in t for t in cleaned_ver_tokens)
+                and (
+                    first_non_flag.endswith(".py")
+                    or "::" in first_non_flag
+                    or first_non_flag.startswith(("tests/", "test/"))
+                )
             )
-            if not is_pytest_target and target_or_code:
+            target_or_code = raw_ver_arg
+            pt_ver_argv: list[str] = []
+            if is_pytest_target:
+                vi = 0
+                while vi < len(cleaned_ver_tokens):
+                    vt = cleaned_ver_tokens[vi]
+                    vi += 1
+                    if vt == "-k":
+                        if vi >= len(cleaned_ver_tokens) or not cleaned_ver_tokens[vi]:
+                            print(json.dumps({**_wallclock_fuse_banner(), "ok": False, "exit_code": 2, "error": "verify -k requires an expression"}, indent=2))
+                            return 0
+                        pt_ver_argv.extend(["-k", cleaned_ver_tokens[vi]])
+                        vi += 1
+                        continue
+                    if vt.startswith("-k="):
+                        pt_ver_argv.extend(["-k", vt[3:]])
+                        continue
+                    if vt in ("-q", "-v", "-vv", "-s", "-x") or vt.startswith(("--tb=", "--maxfail=")):
+                        pt_ver_argv.append(vt)
+                        continue
+                    if vt.startswith("-"):
+                        print(json.dumps({**_wallclock_fuse_banner(), "ok": False, "exit_code": 2, "error": f"Unsupported verify pytest flag: {vt}"}, indent=2))
+                        return 0
+                    rel_vt, sep_vt, node_vt = vt.partition("::")
+                    vt_abs, vt_norm = _resolve_contained_pytest_path(resolved_ver_root, rel_vt)
+                    if vt_abs is None:
+                        print(
+                            json.dumps(
+                                {
+                                    **_wallclock_fuse_banner(),
+                                    "ok": False,
+                                    "exit_code": 2,
+                                    "error": f"Pytest target escapes workspace: {vt}",
+                                },
+                                indent=2,
+                            )
+                        )
+                        return 0
+                    pt_ver_argv.append(f"{vt_norm}{sep_vt}{node_vt}")
+            else:
                 parsed_ver_code: str | None = None
                 last_ver_syn = ""
                 for cand_vc in _unescape_llm_code_candidates(target_or_code):
@@ -2960,29 +3916,40 @@ def main(argv: list[str] | None = None) -> int:
                     )
                     return 0
                 target_or_code = parsed_ver_code
-            cmd = [sys.executable, "-m", "pytest", target_or_code, "-q"] if is_pytest_target else [sys.executable, "-c", target_or_code]
+            cmd = [sys.executable, "-B", "-m", "pytest", *pt_ver_argv, "-q"] if is_pytest_target else [sys.executable, "-B", "-c", target_or_code]
             ver_env = os.environ.copy()
-            ver_py_paths = [str(repo_root)]
-            if (repo_root / "src").is_dir():
-                ver_py_paths.insert(0, str(repo_root / "src"))
-            if (repo_root / "lib").is_dir():
-                ver_py_paths.insert(0, str(repo_root / "lib"))
-            if (repo_root / "docs_src").is_dir():
-                ver_py_paths.append(str(repo_root / "docs_src"))
+            ver_py_paths = [str(resolved_ver_root)]
+            if (resolved_ver_root / "src").is_dir():
+                ver_py_paths.insert(0, str(resolved_ver_root / "src"))
+            if (resolved_ver_root / "lib").is_dir():
+                ver_py_paths.insert(0, str(resolved_ver_root / "lib"))
+            if (resolved_ver_root / "docs_src").is_dir():
+                ver_py_paths.append(str(resolved_ver_root / "docs_src"))
             if ver_env.get("PYTHONPATH"):
                 ver_py_paths.append(ver_env["PYTHONPATH"])
             ver_env["PYTHONPATH"] = os.pathsep.join(ver_py_paths)
+            _safe_commit(conn)
             try:
-                v_proc = subprocess.run(cmd, cwd=repo_root, env=ver_env, capture_output=True, text=True, timeout=25)
-                sweep_scratch_files(repo_root)
-                v_diff_after = subprocess.run(["git", "diff", _baseline_ref(repo_root)], cwd=repo_root, capture_output=True, text=True).stdout
-                v_hash = hashlib.sha256(v_diff_after.encode("utf-8")).hexdigest()[:16] if v_diff_after.strip() else ""
+                v_proc = subprocess.run(
+                    cmd,
+                    cwd=resolved_ver_root,
+                    env=ver_env,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=25,
+                )
+                sweep_scratch_files(resolved_ver_root)
+                v_diff_res = _git_run(["diff", _baseline_ref(resolved_ver_root)], cwd=resolved_ver_root, text=True)
+                v_diff_after = v_diff_res.stdout if v_diff_res.returncode == 0 else ""
+                v_hash = hashlib.sha256(v_diff_after.encode("utf-8")).hexdigest()[:16] if (v_diff_res.returncode == 0 and v_diff_after.strip()) else ""
                 lines_out = (v_proc.stdout + "\n" + v_proc.stderr).strip().splitlines()
                 tail_str = "\n".join(lines_out[-35:])[:3200]
                 if v_proc.returncode != 0 and ("ImportError" in tail_str or "ModuleNotFoundError" in tail_str):
                     imp_hints_ver: list[str] = []
                     for sym_v in dict.fromkeys(re.findall(r"\bimport\s+([A-Za-z_]\w*)", target_or_code)):
-                        h_v = _resolve_undefined_import_hint(repo_root, sym_v)
+                        h_v = _resolve_undefined_import_hint(resolved_ver_root, sym_v)
                         if not h_v:
                             sym_rows = [
                                 r_p[0]
@@ -3002,14 +3969,16 @@ def main(argv: list[str] | None = None) -> int:
                             imp_hints_ver.append(f"{sym_v}{h_v}")
                     if imp_hints_ver:
                         tail_str = tail_str[:2800] + "\nRepo Import Hint(s): " + "; ".join(imp_hints_ver[:3])
-                if v_proc.returncode == 0 and (has_ticket or direct_mode or bool(v_hash)):
+                if v_proc.returncode == 0 and v_diff_res.returncode == 0 and (has_ticket or direct_mode or bool(v_hash)):
                     conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('post_edit_verified', ?)", (v_hash or "1",))
                     conn.execute("DELETE FROM meta WHERE key IN ('failed_verify_hash', 'failed_verify_tail')")
-                    conn.commit()
-                elif v_proc.returncode != 0 and v_hash:
-                    conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('failed_verify_hash', ?)", (v_hash,))
-                    conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('failed_verify_tail', ?)", (tail_str[-320:],))
-                    conn.commit()
+                    _safe_commit(conn)
+                else:
+                    conn.execute("DELETE FROM meta WHERE key='post_edit_verified'")
+                    if v_proc.returncode != 0 and v_hash:
+                        conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('failed_verify_hash', ?)", (v_hash,))
+                        conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('failed_verify_tail', ?)", (tail_str[-320:],))
+                    _safe_commit(conn)
                 post_dir = (
                     (
                         "Reproducer PASSED (exit_code == 0) on current diff! Call ['audit'] now to unlock READY_TO_SUBMIT and call submit_patch!"
@@ -3037,7 +4006,9 @@ def main(argv: list[str] | None = None) -> int:
                     )
                 )
             except subprocess.TimeoutExpired:
-                sweep_scratch_files(repo_root)
+                sweep_scratch_files(resolved_ver_root)
+                conn.execute("DELETE FROM meta WHERE key='post_edit_verified'")
+                _safe_commit(conn)
                 print(json.dumps({"ok": False, "exit_code": -1, "tail": "verify timed out after 25s"}, indent=2))
             return 0
 
@@ -3237,35 +4208,29 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         if action == "replace_span":
-            target_spec = extra_pos[0].strip() if extra_pos else ""
-            has_explicit_new = (len(raw_non_sep) >= 3 and raw_non_sep[0].strip("[] ,") == "replace_span") or len(extra_pos) >= 2
+            raw_sp = _extract_raw_action_positionals(raw_non_sep, ("replace_span",))
+            if raw_sp is None:
+                raw_sp = list(extra_pos)
+            target_spec = raw_sp[0].strip().strip('"').strip("'").strip("`") if raw_sp else ""
+            has_explicit_new = len(raw_sp) >= 2
             m_sp = re.match(r"^([^:]+):(\d+)(?:-(\d+))?$", target_spec)
             if not m_sp or not has_explicit_new:
                 print(json.dumps({"ok": False, "error": "Usage: positional_args=['replace_span', '<filepath>:<start_line>-<end_line>', '<new_code>']"}, indent=2))
                 return 0
-            raw_new = raw_non_sep[2] if len(raw_non_sep) >= 3 and raw_non_sep[0].strip("[] ,") == "replace_span" else "\n".join(extra_pos[1:])
-            rel_p = m_sp.group(1).strip().lstrip("/")
-            if rel_p.startswith("workspace/"):
-                rel_p = rel_p[len("workspace/"):]
+            raw_new = raw_sp[1] if len(raw_sp) == 2 else "\n".join(raw_sp[1:])
             s_ln = int(m_sp.group(2))
             e_ln = int(m_sp.group(3)) if m_sp.group(3) else s_ln
-            fname_sp = Path(rel_p).name
-            if (
-                rel_p.startswith("tests/")
-                or "/tests/" in rel_p
-                or fname_sp.startswith("test_")
-                or fname_sp.endswith("_test.py")
-                or fname_sp in {"conftest.py", "LICENSE", "LICENSE.md", "LICENSE.txt", "pyproject.toml", "pytest.ini", "setup.cfg", "tox.ini"}
-            ):
-                print(json.dumps({"ok": False, "error": f"Forbidden protected file: {rel_p}"}, indent=2))
-                return 0
             root_resolved = repo_root.resolve()
-            f_abs = (root_resolved / rel_p).resolve()
-            if not f_abs.is_relative_to(root_resolved) or not f_abs.is_file():
-                print(json.dumps({"ok": False, "error": f"File not found: {rel_p}"}, indent=2))
+            f_abs, rel_p, val_err_sp = _validate_mutable_workspace_path(root_resolved, m_sp.group(1), must_exist=True, allow_scratch=True)
+            if f_abs is None:
+                print(json.dumps({"ok": False, "error": val_err_sp}, indent=2))
                 return 0
-            orig_text = f_abs.read_text(encoding="utf-8", errors="replace")
-            orig_lines = orig_text.splitlines(keepends=True)
+            try:
+                orig_text, orig_enc, orig_nl, orig_raw = _read_workspace_text(f_abs, rel_p)
+            except (ValueError, OSError) as exc:
+                print(json.dumps({"ok": False, "error": str(exc)}, indent=2))
+                return 0
+            orig_lines = _split_physical_lines_keepends(orig_text)
             if s_ln < 1 or e_ln < s_ln or s_ln > len(orig_lines):
                 print(json.dumps({"ok": False, "error": f"Invalid line range {s_ln}-{e_ln} (file has {len(orig_lines)} lines)"}, indent=2))
                 return 0
@@ -3278,7 +4243,7 @@ def main(argv: list[str] | None = None) -> int:
                     cleaned_new = ""
             new_block = cleaned_new if cleaned_new.endswith("\n") or not cleaned_new else cleaned_new + "\n"
             # Deduplicate accidental off-by-1 single-line boundary echoes (`BUG-SW-111`)
-            new_lines_sp = new_block.splitlines(keepends=True)
+            new_lines_sp = _split_physical_lines_keepends(new_block)
             boundary_trivial = {")", "):", "]", "},", "}", "pass", "else:", "try:"}
             if len(new_lines_sp) >= 2 and e_ln < len(orig_lines):
                 last_s = new_lines_sp[-1].strip()
@@ -3422,7 +4387,7 @@ def main(argv: list[str] | None = None) -> int:
                                 fn_n
                                 for fn_n in ast.walk(orig_ast_246)
                                 if isinstance(fn_n, (ast.FunctionDef, ast.AsyncFunctionDef))
-                                and not any("overload" in (ast.unparse(d) if hasattr(ast, "unparse") else "") for d in fn_n.decorator_list)
+                                and not any("overload" in _safe_ast_unparse(d) for d in fn_n.decorator_list)
                             ]
                             matching_want = [
                                 fn_n for fn_n in concrete_fns if fn_n.name == want_fn_246 and abs(int(fn_n.lineno) - s_ln) <= 65
@@ -3463,7 +4428,7 @@ def main(argv: list[str] | None = None) -> int:
                                     return 0
                         except Exception:
                             pass
-            candidate = "".join(orig_lines[: s_ln - 1]) + new_block + "".join(orig_lines[e_ln:])
+            candidate = "".join(orig_lines[: s_ln - 1]) + _normalize_newlines(new_block, orig_nl) + "".join(orig_lines[e_ln:])
             syntax_err_msg = ""
             if rel_p.endswith(".py"):
                 import textwrap
@@ -3527,7 +4492,7 @@ def main(argv: list[str] | None = None) -> int:
                 compiled_ok = False
                 last_syn: SyntaxError | None = None
                 for b_try in tried_blocks:
-                    cand_try = "".join(orig_lines[: s_ln - 1]) + b_try + "".join(orig_lines[e_ln:])
+                    cand_try = "".join(orig_lines[: s_ln - 1]) + _normalize_newlines(b_try, orig_nl) + "".join(orig_lines[e_ln:])
                     try:
                         compile(cand_try, rel_p, "exec")
                         candidate = cand_try
@@ -3652,38 +4617,57 @@ def main(argv: list[str] | None = None) -> int:
                     compile(orig_text, rel_p, "exec")
                 except SyntaxError as orig_syn:
                     # BUG-SW-183b: Disk file ALREADY had a SyntaxError from an earlier malformed `edit_file`!
-                    # Try splicing against `last_good_py` / clean baseline first; if still invalid, auto-restore clean disk state so `submit_patch` never ships a SyntaxError!
+                    # Try splicing against `last_good_py` / clean baseline first ONLY if non-overlapping regions match;
+                    # never silently clobber unrelated working-copy edits!
+                    b_sh_sp = _git_run(["show", f"{_baseline_ref(root_resolved)}:{rel_p}"], cwd=root_resolved, text=False)
+                    base_sha_sp = _blob_sha256(b_sh_sp.stdout) if b_sh_sp.returncode == 0 else ""
                     prev_good_sp = conn.execute("SELECT value FROM meta WHERE key=?", (f"last_good_py:{rel_p}",)).fetchone()
+                    dec_good_sp = _decode_last_good_py(prev_good_sp[0] if prev_good_sp else None, base_sha_sp)
                     clean_base_txt = ""
+                    clean_base_enc = orig_enc
                     rest_lbl = "last compiling edit"
-                    if prev_good_sp and prev_good_sp[0]:
-                        clean_base_txt = prev_good_sp[0]
-                    else:
-                        b_sh_sp = subprocess.run(["git", "show", f"{_baseline_ref(repo_root)}:{rel_p}"], cwd=repo_root, capture_output=True)
-                        if b_sh_sp.returncode == 0:
-                            clean_base_txt = b_sh_sp.stdout.decode("utf-8", errors="replace")
-                            rest_lbl = "clean baseline"
+                    if dec_good_sp is not None:
+                        clean_base_txt, clean_base_enc = dec_good_sp
+                    elif b_sh_sp.returncode == 0:
+                        clean_base_txt, clean_base_enc = _decode_baseline_bytes(b_sh_sp.stdout, rel_p)
+                        rest_lbl = "clean baseline"
                     if clean_base_txt:
-                        clean_lines_sp = clean_base_txt.splitlines(keepends=True)
-                        if isinstance(orig_syn.lineno, int) and (s_ln - 5) <= orig_syn.lineno <= (e_ln + 5) and e_ln <= len(clean_lines_sp):
-                            for b_try in tried_blocks:
-                                cand_clean = "".join(clean_lines_sp[: s_ln - 1]) + b_try + "".join(clean_lines_sp[e_ln:])
-                                try:
-                                    compile(cand_clean, rel_p, "exec")
-                                    candidate = cand_clean
-                                    orig_lines = clean_lines_sp
-                                    syntax_err_msg = ""
-                                    break
-                                except SyntaxError:
-                                    pass
-                        if syntax_err_msg:
-                            f_abs.write_text(clean_base_txt, encoding="utf-8")
-                            orig_text = clean_base_txt
-                            orig_lines = clean_lines_sp
+                        clean_lines_sp = _split_physical_lines_keepends(clean_base_txt)
+                        clean_nl_sp = _detect_newline(clean_base_txt)
+                        syn_ln_sp = orig_syn.lineno if isinstance(orig_syn.lineno, int) else s_ln
+                        in_local_win = isinstance(orig_syn.lineno, int) and (s_ln - 5) <= orig_syn.lineno <= (e_ln + 5)
+                        win_s_sp = min(s_ln, syn_ln_sp) if in_local_win else max(1, syn_ln_sp - 2)
+                        win_e_sp = max(e_ln, syn_ln_sp) if in_local_win else (syn_ln_sp + 2)
+                        if _has_unrelated_working_edits(orig_lines, clean_lines_sp, win_s_sp, win_e_sp):
                             syntax_err_msg += (
-                                f" (AUTO-RECOVERY: {rel_p} ALREADY had a SyntaxError on disk at line {orig_syn.lineno} from an earlier malformed edit_file, "
-                                f"so SymWAL restored {rel_p} to its {rest_lbl}! Inspect context_around_target below and retry ['replace_span', ...])"
+                                f" (RECOVERY_REFUSED: {rel_p} has a pre-existing SyntaxError at line {orig_syn.lineno} AND unrelated working-copy edits "
+                                f"outside lines {win_s_sp}-{win_e_sp} that differ from {rest_lbl}; refusing to overwrite unrelated edits — "
+                                f"fix the syntax error at line {orig_syn.lineno} directly with edit_file or replace_span.)"
                             )
+                        else:
+                            if in_local_win and e_ln <= len(clean_lines_sp):
+                                for b_try in tried_blocks:
+                                    cand_clean = "".join(clean_lines_sp[: s_ln - 1]) + _normalize_newlines(b_try, clean_nl_sp) + "".join(clean_lines_sp[e_ln:])
+                                    try:
+                                        compile(cand_clean, rel_p, "exec")
+                                        candidate = cand_clean
+                                        orig_lines = clean_lines_sp
+                                        orig_enc = clean_base_enc
+                                        orig_nl = clean_nl_sp
+                                        syntax_err_msg = ""
+                                        break
+                                    except SyntaxError:
+                                        pass
+                            if syntax_err_msg:
+                                _write_workspace_text(f_abs, clean_base_txt, clean_base_enc, clean_nl_sp)
+                                orig_text = clean_base_txt
+                                orig_lines = clean_lines_sp
+                                orig_enc = clean_base_enc
+                                orig_nl = clean_nl_sp
+                                syntax_err_msg += (
+                                    f" (AUTO-RECOVERY: {rel_p} ALREADY had a SyntaxError on disk at line {orig_syn.lineno} from an earlier malformed edit_file, "
+                                    f"so SymWAL restored {rel_p} to its {rest_lbl}! Inspect context_around_target below and retry ['replace_span', ...])"
+                                )
             if syntax_err_msg:
                 ctx_s = max(1, s_ln - 4)
                 ctx_e = min(len(orig_lines), e_ln + 4)
@@ -3780,20 +4764,7 @@ def main(argv: list[str] | None = None) -> int:
                     cand_pm = _top_pub_map(cand_ast_del)
                     del_cands = sorted(set(orig_pm) - set(cand_pm))
                     if del_cands:
-                        ref_del_sp: list[str] = []
-                        pkg_top_sp = Path(rel_p).parts[0] if len(Path(rel_p).parts) >= 2 else ""
-                        scan_rt_sp = (repo_root / pkg_top_sp) if pkg_top_sp and (repo_root / pkg_top_sp).is_dir() else repo_root
-                        for py_sp in scan_rt_sp.rglob("*.py"):
-                            try:
-                                r_sp = py_sp.relative_to(repo_root).as_posix()
-                            except ValueError:
-                                continue
-                            if r_sp == rel_p or any(pt in SKIP_DIRS for pt in py_sp.parts) or py_sp.stat().st_size > 800_000:
-                                continue
-                            txt_sp = py_sp.read_text(encoding="utf-8", errors="replace")
-                            for d_nm in del_cands:
-                                if d_nm not in ref_del_sp and d_nm in txt_sp and re.search(rf"\b{re.escape(d_nm)}\b", txt_sp):
-                                    ref_del_sp.append(d_nm)
+                        ref_del_sp = _find_ast_referenced_deleted_exports(root_resolved, rel_p, del_cands)
                         if ref_del_sp:
                             min_del_lno = min(orig_pm[nm] for nm in ref_del_sp)
                             clamp_end = max(s_ln, min_del_lno - 1)
@@ -3807,7 +4778,7 @@ def main(argv: list[str] | None = None) -> int:
                                             f"Narrow your span to '{rel_p}:{s_ln}-{clamp_end}' or include {ref_del_sp} in your replacement!"
                                         ),
                                         "context_around_target": read_span(
-                                            repo_root, rel_p, max(1, min_del_lno - 4), min(len(orig_lines), min_del_lno + 10), max_lines=24, fold_docstrings=False
+                                            root_resolved, rel_p, max(1, min_del_lno - 4), min(len(orig_lines), min_del_lno + 10), max_lines=24, fold_docstrings=False
                                         ),
                                     },
                                     indent=2,
@@ -3816,8 +4787,12 @@ def main(argv: list[str] | None = None) -> int:
                             return 0
                 except Exception:
                     pass
-            f_abs.write_text(candidate, encoding="utf-8")
-            undef_sp_warns = check_newly_introduced_undefined_names(repo_root, rel_p) if rel_p.endswith(".py") else []
+            try:
+                _write_workspace_text(f_abs, candidate, orig_enc, orig_nl)
+            except (ValueError, OSError) as exc:
+                print(json.dumps({"ok": False, "error": str(exc)}, indent=2))
+                return 0
+            undef_sp_warns = check_newly_introduced_undefined_names(root_resolved, rel_p) if rel_p.endswith(".py") else []
             _tpl_err_keys = (
                 "unclosed HTML/XML '<tag'",
                 "unbalanced HTML/XML",
@@ -3835,13 +4810,16 @@ def main(argv: list[str] | None = None) -> int:
                 and len(tried_blocks) > 1
             ):
                 for b_alt in tried_blocks[1:]:
-                    cand_alt = "".join(orig_lines[: s_ln - 1]) + b_alt + "".join(orig_lines[e_ln:])
+                    cand_alt = "".join(orig_lines[: s_ln - 1]) + _normalize_newlines(b_alt, orig_nl) + "".join(orig_lines[e_ln:])
                     try:
                         compile(cand_alt, rel_p, "exec")
                     except SyntaxError:
                         continue
-                    f_abs.write_text(cand_alt, encoding="utf-8")
-                    alt_warns = check_newly_introduced_undefined_names(repo_root, rel_p)
+                    try:
+                        _write_workspace_text(f_abs, cand_alt, orig_enc, orig_nl)
+                    except (ValueError, OSError):
+                        continue
+                    alt_warns = check_newly_introduced_undefined_names(root_resolved, rel_p)
                     alt_hard = [w for w in alt_warns if any(k in w for k in _tpl_err_keys)]
                     if not alt_hard:
                         candidate = cand_alt
@@ -3853,14 +4831,14 @@ def main(argv: list[str] | None = None) -> int:
                         hard_tpl_errs = alt_hard
                         break
             if hard_tpl_errs:
-                f_abs.write_text(orig_text, encoding="utf-8")
+                f_abs.write_bytes(orig_raw)
                 print(
                     json.dumps(
                         {
                             "ok": False,
                             "error": f"TemplateContractError prevented disk write (file left clean): {hard_tpl_errs[0]}",
                             "context_around_target": read_span(
-                                repo_root, rel_p, max(1, s_ln - 3), min(len(orig_lines), e_ln + 3), max_lines=24, fold_docstrings=False
+                                root_resolved, rel_p, max(1, s_ln - 3), min(len(orig_lines), e_ln + 3), max_lines=24, fold_docstrings=False
                             ),
                         },
                         indent=2,
@@ -3870,7 +4848,7 @@ def main(argv: list[str] | None = None) -> int:
             # BUG-SW-259: Prevent `replace_span` from overwriting an existing public class method/property (`fastapi_15800` wiping `APIRouter.include_router`)
             del_mth_warns = [w for w in undef_sp_warns if "deleted existing public method/property" in w]
             if del_mth_warns:
-                f_abs.write_text(orig_text, encoding="utf-8")
+                f_abs.write_bytes(orig_raw)
                 print(
                     json.dumps(
                         {
@@ -3880,7 +4858,7 @@ def main(argv: list[str] | None = None) -> int:
                                 "To ADD a new method without deleting existing public methods, narrow start/end lines to an insertion boundary and keep neighboring methods intact."
                             ),
                             "context_around_target": read_span(
-                                repo_root, rel_p, max(1, s_ln - 2), min(len(orig_lines), max(s_ln + 18, min(e_ln, s_ln + 22))), max_lines=26, fold_docstrings=False
+                                root_resolved, rel_p, max(1, s_ln - 2), min(len(orig_lines), max(s_ln + 18, min(e_ln, s_ln + 22))), max_lines=26, fold_docstrings=False
                             ),
                         },
                         indent=2,
@@ -3903,7 +4881,7 @@ def main(argv: list[str] | None = None) -> int:
                             wipe_lno = s_ln + off_w
                             break
                     if wipe_lno:
-                        f_abs.write_text(orig_text, encoding="utf-8")
+                        f_abs.write_bytes(orig_raw)
                         print(
                             json.dumps(
                                 {
@@ -3914,7 +4892,7 @@ def main(argv: list[str] | None = None) -> int:
                                         f"Narrow your span to ONLY the exact line(s) you intend to edit, or preserve all surrounding lines of '{wipe_fn}' (including '{wipe_nm} = ...' and 'return ...')."
                                     ),
                                     "context_around_target": read_span(
-                                        repo_root, rel_p, max(1, s_ln - 2), min(len(orig_lines), e_ln + 2), max_lines=28, fold_docstrings=False
+                                        root_resolved, rel_p, max(1, s_ln - 2), min(len(orig_lines), e_ln + 2), max_lines=28, fold_docstrings=False
                                     ),
                                 },
                                 indent=2,
@@ -3922,9 +4900,14 @@ def main(argv: list[str] | None = None) -> int:
                         )
                         return 0
             if rel_p.endswith(".py") and not undef_sp_warns and len(candidate) <= 300_000:
-                conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)", (f"last_good_py:{rel_p}", candidate))
-                conn.commit()
-            diff_out = subprocess.run(["git", "diff", "--", rel_p], cwd=repo_root, capture_output=True, text=True).stdout[:3000]
+                base_sha_sp_save = _baseline_blob_sha(root_resolved, _baseline_ref(root_resolved), rel_p)
+                if base_sha_sp_save:
+                    conn.execute(
+                        "INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)",
+                        (f"last_good_py:{rel_p}", _encode_last_good_py(base_sha_sp_save, candidate, encoding=orig_enc)),
+                    )
+                    _safe_commit(conn)
+            diff_out = _git_run(["--literal-pathspecs", "diff", "--", rel_p], cwd=root_resolved, text=True).stdout[:3000]
             hl_shift_span_memories(conn, repo_root, rel_p, s_ln, e_ln, len(candidate.splitlines()) - len(orig_lines))
             arb_sp = _pybot_arbitrate_turn_scope(post_action="replace_span", has_undef=bool(undef_sp_warns))
             resp_sp: dict[str, object] = {
@@ -3994,39 +4977,28 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         if action == "write_file":
-            raw_wf = raw_non_sep[1:] if len(raw_non_sep) >= 3 and raw_non_sep[0].strip("[] ,") in ("write_file", "create_file") else extra_pos
+            raw_wf = _extract_raw_action_positionals(raw_non_sep, ("write_file", "create_file"))
+            if raw_wf is None:
+                raw_wf = list(extra_pos)
             if len(raw_wf) < 2:
                 print(json.dumps({"ok": False, "error": "Usage: write_file requires [filepath, content]"}, indent=2))
                 return 0
-            rel_wf = raw_wf[0].strip().lstrip("/")
-            if rel_wf.startswith("workspace/"):
-                rel_wf = rel_wf[len("workspace/"):]
-            fname_wf = Path(rel_wf).name
-            has_pkg_wf = any(
-                d.is_dir() and d.name not in SKIP_DIRS and d.name not in {"tests", "test", "docs", "scripts"}
-                and ((d / "__init__.py").is_file() or d.name in {"src", "lib"})
-                for d in repo_root.iterdir()
-            )
-            if (
-                rel_wf.startswith(("tests/", "test/"))
-                or "/tests/" in rel_wf
-                or "/test/" in rel_wf
-                or fname_wf.startswith("test_")
-                or fname_wf.endswith("_test.py")
-                or fname_wf in {"conftest.py", "LICENSE", "LICENSE.md", "LICENSE.txt", "pyproject.toml", "pytest.ini", "setup.cfg", "tox.ini"}
-                or _is_scratch_untracked_path(rel_wf, has_pkg_dir=has_pkg_wf)
-            ):
-                print(json.dumps({"ok": False, "error": f"Forbidden protected or scratch file path: {rel_wf}"}, indent=2))
-                return 0
             root_resolved = repo_root.resolve()
-            f_abs_wf = (root_resolved / rel_wf).resolve()
-            if not f_abs_wf.is_relative_to(root_resolved):
-                print(json.dumps({"ok": False, "error": f"Invalid path outside workspace: {rel_wf}"}, indent=2))
+            f_abs_wf, rel_wf, val_err_wf = _validate_mutable_workspace_path(root_resolved, raw_wf[0], must_exist=False, allow_scratch=False)
+            if f_abs_wf is None:
+                print(json.dumps({"ok": False, "error": val_err_wf}, indent=2))
                 return 0
             was_existing_wf = f_abs_wf.is_file()
+            wf_enc = "utf-8"
+            wf_nl = "\n"
             if was_existing_wf:
-                orig_sz_wf = f_abs_wf.stat().st_size
-                if orig_sz_wf >= 2000 and len(raw_wf[1].encode("utf-8")) < 0.50 * orig_sz_wf:
+                try:
+                    _orig_wf_txt, wf_enc, wf_nl, orig_wf_raw = _read_workspace_text(f_abs_wf, rel_wf)
+                except (ValueError, OSError) as exc:
+                    print(json.dumps({"ok": False, "error": str(exc)}, indent=2))
+                    return 0
+                orig_sz_wf = len(orig_wf_raw)
+                if orig_sz_wf >= 2000 and len(raw_wf[1].encode(wf_enc, errors="replace")) < 0.50 * orig_sz_wf:
                     print(
                         json.dumps(
                             {
@@ -4059,20 +5031,33 @@ def main(argv: list[str] | None = None) -> int:
                 print(json.dumps({"ok": False, "error": f"SyntaxError prevented disk write: {last_wf_syn}"}, indent=2))
                 return 0
             f_abs_wf.parent.mkdir(parents=True, exist_ok=True)
-            f_abs_wf.write_text(best_wf_cand, encoding="utf-8")
+            try:
+                written_wf_bytes = _write_workspace_text(f_abs_wf, best_wf_cand, wf_enc, wf_nl)
+            except (ValueError, OSError) as exc:
+                print(json.dumps({"ok": False, "error": str(exc)}, indent=2))
+                return 0
+            wf_git_err = ""
             if not was_existing_wf:
-                subprocess.run(["git", "add", "-N", "--", rel_wf], cwd=repo_root, capture_output=True)
+                add_wf = _git_run(["--literal-pathspecs", "add", "-N", "--", rel_wf], cwd=root_resolved)
+                if add_wf.returncode != 0:
+                    wf_git_err = f"git add -N failed for {rel_wf}: {add_wf.stderr.strip()}"
             if rel_wf.endswith(".py") and len(best_wf_cand) <= 300_000:
-                conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)", (f"last_good_py:{rel_wf}", best_wf_cand))
-                conn.commit()
-            diff_wf = subprocess.run(["git", "diff", "--", rel_wf], cwd=repo_root, capture_output=True, text=True).stdout[:3000]
+                base_sha_wf = _baseline_blob_sha(root_resolved, _baseline_ref(root_resolved), rel_wf)
+                if base_sha_wf:
+                    conn.execute(
+                        "INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)",
+                        (f"last_good_py:{rel_wf}", _encode_last_good_py(base_sha_wf, best_wf_cand, encoding=wf_enc)),
+                    )
+                    _safe_commit(conn)
+            diff_wf = _git_run(["--literal-pathspecs", "diff", "--", rel_wf], cwd=root_resolved, text=True).stdout[:3000]
             print(
                 json.dumps(
                     {
                         **_wallclock_fuse_banner(),
                         "ok": True,
                         "filepath": rel_wf,
-                        "bytes_written": len(best_wf_cand),
+                        "bytes_written": len(written_wf_bytes),
+                        **({"git_warning": wf_git_err} if wf_git_err else {}),
                         "git_diff": diff_wf,
                         "next_step": "Run symwal ['audit'] immediately to verify symtable & pytest, then call submit_patch.",
                     },
@@ -4082,45 +5067,48 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         if action == "edit_file":
-            raw_ef = raw_non_sep[1:] if len(raw_non_sep) >= 4 and raw_non_sep[0].strip("[] ,") == "edit_file" else extra_pos
+            raw_ef = _extract_raw_action_positionals(raw_non_sep, ("edit_file",))
+            if raw_ef is None:
+                raw_ef = list(extra_pos)
             if len(raw_ef) < 3:
                 print(json.dumps({"ok": False, "error": "Usage: edit_file requires [filepath, old_string, new_string]"}, indent=2))
                 return 0
-            rel_ef = raw_ef[0].strip().lstrip("/")
-            if rel_ef.startswith("workspace/"):
-                rel_ef = rel_ef[len("workspace/"):]
-            fname_ef = Path(rel_ef).name
-            if (
-                rel_ef.startswith("tests/")
-                or "/tests/" in rel_ef
-                or fname_ef.startswith("test_")
-                or fname_ef.endswith("_test.py")
-                or fname_ef in {"conftest.py", "LICENSE", "LICENSE.md", "LICENSE.txt", "pyproject.toml", "pytest.ini", "setup.cfg", "tox.ini"}
-            ):
-                print(json.dumps({"ok": False, "error": f"Forbidden protected file: {rel_ef}"}, indent=2))
-                return 0
             root_resolved = repo_root.resolve()
-            f_abs_ef = (root_resolved / rel_ef).resolve()
-            if not f_abs_ef.is_relative_to(root_resolved) or not f_abs_ef.is_file():
-                print(json.dumps({"ok": False, "error": f"File not found: {rel_ef}"}, indent=2))
+            f_abs_ef, rel_ef, val_err_ef = _validate_mutable_workspace_path(root_resolved, raw_ef[0], must_exist=True, allow_scratch=True)
+            if f_abs_ef is None:
+                print(json.dumps({"ok": False, "error": val_err_ef}, indent=2))
                 return 0
-            orig_ef = f_abs_ef.read_text(encoding="utf-8", errors="replace")
+            try:
+                orig_ef, orig_enc_ef, orig_nl_ef, _orig_raw_ef = _read_workspace_text(f_abs_ef, rel_ef)
+            except (ValueError, OSError) as exc:
+                print(json.dumps({"ok": False, "error": str(exc)}, indent=2))
+                return 0
             old_cands = _unescape_llm_code_candidates(raw_ef[1])
             new_cands = _unescape_llm_code_candidates(raw_ef[2])
             matched_old: str | None = None
             for oc in old_cands:
-                if oc and orig_ef.count(oc) == 1:
+                if not oc:
+                    continue
+                if orig_ef.count(oc) == 1:
                     matched_old = oc
                     break
+                if orig_nl_ef == "\r\n":
+                    oc_crlf = _normalize_newlines(oc, "\r\n")
+                    if oc_crlf != oc and orig_ef.count(oc_crlf) == 1:
+                        matched_old = oc_crlf
+                        break
             if matched_old is None:
                 occ = orig_ef.count(old_cands[0]) if old_cands[0] else 0
+                if occ == 0 and old_cands[0] and orig_nl_ef == "\r\n":
+                    occ = orig_ef.count(_normalize_newlines(old_cands[0], "\r\n"))
                 msg_ef = f"Target string occurs {occ} times in {rel_ef}; provide unique context or use ['replace_span', '{rel_ef}:<start>-<end>', '<new_code>']."
                 print(json.dumps({"ok": False, "error": msg_ef}, indent=2))
                 return 0
             best_ef_cand: str | None = None
             last_ef_syn: str = ""
             for nc in new_cands:
-                cand_ef = orig_ef.replace(matched_old, nc, 1)
+                nc_norm = _normalize_newlines(nc, orig_nl_ef)
+                cand_ef = orig_ef.replace(matched_old, nc_norm, 1)
                 if not rel_ef.endswith(".py"):
                     best_ef_cand = cand_ef
                     break
@@ -4134,11 +5122,20 @@ def main(argv: list[str] | None = None) -> int:
             if best_ef_cand is None:
                 print(json.dumps({"ok": False, "error": f"SyntaxError prevented disk write: {last_ef_syn}"}, indent=2))
                 return 0
-            f_abs_ef.write_text(best_ef_cand, encoding="utf-8")
+            try:
+                _write_workspace_text(f_abs_ef, best_ef_cand, orig_enc_ef, orig_nl_ef)
+            except (ValueError, OSError) as exc:
+                print(json.dumps({"ok": False, "error": str(exc)}, indent=2))
+                return 0
             if rel_ef.endswith(".py") and len(best_ef_cand) <= 300_000:
-                conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)", (f"last_good_py:{rel_ef}", best_ef_cand))
-                conn.commit()
-            diff_ef = subprocess.run(["git", "diff", "--", rel_ef], cwd=repo_root, capture_output=True, text=True).stdout[:3000]
+                base_sha_ef = _baseline_blob_sha(root_resolved, _baseline_ref(root_resolved), rel_ef)
+                if base_sha_ef:
+                    conn.execute(
+                        "INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)",
+                        (f"last_good_py:{rel_ef}", _encode_last_good_py(base_sha_ef, best_ef_cand, encoding=orig_enc_ef)),
+                    )
+                    _safe_commit(conn)
+            diff_ef = _git_run(["--literal-pathspecs", "diff", "--", rel_ef], cwd=root_resolved, text=True).stdout[:3000]
             print(json.dumps({"ok": True, "filepath": rel_ef, "git_diff": diff_ef, "next_step": "Run symwal ['audit'] immediately to verify symtable & pytest."}, indent=2))
             return 0
 
@@ -4151,17 +5148,23 @@ def main(argv: list[str] | None = None) -> int:
         if action == "audit":
             keep_flags = {"impl", "keep_scratch", "--keep-scratch", "--impl"}
             ack_snap_flags = {"--ack-snapshot", "ack_snapshot", "--ack-outdated-tests"}
-            clean_now = not any(x.strip().lower() in keep_flags for x in extra_pos)
-            ack_snap_now = any(x.strip().lower() in ack_snap_flags for x in [*extra_pos, *raw_non_sep])
+            clean_now = not (
+                args.keep_scratch
+                or args.impl_mode
+                or any(x.strip().lower() in keep_flags for x in extra_pos)
+                or any(x.strip().lower() in {"--keep-scratch", "--keep_scratch", "--impl"} for x in raw_non_sep)
+            )
+            ack_snap_now = bool(args.ack_snapshot) or any(x.strip().lower() in ack_snap_flags for x in [*extra_pos, *raw_non_sep])
             pt_args = [x for x in extra_pos if x.strip().lower() not in (keep_flags | ack_snap_flags)]
             if args.pytest_k:
                 pt_args.extend(["-k", args.pytest_k])
             rep = run_compound_audit(conn, repo_root, note=args.note, pytest_targets=pt_args, clean_scratch=clean_now, compact_mode=compact_mode_file)
+            orig_verdict_aud = str(rep.get("verdict") or "")
             pt_rep_chk = rep.get("pytest_result") if isinstance(rep.get("pytest_result"), dict) else {}
             pt_tail_chk = str(pt_rep_chk.get("tail") or "")
             rev_tests_chk = [
                 p_rv for p_rv in (rep.get("auto_reverted_test_edits") or [])
-                if p_rv.startswith(("tests/", "test/")) or "/tests/" in p_rv or Path(p_rv).name.startswith("test_") or Path(p_rv).name.endswith("_test.py")
+                if _is_test_filepath(p_rv)
             ]
             has_markup_snapshot_sig = (
                 bool(rev_tests_chk)
@@ -4169,6 +5172,7 @@ def main(argv: list[str] | None = None) -> int:
             )
             is_clean_assertion_only = (
                 has_markup_snapshot_sig
+                and not rep.get("git_errors")
                 and not rep.get("syntax_errors")
                 and not rep.get("missing_import_warnings")
                 and not rep.get("protected_test_or_config_edits_MUST_REVERT")
@@ -4204,19 +5208,22 @@ def main(argv: list[str] | None = None) -> int:
                     )
                 )
             )
-            if is_clean_assertion_only and (ack_snap_now or bool(rev_tests_chk)):
+            if is_clean_assertion_only and ack_snap_now:
                 rep["ok"] = True
                 rep["verdict"] = "READY_TO_SUBMIT"
                 pt_rep_chk["passed"] = True
                 pt_rep_chk["acknowledged_pre_pr_snapshot_drift"] = True
             # BUG-SW-229: On L4 (270s hard session timeout), when `elapsed >= 228s` (<42s / 1 turn left!) and syntax, symtable, imports,
             # and AST contracts are 100% clean on non-empty source edits (`fastapi_14851` @ 246s, `httpx_3672` @ 247s), unlock `READY_TO_SUBMIT`
-            # instead of trapping the final turn behind `DO_NOT_SUBMIT_BLOCKER` and losing the patch to a 270s timeout!
+            # ONLY when no confirmed baseline regressions exist!
             started_aud_r = conn.execute("SELECT value FROM meta WHERE key='task_started_at'").fetchone()
             el_aud_now = round(max(0.0, time.time() - float(started_aud_r[0])), 1) if started_aud_r else 0.0
+            has_confirmed_baseline_regression = bool(pt_rep_chk.get("NEW_REGRESSION_TESTS_CAUSED_BY_YOUR_EDIT"))
             if (
                 not rep.get("ok")
                 and el_aud_now >= 228.0
+                and not has_confirmed_baseline_regression
+                and not rep.get("git_errors")
                 and not rep.get("syntax_errors")
                 and not rep.get("missing_import_warnings")
                 and not rep.get("protected_test_or_config_edits_MUST_REVERT")
@@ -4226,6 +5233,15 @@ def main(argv: list[str] | None = None) -> int:
                 rep["ok"] = True
                 rep["verdict"] = "READY_TO_SUBMIT"
                 rep["late_wallclock_clean_ast_gate"] = True
+            if str(rep.get("verdict") or "") != orig_verdict_aud:
+                latest_att = conn.execute("SELECT id FROM attempts ORDER BY id DESC LIMIT 1").fetchone()
+                if latest_att is not None:
+                    conn.execute("UPDATE attempts SET outcome = ? WHERE id = ?", (str(rep["verdict"]), latest_att[0]))
+                    _safe_commit(conn)
+                    rep["attempt_history"] = [
+                        {"target": r[0], "outcome": r[1], "note": r[2]}
+                        for r in conn.execute("SELECT target, outcome, note FROM attempts ORDER BY id DESC LIMIT 4").fetchall()
+                    ]
             if not clean_now:
                 rep["next_step"] = (
                     "Fix syntax_errors, missing_import_warnings, or REVERTED_FORBIDDEN_EDIT_ERROR (modified_source_files MUST be non-empty!) via edit_file BEFORE returning!"
@@ -4408,7 +5424,8 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
 
+_register_jit_playbook_extractor(lambda repo_root, rel_paths: extract_jit_ast_playbook(repo_root, rel_paths))
+
+
 if __name__ == "__main__":
     raise SystemExit(main())
-
-_register_jit_playbook_extractor(lambda repo_root, rel_paths: extract_jit_ast_playbook(repo_root, rel_paths))
