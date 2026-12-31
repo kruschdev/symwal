@@ -12,7 +12,9 @@ from pathlib import Path
 
 from symwal.config import SKIP_DIRS, _is_excluded_subdir
 from symwal.db import _has_fts5, _rebuild_symbols_fts_if_needed
-from symwal.text import _is_test_filepath, split_identifier_tokens
+from symwal.text import _is_test_filepath, _split_physical_lines, split_identifier_tokens
+
+_INDEX_FORMAT_VERSION = "2"
 
 _JS_EXTS = (".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx")
 _POLYGLOT_TEXT_EXTS = (
@@ -32,9 +34,9 @@ _POLYGLOT_TEXT_EXTS = (
 _JS_DECL_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("class", re.compile(r"^\s*(?:export\s+(?:default\s+)?)?(?:abstract\s+)?class\s+([A-Za-z_$][A-Za-z0-9_$]*)(?:<[^>]*>)?(?:\s+extends\s+([A-Za-z0-9_$.]+))?")),
     ("function", re.compile(r"^\s*(?:export\s+(?:default\s+)?)?(?:async\s+)?function\s*\*?\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*(?:<[^>]*>)?\s*\(([^)]*)\)")),
-    ("function", re.compile(r"^\s*(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)(?:\s*:\s*(?:[^=\s]|=>)(?:[^=]|=>)*?)?\s*=\s*(?:async\s*)?(?:function\s*)?(?:<[^>]*>)?\s*\(([^)]*)\)(?:\s*:\s*[^={]*[^\s={])?\s*(?:=>|\{)")),
+    ("function", re.compile(r"^\s*(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)(?:\s*:\s*(?:[^=\s]|=>)(?:[^=]|=>)*?)?\s*=\s*(?:async\s*)?(?:function\s*)?(?:<[^>]*>)?\s*\(([^)]*)\)(?:\s*:\s*(?:[^={}\n]|\{[^}\n]*\})+)?\s*(?:=>|\{)")),
     ("function", re.compile(r"^\s*(?:module\.)?exports\.([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*(?:async\s*)?(?:function\s*[A-Za-z0-9_$]*\s*)?\(([^)]*)\)")),
-    ("method", re.compile(r"^[ \t]{2,8}(?:(?:public|private|protected|override|readonly)\s+)*(?:static\s+)?(?:async\s+)?(?!(?:if|for|while|switch|catch|return|function|constructor|get|set)\b)([A-Za-z_$][A-Za-z0-9_$]{2,})\s*(?:<[^>]*>)?\s*\(([^)]*)\)(?:\s*:\s*[^{]*[^\s{])?\s*\{")),
+    ("method", re.compile(r"^[ \t]{2,8}(?:(?:public|private|protected|override|readonly)\s+)*(?:static\s+)?(?:async\s+)?(?!(?:if|for|while|switch|catch|return|function|constructor|get|set)\b)([A-Za-z_$][A-Za-z0-9_$]{2,})\s*(?:<[^>]*>)?\s*\(([^)]*)\)(?:\s*:\s*(?:[^{}\n]|\{[^}\n]*\})+)?\s*\{")),
 ]
 _JS_CALL_RE = re.compile(r"\b([A-Za-z_$][A-Za-z0-9_$]{2,})\s*\(")
 _JS_KEYWORDS = {
@@ -106,11 +108,34 @@ def _format_args_sig(node: ast.FunctionDef | ast.AsyncFunctionDef) -> str:
 
 def _collect_calls(scope_node: ast.AST, rel: str, qual: str, call_rows: list[tuple[str, str, int, str]]) -> None:
     seen: set[tuple[int, str]] = set()
-    nested_scopes = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)
     stack: list[ast.AST] = list(reversed(list(ast.iter_child_nodes(scope_node))))
     while stack:
         sub = stack.pop()
-        if isinstance(sub, nested_scopes):
+        if isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            enclosing_exprs: list[ast.AST] = [
+                *sub.decorator_list,
+                *sub.args.defaults,
+                *(d for d in sub.args.kw_defaults if d is not None),
+            ]
+            if enclosing_exprs:
+                stack.extend(reversed(enclosing_exprs))
+            continue
+        if isinstance(sub, ast.ClassDef):
+            enclosing_exprs = [
+                *sub.decorator_list,
+                *sub.bases,
+                *sub.keywords,
+            ]
+            if enclosing_exprs:
+                stack.extend(reversed(enclosing_exprs))
+            continue
+        if isinstance(sub, ast.Lambda):
+            enclosing_exprs = [
+                *sub.args.defaults,
+                *(d for d in sub.args.kw_defaults if d is not None),
+            ]
+            if enclosing_exprs:
+                stack.extend(reversed(enclosing_exprs))
             continue
         if isinstance(sub, ast.Call):
             cname = ""
@@ -299,8 +324,11 @@ def _invalidate_stale_seen_peeks(conn: sqlite3.Connection, dirty_files: set[str]
 def ensure_indexed(conn: sqlite3.Connection, repo_root: Path, force: bool = False) -> tuple[int, int]:
     """Incrementally index new/modified `.py` files by `(mtime_ns, size)` and maintain FTS5 (`ARCH-SW-05`)."""
     fts_on = _has_fts5(conn)
-    schema_ver = conn.execute("SELECT value FROM meta WHERE key='schema_v7'").fetchone()
-    needs_reset = bool(force or not schema_ver)
+    schema_ver = conn.execute("SELECT value FROM main.meta WHERE key='schema_v7'").fetchone()
+    fmt_ver = conn.execute("SELECT value FROM main.meta WHERE key='index_format_v'").fetchone()
+    needs_reset = bool(
+        force or not schema_ver or not fmt_ver or str(fmt_ver[0]) != _INDEX_FORMAT_VERSION
+    )
 
     existing = (
         {}
@@ -401,7 +429,11 @@ def ensure_indexed(conn: sqlite3.Connection, repo_root: Path, force: bool = Fals
             conn.execute("DELETE FROM calls")
             if fts_on:
                 conn.execute("DELETE FROM symbols_fts")
-            conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('schema_v7', '1')")
+            conn.execute("INSERT OR REPLACE INTO main.meta(key, value) VALUES ('schema_v7', '1')")
+            conn.execute(
+                "INSERT OR REPLACE INTO main.meta(key, value) VALUES ('index_format_v', ?)",
+                (_INDEX_FORMAT_VERSION,),
+            )
         if removed or parsed_changed:
             dirty_list = removed + parsed_changed
             _invalidate_stale_seen_peeks(conn, set(dirty_list))
@@ -414,6 +446,9 @@ def ensure_indexed(conn: sqlite3.Connection, repo_root: Path, force: bool = Fals
                         conn.execute("DELETE FROM symbols_fts WHERE filepath = ?", (rel,))
         elif needs_reset:
             _invalidate_stale_seen_peeks(conn, set(disk_files.keys()))
+
+        # Backfill any previously unindexed untouched symbols BEFORE inserting incremental dirty rows
+        rebuilt_fts = False if needs_reset else _rebuild_symbols_fts_if_needed(conn)
 
         if new_files:
             conn.executemany("INSERT INTO files(filepath, mtime_ns, size) VALUES (?, ?, ?)", new_files)
@@ -453,7 +488,6 @@ def ensure_indexed(conn: sqlite3.Connection, repo_root: Path, force: bool = Fals
                 "INSERT OR REPLACE INTO meta(key, value) VALUES ('deferred_call_files', ?)",
                 (json.dumps(final_deferred),),
             )
-        rebuilt_fts = _rebuild_symbols_fts_if_needed(conn)
         if was_in_tx:
             conn.execute(f"RELEASE SAVEPOINT {sp_name}")
         elif dirty_db or rebuilt_fts or conn.in_transaction:
@@ -473,13 +507,24 @@ def ensure_indexed(conn: sqlite3.Connection, repo_root: Path, force: bool = Fals
     return n_syms, n_calls
 
 
+_JS_TYPE_EXPECT_PREV: frozenset[str] = frozenset({":", "|", "&", "<", ",", "(", "[", "=>", "?"})
+
+
 def _find_js_body_end_line(lines: list[str], s_ln: int, max_end: int) -> int:
-    """Find the closing line of a JS/TS declaration's balanced `{ ... }` body (string & comment aware)."""
+    """Find the closing line of a JS/TS declaration's balanced `{ ... }` body (params, TS types, strings & comments aware)."""
     in_block_comment = False
     in_str: str | None = None
     depth = 0
     saw_open = False
     paren_depth = 0
+    type_brace_depth = 0
+    angle_depth = 0
+    bracket_depth = 0
+    in_type_annot = False
+    saw_arrow = False
+    is_var_decl = bool(re.match(r"^\s*(?:export\s+)?(?:const|let|var)\s+", lines[s_ln - 1]))
+    saw_assign = not is_var_decl
+    prev_tok = ""
     for lno in range(s_ln, max_end + 1):
         line = lines[lno - 1]
         i = 0
@@ -500,6 +545,8 @@ def _find_js_body_end_line(lines: list[str], s_ln: int, max_end: int) -> int:
                     continue
                 if ch == in_str:
                     in_str = None
+                    if not saw_open:
+                        prev_tok = ch
                 i += 1
                 continue
             if ch == "/" and nxt == "/":
@@ -512,24 +559,123 @@ def _find_js_body_end_line(lines: list[str], s_ln: int, max_end: int) -> int:
                 in_str = ch
                 i += 1
                 continue
+
+            if saw_open:
+                if ch == "{":
+                    depth += 1
+                elif ch == "}":
+                    depth -= 1
+                    if depth == 0:
+                        return lno
+                i += 1
+                continue
+
+            # Pre-body scan: skip parameter lists `(...)`, generic `<...>`, and TS type annotations `: { ... }`
             if ch == "(":
                 paren_depth += 1
-            elif ch == ")":
+                prev_tok = "("
+                i += 1
+                continue
+            if ch == ")":
                 paren_depth = max(0, paren_depth - 1)
-            elif ch == "{":
-                depth += 1
-                saw_open = True
-            elif ch == "}" and saw_open:
-                depth -= 1
-                if depth == 0:
-                    return lno
-            elif ch == ";" and not saw_open and paren_depth == 0:
+                prev_tok = ")"
+                i += 1
+                continue
+            if paren_depth > 0:
+                i += 1
+                continue
+
+            if ch == "=" and nxt == ">":
+                if type_brace_depth == 0 and angle_depth == 0 and bracket_depth == 0 and saw_assign:
+                    in_type_annot = False
+                    saw_arrow = True
+                prev_tok = "=>"
+                i += 2
+                continue
+
+            if not saw_arrow:
+                if ch == "<":
+                    angle_depth += 1
+                    prev_tok = "<"
+                    i += 1
+                    continue
+                if ch == ">" and angle_depth > 0:
+                    angle_depth -= 1
+                    prev_tok = ">"
+                    i += 1
+                    continue
+                if ch == "[":
+                    bracket_depth += 1
+                    prev_tok = "["
+                    i += 1
+                    continue
+                if ch == "]" and bracket_depth > 0:
+                    bracket_depth -= 1
+                    prev_tok = "]"
+                    i += 1
+                    continue
+                if (
+                    ch == "="
+                    and nxt != "="
+                    and prev_tok not in ("=", "!", "<", ">")
+                    and type_brace_depth == 0
+                    and angle_depth == 0
+                    and bracket_depth == 0
+                ):
+                    saw_assign = True
+                    in_type_annot = False
+                    prev_tok = "="
+                    i += 1
+                    continue
+                if ch == ":" and type_brace_depth == 0 and angle_depth == 0 and bracket_depth == 0:
+                    in_type_annot = True
+                    prev_tok = ":"
+                    i += 1
+                    continue
+
+            if ch == "{":
+                if (
+                    type_brace_depth > 0
+                    or angle_depth > 0
+                    or bracket_depth > 0
+                    or (in_type_annot and prev_tok in _JS_TYPE_EXPECT_PREV)
+                ):
+                    type_brace_depth += 1
+                    prev_tok = "{"
+                else:
+                    in_type_annot = False
+                    depth = 1
+                    saw_open = True
+                i += 1
+                continue
+            if ch == "}":
+                if type_brace_depth > 0:
+                    type_brace_depth -= 1
+                    prev_tok = "}"
+                i += 1
+                continue
+            if (
+                ch == ";"
+                and type_brace_depth == 0
+                and angle_depth == 0
+                and bracket_depth == 0
+            ):
                 return lno
+            if not ch.isspace():
+                prev_tok = ch
             i += 1
         # Reset single/double quoted strings at EOL (template literals may span lines)
         if in_str in ("'", '"'):
             in_str = None
-        if not saw_open and paren_depth == 0 and lno == s_ln:
+        if (
+            not saw_open
+            and paren_depth == 0
+            and type_brace_depth == 0
+            and angle_depth == 0
+            and bracket_depth == 0
+            and saw_arrow
+            and lno == s_ln
+        ):
             stripped = line.rstrip()
             if "=>" in stripped and not stripped.endswith(("=>", "(", ",", "?", ":", "+", "&&", "||", "{")):
                 return lno
@@ -543,7 +689,7 @@ def _parse_js_ts_index_rows_checked(
     sym_rows: list[tuple[str, int, int, str, str, str, int, int, int, str]] = []
     call_rows: list[tuple[str, str, int, str]] = []
     try:
-        lines = fpath.read_text(encoding="utf-8", errors="replace").splitlines()
+        lines = _split_physical_lines(fpath.read_bytes().decode("utf-8", errors="replace"))
     except OSError:
         return False, sym_rows, call_rows
 
@@ -600,6 +746,10 @@ def _ensure_symwal_repo_indexed(
     repo_conn: sqlite3.Connection, repo_root: Path, force: bool = False
 ) -> tuple[int, int, int]:
     """Incrementally index both `.py` (full AST) and `.js/.ts` (declarations + call edges) by `(mtime_ns, size)`."""
+    fmt_ver = None
+    with contextlib.suppress(sqlite3.Error):
+        fmt_ver = repo_conn.execute("SELECT value FROM main.meta WHERE key='index_format_v'").fetchone()
+    needs_reset = bool(force or not fmt_ver or str(fmt_ver[0]) != _INDEX_FORMAT_VERSION)
     existing = {
         r[0]: (int(r[1]), int(r[2]))
         for r in repo_conn.execute("SELECT filepath, mtime_ns, size FROM files").fetchall()
@@ -638,7 +788,7 @@ def _ensure_symwal_repo_indexed(
     changed = [
         rel
         for rel, (m_ns, sz, _p) in disk_files.items()
-        if force or existing.get(rel) != (m_ns, sz)
+        if needs_reset or existing.get(rel) != (m_ns, sz)
     ]
 
     # Parse all changed files BEFORE opening any SQLite write lock
@@ -661,18 +811,23 @@ def _ensure_symwal_repo_indexed(
         new_files.append((rel, m_ns, sz))
 
     has_fts = _has_fts5(repo_conn)
-    dirty_db = bool(force or removed or parsed_changed)
+    dirty_db = bool(needs_reset or removed or parsed_changed)
     was_in_tx = repo_conn.in_transaction
     sp_name = "symwal_repo_idx_sp"
     try:
         if was_in_tx:
             repo_conn.execute(f"SAVEPOINT {sp_name}")
-        if force:
+        if needs_reset:
             if has_fts:
                 repo_conn.execute("DELETE FROM symbols_fts")
             repo_conn.execute("DELETE FROM symbols")
             repo_conn.execute("DELETE FROM calls")
             repo_conn.execute("DELETE FROM files")
+            with contextlib.suppress(sqlite3.Error):
+                repo_conn.execute(
+                    "INSERT OR REPLACE INTO main.meta(key, value) VALUES ('index_format_v', ?)",
+                    (_INDEX_FORMAT_VERSION,),
+                )
             _invalidate_stale_seen_peeks(repo_conn, set(existing) | set(parsed_changed))
         elif removed or parsed_changed:
             dirty_all = list(removed) + parsed_changed
@@ -684,6 +839,9 @@ def _ensure_symwal_repo_indexed(
                 repo_conn.execute("DELETE FROM calls WHERE caller_file = ?", (rel,))
                 if rel in removed:
                     repo_conn.execute("DELETE FROM files WHERE filepath = ?", (rel,))
+
+        # Backfill any previously unindexed untouched symbols BEFORE inserting incremental dirty rows
+        rebuilt_fts = False if needs_reset else _rebuild_symbols_fts_if_needed(repo_conn)
 
         if new_syms:
             repo_conn.executemany(
@@ -716,7 +874,6 @@ def _ensure_symwal_repo_indexed(
                         "INSERT INTO symbols_fts(sym_id, filepath, qualname, tokens, signature) VALUES (?, ?, ?, ?, ?)",
                         [(str(r[0]), r[1], r[2], r[3], r[4]) for r in inserted],
                     )
-        rebuilt_fts = _rebuild_symbols_fts_if_needed(repo_conn)
         if was_in_tx:
             repo_conn.execute(f"RELEASE SAVEPOINT {sp_name}")
         elif dirty_db or rebuilt_fts or repo_conn.in_transaction:

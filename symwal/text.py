@@ -31,21 +31,35 @@ _GUTTER_STMT_RE = re.compile(
 
 
 def _split_physical_lines(text: str) -> list[str]:
-    """Split text strictly on CRLF/LF (preserving `\\x0c`/`\\u2028` inside lines so indices match Python AST lineno)."""
+    """Split text strictly on CRLF/LF/CR (preserving `\\x0c`/`\\u2028` inside lines so indices match Python AST lineno)."""
     if not text:
         return []
     if text.endswith("\r\n"):
         text = text[:-2]
-    elif text.endswith("\n"):
+    elif text.endswith(("\n", "\r")):
         text = text[:-1]
-    return re.split(r"\r\n|\n", text)
+    return re.split(r"\r\n|\n|\r", text)
+
+
+def _starts_with_int_bitor(node: ast.expr) -> bool:
+    """Return True when an expression starts with an integer bitwise-OR chain (including inside ternary/compare/boolop)."""
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
+        return (
+            isinstance(node.left, ast.Constant)
+            and isinstance(node.left.value, int)
+            and not isinstance(node.left.value, bool)
+        ) or _starts_with_int_bitor(node.left)
+    if isinstance(node, ast.IfExp):
+        return _starts_with_int_bitor(node.body)
+    if isinstance(node, ast.BoolOp) and node.values:
+        return _starts_with_int_bitor(node.values[0])
+    if isinstance(node, ast.Compare):
+        return _starts_with_int_bitor(node.left)
+    return False
 
 
 def _looks_like_dict_literal_slice(text: str, non_empty: list[str], target_start_line: int, first_num: int) -> bool:
     """Return True when sequential `N: ...` lines parse as valid dict entries rather than code gutter lines."""
-    bodies = [re.sub(r"^[ \t]*\d{1,5}: ?", "", ln.rstrip("\r\n"), count=1) for ln in non_empty]
-    if any(_GUTTER_STMT_RE.match(b.lstrip()) for b in bodies):
-        return False
     # Flush-left gutter with indented code block matching target_start_line is genuine code gutter
     if target_start_line > 0 and first_num == target_start_line and all(
         re.match(r"^\d{1,5}:[ ]{2,}", ln) for ln in non_empty
@@ -60,6 +74,7 @@ def _looks_like_dict_literal_slice(text: str, non_empty: list[str], target_start
             len(tree.body) == 1
             and isinstance(tree.body[0], ast.Expr)
             and isinstance(tree.body[0].value, ast.Dict)
+            and tree.body[0].value.keys
         ):
             return True
     return False
@@ -67,9 +82,6 @@ def _looks_like_dict_literal_slice(text: str, non_empty: list[str], target_start
 
 def _looks_like_bitwise_expr_slice(text: str, non_empty: list[str], target_start_line: int, first_num: int) -> bool:
     """Return True when sequential `N | ...` lines parse as bitwise OR expressions rather than pipe gutter lines."""
-    bodies = [re.sub(r"^[ \t]*\d{1,5}[ \t]*\| ?", "", ln.rstrip("\r\n"), count=1) for ln in non_empty]
-    if any(_GUTTER_STMT_RE.match(b.lstrip()) for b in bodies):
-        return False
     if target_start_line > 0 and first_num == target_start_line and all(
         re.match(r"^\d{1,5}[ \t]*\|[ ]{2,}", ln) for ln in non_empty
     ):
@@ -84,10 +96,7 @@ def _looks_like_bitwise_expr_slice(text: str, non_empty: list[str], target_start
             and isinstance(tree.body[0], ast.Expr)
             and isinstance(tree.body[0].value, (ast.List, ast.Tuple))
             and tree.body[0].value.elts
-            and all(
-                isinstance(el, ast.BinOp) and isinstance(el.op, ast.BitOr)
-                for el in tree.body[0].value.elts
-            )
+            and all(_starts_with_int_bitor(el) for el in tree.body[0].value.elts)
         ):
             return True
     return False
@@ -126,7 +135,9 @@ def _strip_gutter_line_numbers(text: str, target_start_line: int = 0) -> str:
         return text
     if len(pipe_nums) == 1 and target_start_line > 0 and pipe_nums[0] == target_start_line:
         body0 = re.sub(r"^[ \t]*\d{1,5}[ \t]*\| ?", "", non_empty[0].rstrip("\r\n"), count=1).lstrip()
-        if _GUTTER_STMT_RE.match(body0):
+        if _GUTTER_STMT_RE.match(body0) and not _looks_like_bitwise_expr_slice(
+            text, non_empty, target_start_line, pipe_nums[0]
+        ):
             return "".join(re.sub(r"^[ \t]*\d{1,5}[ \t]*\| ?", "", ln, count=1) for ln in lines)
         return text
 
@@ -143,7 +154,9 @@ def _strip_gutter_line_numbers(text: str, target_start_line: int = 0) -> str:
         return text
     if len(colon_nums) == 1 and target_start_line > 0 and colon_nums[0] == target_start_line:
         body0 = re.sub(r"^[ \t]*\d{1,5}: ?", "", non_empty[0].rstrip("\r\n"), count=1).lstrip()
-        if _GUTTER_STMT_RE.match(body0):
+        if _GUTTER_STMT_RE.match(body0) and not _looks_like_dict_literal_slice(
+            text, non_empty, target_start_line, colon_nums[0]
+        ):
             return "".join(re.sub(r"^[ \t]*\d{1,5}: ?", "", ln, count=1) for ln in lines)
     return text
 

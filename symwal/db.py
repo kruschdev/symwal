@@ -142,20 +142,26 @@ def _has_fts5(conn: sqlite3.Connection) -> bool:
 
 
 def _rebuild_symbols_fts_if_needed(conn: sqlite3.Connection) -> bool:
-    """If FTS5 is enabled and `symbols` has rows while `symbols_fts` is empty, backfill `symbols_fts`."""
+    """If FTS5 is enabled and `symbols_fts` is missing or out-of-sync with `symbols`, rebuild `symbols_fts`."""
     if not _has_fts5(conn):
         return False
     try:
-        sym_cnt = int(conn.execute("SELECT COUNT(*) FROM symbols").fetchone()[0])
-        if sym_cnt <= 0:
+        sym_stats = conn.execute(
+            "SELECT COUNT(*), COALESCE(MIN(id), 0), COALESCE(MAX(id), 0), COALESCE(SUM(id), 0) FROM symbols"
+        ).fetchone()
+        fts_stats = conn.execute(
+            "SELECT COUNT(*), COALESCE(MIN(CAST(sym_id AS INTEGER)), 0), "
+            "COALESCE(MAX(CAST(sym_id AS INTEGER)), 0), COALESCE(SUM(CAST(sym_id AS INTEGER)), 0) FROM symbols_fts"
+        ).fetchone()
+        if sym_stats == fts_stats:
             return False
-        fts_cnt = int(conn.execute("SELECT COUNT(*) FROM symbols_fts").fetchone()[0])
-        if fts_cnt > 0:
-            return False
-        conn.execute(
-            "INSERT INTO symbols_fts(sym_id, filepath, qualname, tokens, signature) "
-            "SELECT CAST(id AS TEXT), filepath, qualname, tokens, signature FROM symbols"
-        )
+        sym_cnt = int(sym_stats[0]) if sym_stats else 0
+        conn.execute("DELETE FROM symbols_fts")
+        if sym_cnt > 0:
+            conn.execute(
+                "INSERT INTO symbols_fts(sym_id, filepath, qualname, tokens, signature) "
+                "SELECT CAST(id AS TEXT), filepath, qualname, tokens, signature FROM symbols"
+            )
         return True
     except sqlite3.Error:
         return False

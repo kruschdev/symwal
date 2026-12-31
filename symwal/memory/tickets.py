@@ -25,10 +25,14 @@ def write_ticket_superseding(
     diff_stat = diff_out.strip()[:160] if diff_ok else "(git diff unavailable)"
 
     was_in_tx = conn.in_transaction
+    started_tx = False
     sp_name = "symwal_ticket_sp"
     try:
         if was_in_tx:
             conn.execute(f"SAVEPOINT {sp_name}")
+        else:
+            conn.execute("BEGIN IMMEDIATE")
+            started_tx = True
 
         spec_hashes: dict[str, str] = {}
         with contextlib.suppress(sqlite3.Error, ValueError, TypeError):
@@ -51,7 +55,7 @@ def write_ticket_superseding(
         if not canonical_text:
             if was_in_tx:
                 conn.execute(f"RELEASE SAVEPOINT {sp_name}")
-            elif conn.in_transaction:
+            elif started_tx and conn.in_transaction:
                 conn.commit()
             return get_ticket_lineage(conn)
 
@@ -84,7 +88,7 @@ def write_ticket_superseding(
                     )
                 if was_in_tx:
                     conn.execute(f"RELEASE SAVEPOINT {sp_name}")
-                else:
+                elif started_tx:
                     conn.commit()
                 return get_ticket_lineage(conn)
             last_attempt = conn.execute("SELECT outcome, note FROM attempts ORDER BY id DESC LIMIT 1").fetchone()
@@ -113,7 +117,7 @@ def write_ticket_superseding(
             )
         if was_in_tx:
             conn.execute(f"RELEASE SAVEPOINT {sp_name}")
-        else:
+        elif started_tx:
             conn.commit()
         return get_ticket_lineage(conn)
     except BaseException:
@@ -121,7 +125,7 @@ def write_ticket_superseding(
             with contextlib.suppress(sqlite3.Error):
                 conn.execute(f"ROLLBACK TO SAVEPOINT {sp_name}")
                 conn.execute(f"RELEASE SAVEPOINT {sp_name}")
-        elif conn.in_transaction:
+        elif started_tx and conn.in_transaction:
             with contextlib.suppress(sqlite3.Error):
                 conn.rollback()
         raise

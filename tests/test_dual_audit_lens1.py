@@ -1,9 +1,11 @@
-"""Regression tests for R01 Dual-Family Audit Lens 1 P0/P1 fixes."""
+"""Regression tests for R01 & R02 Dual-Family Audit Lens 1 P0/P1 fixes."""
 
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
+import os
 import sqlite3
 import subprocess
 import types
@@ -11,18 +13,27 @@ from pathlib import Path
 
 import pytest
 
-from symwal.config import _baseline_ref, _run_git, sanitize_model_slug, workspace_hash
+from symwal.config import (
+    _baseline_ref,
+    _run_git,
+    normalize_model_id,
+    sanitize_model_slug,
+    workspace_hash,
+)
 from symwal.db import _ensure_memories_table, _ensure_skill_cards_seeded, open_db
 from symwal.graph import ast_cache
 from symwal.graph import bundle as bundle_mod
 from symwal.graph.indexer import (
     _ensure_symwal_repo_indexed,
+    _find_js_body_end_line,
     _parse_js_ts_index_rows,
     ensure_indexed,
 )
 from symwal.graph.ppr import compute_ppr_bridges
 from symwal.graph.spans import fast_literal_grep, read_span
 from symwal.memory.context import (
+    _parse_diff_added_by_file,
+    _replace_exact_anchor_ref,
     hl_context_health,
     hl_context_nudge,
     hl_context_remember,
@@ -37,6 +48,7 @@ from symwal.text import (
     _compute_span_sha256,
     _hash_file_span,
     _parse_anchor_spec,
+    _split_physical_lines,
     _strip_gutter_line_numbers,
     _strip_span_key,
 )
@@ -844,3 +856,620 @@ def test_finding12_memory_fts_concurrency_retrieve_shift_nudge_and_tickets(
         # Exact same long spec does NOT supersede again
         t2_dup = write_ticket_superseding(conn, repo, {"work_items": long_prefix + "_V2"})
         assert t2_dup["active_ticket"]["ticket_id"] == 2
+
+
+# ---------------------------------------------------------------------------
+# R02 P0/P1 Regression Tests (Lens 1)
+# ---------------------------------------------------------------------------
+
+
+def test_r02_01_exact_key_before_case_fold_and_fsencode_workspace_hash(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    profiles_file = tmp_path / "profiles_r02.json"
+    profiles_file.write_text(
+        json.dumps(
+            {
+                "models": {
+                    "Team/Model": {"context_tokens": 16384},
+                    "team/model": {"context_tokens": 32768},
+                    "Unique/Solo": {"context_tokens": 16384},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("SYMWAL_PROFILES_FILE", str(profiles_file))
+
+    # Exact match beats case-folding
+    assert normalize_model_id("Team/Model") == "Team/Model"
+    assert normalize_model_id("team/model") == "team/model"
+    # Distinct colliding configured profiles get distinct suffixed slugs
+    s_upper = sanitize_model_slug("Team/Model")
+    s_lower = sanitize_model_slug("team/model")
+    assert s_upper != s_lower
+    assert s_upper.lower() != s_lower.lower()
+    # Non-ambiguous case-fold still works & unique configured profile stays unsuffixed
+    assert normalize_model_id("unique/solo") == "Unique/Solo"
+    assert sanitize_model_slug("unique/solo") == "Unique_Solo"
+    # Ambiguous case-folded lookup raises ValueError instead of silently collapsing
+    with pytest.raises(ValueError, match="Ambiguous"):
+        normalize_model_id("TEAM/MODEL")
+
+    # Surrogate-escaped POSIX path never raises UnicodeEncodeError in workspace_hash
+    raw_dir_bytes = os.fsencode(tmp_path) + b"/repo_\xff_nonutf8"
+    os.makedirs(raw_dir_bytes, exist_ok=True)
+    surrogate_path = Path(os.fsdecode(raw_dir_bytes))
+    ws_h = workspace_hash(surrogate_path)
+    assert len(ws_h) == 12 and all(c in "0123456789abcdef" for c in ws_h)
+
+
+def test_r02_02_gutter_stripping_dict_and_bitwise_ternary_precedence() -> None:
+    # Dict literal using soft keyword `match` must be preserved (not stripped into a set)
+    dict_match = "1: match or 'none',\n2: 'other',"
+    assert _strip_gutter_line_numbers(dict_match) == dict_match
+    assert _strip_gutter_line_numbers(dict_match, target_start_line=1) == dict_match
+    assert _strip_gutter_line_numbers("1: match or 'none',", target_start_line=1) == "1: match or 'none',"
+
+    # Bitwise expressions inside conditional expressions must be preserved
+    bitwise_ifexp = "1 | READ if active else 0,\n2 | WRITE if active else 0,"
+    assert _strip_gutter_line_numbers(bitwise_ifexp) == bitwise_ifexp
+    assert _strip_gutter_line_numbers(bitwise_ifexp, target_start_line=1) == bitwise_ifexp
+    assert (
+        _strip_gutter_line_numbers("1 | match if active else 0,", target_start_line=1)
+        == "1 | match if active else 0,"
+    )
+
+    # Real statement gutters (including actual `match` statements) still stripped
+    real_match_gutter = "1: match status:\n2:     case 200:\n3:         return True"
+    assert (
+        _strip_gutter_line_numbers(real_match_gutter, target_start_line=1)
+        == "match status:\n    case 200:\n        return True"
+    )
+    real_pipe_gutter = "10 | def compute(x):\n11 |     return x + 1"
+    assert _strip_gutter_line_numbers(real_pipe_gutter) == "def compute(x):\n    return x + 1"
+
+
+def test_r02_03_unified_physical_line_splitter_cr_lf_crlf(tmp_path: Path) -> None:
+    # Bare CR splits lines while embedded \x0c and \u2028 stay inside line 1
+    assert _split_physical_lines("a\x0cb\u2028c\rdef f():\r    return 1\r") == [
+        "a\x0cb\u2028c",
+        "def f():",
+        "    return 1",
+    ]
+    assert _split_physical_lines("a\r\nb\r\n") == ["a", "b"]
+    assert _split_physical_lines("a\rb") == ["a", "b"]
+
+    repo = tmp_path / "repo_r02_cr"
+    (repo / "pkg").mkdir(parents=True)
+    # Bare-CR Python file with embedded \x0c and \u2028 on line 1
+    py_bytes = "HEADER = 'a\x0cb\u2028c'\rdef cr_target():\r    return 'CR_NEEDLE_TOK'\r".encode()
+    (repo / "pkg" / "cr_mod.py").write_bytes(py_bytes)
+
+    span_out = read_span(repo, "pkg/cr_mod.py", 2, 3, fold_docstrings=False)
+    assert "2: def cr_target():" in span_out
+    assert "3:     return 'CR_NEEDLE_TOK'" in span_out
+
+    grep_hits = fast_literal_grep(repo, ["CR_NEEDLE_TOK"])
+    assert grep_hits == ["pkg/cr_mod.py:3: return 'CR_NEEDLE_TOK'"]
+
+    h1 = _compute_span_sha256(repo, "pkg/cr_mod.py", 2, 3)
+    h2 = _hash_file_span(repo, "pkg/cr_mod.py", 2, 3)
+    assert h1 and h1 == h2
+
+    # JS/TS file with embedded \x0c and \u2028 on line 1 + bare-CR line endings agrees on line 2
+    js_path = repo / "pkg" / "cr_js.ts"
+    js_path.write_bytes("const hdr = 'a\x0cb\u2028c';\rexport function jsCrTarget() {\r  return 1;\r}\r".encode())
+    js_syms, _ = _parse_js_ts_index_rows(js_path, "pkg/cr_js.ts")
+    assert any(s[4] == "jsCrTarget" and s[6] == 2 and s[8] == 4 for s in js_syms)
+
+
+def test_r02_04_fts5_incremental_backfill_and_format_version_upgrade(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    iso_tmp = tmp_path / "tmp_r02_4"
+    iso_tmp.mkdir()
+    monkeypatch.setattr("symwal.db.tempfile.gettempdir", lambda: str(iso_tmp))
+
+    repo = tmp_path / "repo_r02_4"
+    (repo / "pkg").mkdir(parents=True)
+    (repo / "pkg" / "a.py").write_text("def alpha_old():\n    return 1\n", encoding="utf-8")
+    (repo / "pkg" / "b.py").write_text("def beta_old():\n    return 2\n", encoding="utf-8")
+
+    conn, _ = open_db(repo)
+    with contextlib.closing(conn):
+        ensure_indexed(conn, repo, force=True)
+        assert conn.execute("SELECT value FROM main.meta WHERE key='index_format_v'").fetchone() == ("2",)
+
+        # 1. Wipe symbols_fts (or leave it partial), add 1 new file, run incremental ensure_indexed:
+        # adding the 1 new file must NOT suppress backfilling alpha_old & beta_old!
+        conn.execute("DELETE FROM symbols_fts")
+        conn.commit()
+        (repo / "pkg" / "c.py").write_text("def gamma_new():\n    return 3\n", encoding="utf-8")
+        ensure_indexed(conn, repo, force=False)
+        fts_quals = {r[0] for r in conn.execute("SELECT qualname FROM symbols_fts").fetchall()}
+        assert {"alpha_old", "beta_old", "gamma_new"} <= fts_quals
+        assert (
+            conn.execute("SELECT COUNT(*) FROM symbols_fts").fetchone()[0]
+            == conn.execute("SELECT COUNT(*) FROM symbols").fetchone()[0]
+        )
+
+        # Partial FTS5 drift (1 row deleted) also reconciled on incremental _ensure_symwal_repo_indexed
+        conn.execute("DELETE FROM symbols_fts WHERE qualname = 'alpha_old'")
+        conn.commit()
+        (repo / "pkg" / "d.py").write_text("def delta_new():\n    return 4\n", encoding="utf-8")
+        _ensure_symwal_repo_indexed(conn, repo, force=False)
+        fts_quals2 = {r[0] for r in conn.execute("SELECT qualname FROM symbols_fts").fetchall()}
+        assert {"alpha_old", "beta_old", "gamma_new", "delta_new"} <= fts_quals2
+        assert (
+            conn.execute("SELECT COUNT(*) FROM symbols_fts").fetchone()[0]
+            == conn.execute("SELECT COUNT(*) FROM symbols").fetchone()[0]
+        )
+
+        # 2. Simulate pre-R01 SQLite index (no index_format_v, stale symbols for BOM+match file)
+        bom_p = repo / "pkg" / "bom_upgrade.py"
+        bom_p.write_bytes(b"\xef\xbb\xbfmatch 1:\n    case 1:\n        def upgraded_match_fn():\n            return 7\n")
+        st = bom_p.stat()
+        conn.execute(
+            "INSERT OR REPLACE INTO files(filepath, mtime_ns, size) VALUES (?, ?, ?)",
+            ("pkg/bom_upgrade.py", st.st_mtime_ns, st.st_size),
+        )
+        conn.execute("DELETE FROM main.meta WHERE key='index_format_v'")
+        conn.commit()
+        # Without force=True, ensure_indexed detects missing index_format_v and performs clean one-time rebuild
+        ensure_indexed(conn, repo, force=False)
+        assert conn.execute("SELECT value FROM main.meta WHERE key='index_format_v'").fetchone() == ("2",)
+        assert (
+            conn.execute("SELECT 1 FROM symbols WHERE qualname='upgraded_match_fn'").fetchone()
+            is not None
+        )
+
+        # Same upgrade trigger for _ensure_symwal_repo_indexed when index_format_v == '1'
+        conn.execute("INSERT OR REPLACE INTO main.meta(key, value) VALUES ('index_format_v', '1')")
+        conn.execute("DELETE FROM symbols WHERE qualname='upgraded_match_fn'")
+        conn.commit()
+        _, _, parsed_n = _ensure_symwal_repo_indexed(conn, repo, force=False)
+        assert parsed_n >= 1
+        assert conn.execute("SELECT value FROM main.meta WHERE key='index_format_v'").fetchone() == ("2",)
+        assert (
+            conn.execute("SELECT 1 FROM symbols WHERE qualname='upgraded_match_fn'").fetchone()
+            is not None
+        )
+        # Second warm call does not re-parse unchanged files
+        _, _, parsed_warm = _ensure_symwal_repo_indexed(conn, repo, force=False)
+        assert parsed_warm == 0
+
+
+def test_r02_05_ast_enclosing_call_isolation_and_ts_balanced_body(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    iso_tmp = tmp_path / "tmp_r02_5"
+    iso_tmp.mkdir()
+    monkeypatch.setattr("symwal.db.tempfile.gettempdir", lambda: str(iso_tmp))
+
+    repo = tmp_path / "repo_r02_5"
+    (repo / "pkg").mkdir(parents=True)
+    (repo / "pkg" / "nested_calls.py").write_text(
+        "def outer():\n"
+        "    @fn_deco()\n"
+        "    def inner(x=fn_default(), *, y=fn_kw_default()):\n"
+        "        return hidden_fn_body()\n"
+        "    @async_deco()\n"
+        "    async def ainner(z=async_default()):\n"
+        "        return hidden_async_body()\n"
+        "    @cls_deco()\n"
+        "    class InnerCls(make_base(), metaclass=make_meta()):\n"
+        "        field = hidden_cls_body()\n"
+        "    lam = lambda a=lam_default(): hidden_lam_body()\n"
+        "    return direct_call()\n",
+        encoding="utf-8",
+    )
+
+    conn, _ = open_db(repo)
+    with contextlib.closing(conn):
+        ensure_indexed(conn, repo, force=True)
+        callees = {
+            r[0]
+            for r in conn.execute(
+                "SELECT callee_name FROM calls WHERE caller_file='pkg/nested_calls.py' AND caller_qual='outer'"
+            ).fetchall()
+        }
+        for expected in (
+            "fn_deco",
+            "fn_default",
+            "fn_kw_default",
+            "async_deco",
+            "async_default",
+            "cls_deco",
+            "make_base",
+            "make_meta",
+            "lam_default",
+            "direct_call",
+        ):
+            assert expected in callees, f"Expected enclosing call {expected!r} in {callees}"
+        for forbidden in (
+            "hidden_fn_body",
+            "hidden_async_body",
+            "hidden_cls_body",
+            "hidden_lam_body",
+        ):
+            assert forbidden not in callees, f"Nested body call {forbidden!r} leaked into outer"
+
+    # TS destructuring params + inline object return type + multiline object return type
+    ts_file = repo / "pkg" / "service.ts"
+    ts_file.write_text(
+        "export function getUser({ id }: { id: number }): { name: string } {\n"
+        "  const rec = loadRecord(id);\n"
+        "  return { name: rec };\n"
+        "}\n"
+        "\n"
+        "topLevelAfterGetUser();\n"
+        "\n"
+        "export const formatUser = ({ id }: { id: number }): { name: string } => {\n"
+        "  return normalizeName(id);\n"
+        "};\n"
+        "\n"
+        "topLevelAfterArrow();\n"
+        "\n"
+        "class Repo {\n"
+        "  async fetchItem({ id }: { id: number }): { name: string } {\n"
+        "    return readStore(id);\n"
+        "  }\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    ts_syms, ts_calls = _parse_js_ts_index_rows(ts_file, "pkg/service.ts")
+    sym_bounds = {s[4]: (s[6], s[8]) for s in ts_syms}
+    assert sym_bounds["getUser"] == (1, 4)
+    assert sym_bounds["formatUser"] == (8, 10)
+    assert sym_bounds["fetchItem"] == (15, 17)
+
+    calls_by_caller: dict[str, set[str]] = {}
+    for _fp, caller, _ln, callee in ts_calls:
+        calls_by_caller.setdefault(caller, set()).add(callee)
+    assert "loadRecord" in calls_by_caller.get("getUser", set())
+    assert "topLevelAfterGetUser" not in calls_by_caller.get("getUser", set())
+    assert "normalizeName" in calls_by_caller.get("formatUser", set())
+    assert "topLevelAfterArrow" not in calls_by_caller.get("formatUser", set())
+    assert "readStore" in calls_by_caller.get("fetchItem", set())
+
+    # Multi-line params + multi-line object return type containing `;` inside type braces
+    ml_lines = [
+        "export function buildItem(",
+        "  { id }: { id: number },",
+        "): {",
+        "  name: string;",
+        "} {",
+        "  return makeItem(id);",
+        "}",
+        "trailingCall();",
+    ]
+    assert _find_js_body_end_line(ml_lines, 1, len(ml_lines)) == 7
+
+
+def test_r02_06_ast_cache_delegation_and_broad_except_invalidation(
+    tmp_path: Path,
+) -> None:
+    # 1. _cached_unresolved_globals delegates directly (passing repo_root) without unversioned undef:<digest> cache
+    seen_calls: list[tuple[str, str, Path | None]] = []
+
+    def fake_orig_undef(
+        src: str, filename: str = "<module>", repo_root: Path | None = None
+    ) -> dict[str, tuple[str, int]]:
+        seen_calls.append((src, filename, repo_root))
+        return {"missing_sym": ("top", 1)}
+
+    fake_mod = types.SimpleNamespace(_unresolved_globals_with_scope_lines=fake_orig_undef)
+    ast_cache._UNDEF_GLOBALS_CACHE.clear()
+    ast_cache._install_sw_core_ast_caches(fake_mod)
+
+    res1 = fake_mod._unresolved_globals_with_scope_lines("x = missing_sym\n", "a.py", repo_root=tmp_path)
+    res2 = fake_mod._unresolved_globals_with_scope_lines("x = missing_sym\n", "a.py", repo_root=tmp_path)
+    assert res1 == {"missing_sym": ("top", 1)}
+    assert res2 == {"missing_sym": ("top", 1)}
+    assert len(seen_calls) == 2  # delegated directly; not intercepted by unversioned wrapper
+    assert seen_calls[0][2] == tmp_path
+    assert len(ast_cache._UNDEF_GLOBALS_CACHE) == 0
+
+    # Legacy 2-arg callable without repo_root also works cleanly
+    legacy_calls: list[tuple[str, str]] = []
+
+    def legacy_undef(src: str, filename: str = "<module>") -> dict[str, tuple[str, int]]:
+        legacy_calls.append((src, filename))
+        return {}
+
+    legacy_mod = types.SimpleNamespace(_unresolved_globals_with_scope_lines=legacy_undef)
+    ast_cache._install_sw_core_ast_caches(legacy_mod)
+    assert legacy_mod._unresolved_globals_with_scope_lines("x = 1\n", "b.py", repo_root=tmp_path) == {}
+    assert legacy_calls == [("x = 1\n", "b.py")]
+
+    # 2. _cached_extract_jit_ast_playbook reads digest-qualified versioned _JIT_FILE_SUMMARY_CACHE
+    #    and recognizes parenthesized `except (ValueError, Exception):` in fallback regex
+    repo = tmp_path / "repo_r02_6"
+    (repo / "mypkg").mkdir(parents=True)
+    tuple_exc_file = repo / "mypkg" / "disp_tuple.py"
+    tuple_exc_file.write_text(
+        "def run():\n    try:\n        return 1\n    except (ValueError, Exception):\n        return 0\n",
+        encoding="utf-8",
+    )
+    str_only_file = repo / "mypkg" / "disp_str.py"
+    str_only_src = 'MSG = "except Exception: not real"\n'
+    str_only_file.write_text(str_only_src, encoding="utf-8")
+
+    jit_call_cnt = {"n": 0}
+
+    def fake_jit(repo_root: Path, rel_paths: list[str], for_implementer: bool = False) -> dict[str, object]:
+        jit_call_cnt["n"] += 1
+        return {"call_n": jit_call_cnt["n"]}
+
+    jit_mod = types.SimpleNamespace(extract_jit_ast_playbook=fake_jit)
+    ast_cache._JIT_PLAYBOOK_CACHE.clear()
+    ast_cache._JIT_FILE_SUMMARY_CACHE.clear()
+    ast_cache._install_sw_core_ast_caches(jit_mod)
+
+    # Fallback regex catches parenthesized `except (ValueError, Exception):` -> not cached
+    r_t1 = jit_mod.extract_jit_ast_playbook(repo, ["mypkg/disp_tuple.py"])
+    r_t2 = jit_mod.extract_jit_ast_playbook(repo, ["mypkg/disp_tuple.py"])
+    assert r_t1["call_n"] == 1 and r_t2["call_n"] == 2
+
+    # Digest-qualified versioned key with AST `has_broad_except=False` IS trusted & cached
+    str_digest = hashlib.blake2b(str_only_src.encode("utf-8"), digest_size=16).digest()
+    ast_cache._JIT_FILE_SUMMARY_CACHE[(str_digest, "py3.12:s2:mypkg/disp_str.py")] = {
+        "has_broad_except": False
+    }
+    r_s1 = jit_mod.extract_jit_ast_playbook(repo, ["mypkg/disp_str.py"])
+    r_s2 = jit_mod.extract_jit_ast_playbook(repo, ["mypkg/disp_str.py"])
+    assert r_s1["call_n"] == r_s2["call_n"]
+
+    # Digest-qualified versioned key with AST `has_broad_except=True` suppresses caching
+    ast_cache._JIT_PLAYBOOK_CACHE.clear()
+    ast_cache._JIT_FILE_SUMMARY_CACHE[(str_digest, "py3.12:s2:mypkg/disp_str.py")] = {
+        "has_broad_except": True
+    }
+    r_b1 = jit_mod.extract_jit_ast_playbook(repo, ["mypkg/disp_str.py"])
+    r_b2 = jit_mod.extract_jit_ast_playbook(repo, ["mypkg/disp_str.py"])
+    assert r_b2["call_n"] == r_b1["call_n"] + 1
+
+
+def test_r02_07_docs_case_insensitive_locale_pruning(tmp_path: Path) -> None:
+    repo = tmp_path / "repo_r02_7"
+    for d in ("en", "EN", "api", "pt-BR", "zh-Hans", "DE"):
+        p = repo / "docs" / d
+        p.mkdir(parents=True, exist_ok=True)
+        (p / "doc.md").write_text(f"LOCALE_NEEDLE_{d}\n", encoding="utf-8")
+
+    hits = fast_literal_grep(repo, ["LOCALE_NEEDLE_"], limit=20)
+    joined = "\n".join(hits)
+    assert "docs/en/doc.md" in joined
+    assert "docs/EN/doc.md" in joined
+    assert "docs/api/doc.md" in joined
+    assert "docs/pt-BR/doc.md" not in joined
+    assert "docs/zh-Hans/doc.md" not in joined
+    assert "docs/DE/doc.md" not in joined
+
+
+def test_r02_08_emitted_span_single_line_hard_exclude_silent_and_ppr_seed_reserve(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 1. _emitted_span_key returns None on single-line mid-line truncation
+    full_2 = "1: def big_handler(x):\n2:     return x"
+    assert bundle_mod._emitted_span_key("pkg/a.py", full_2, "1: def big", 1, 2) is None
+    assert bundle_mod._emitted_span_key("pkg/a.py", full_2, "1: def big...", 1, 2) is None
+    assert bundle_mod._emitted_span_key("pkg/a.py", "1: def big_handler(x):", "1: def big", 1, 1) is None
+    assert bundle_mod._emitted_span_key("pkg/a.py", "1: def f():...", "1: def f():...", 1, 1, truncated=True) is None
+    # Complete first line before newline IS recorded as 1-1
+    assert bundle_mod._emitted_span_key("pkg/a.py", full_2, "1: def big_handler(x):", 1, 2) == "pkg/a.py:1-1"
+
+    # 2. Exported hard-exclude helpers + filtering of silent_targets & JIT diagnostics
+    assert bundle_mod._extract_hard_excludes("foo --exclude=pkg/plugins/ --exclude legacy") == {
+        "pkg/plugins",
+        "legacy",
+    }
+    assert bundle_mod._is_hard_excluded_path("pkg/plugins/broken.py", {"pkg/plugins"}) is True
+    assert bundle_mod._is_hard_excluded_path("pkg/core.py", {"pkg/plugins"}) is False
+
+    iso_tmp = tmp_path / "tmp_r02_8"
+    iso_tmp.mkdir()
+    monkeypatch.setattr("symwal.db.tempfile.gettempdir", lambda: str(iso_tmp))
+
+    repo = tmp_path / "repo_r02_8"
+    (repo / "pkg" / "plugins").mkdir(parents=True)
+    (repo / "pkg" / "__init__.py").write_text("", encoding="utf-8")
+    (repo / "pkg" / "plugins" / "__init__.py").write_text("", encoding="utf-8")
+    (repo / "pkg" / "dispatcher.py").write_text(
+        "def dispatch_req_r02():\n"
+        "    try:\n"
+        "        return 1\n"
+        "    except Exception:\n"
+        "        return 0\n",
+        encoding="utf-8",
+    )
+    (repo / "pkg" / "plugins" / "broken.py").write_text(
+        "def broken_plug():\n    return undef_plug_r02()\n",
+        encoding="utf-8",
+    )
+
+    conn, _ = open_db(repo)
+    with contextlib.closing(conn):
+        ensure_indexed(conn, repo, force=True)
+        # Tight max_peek_chars=10 cuts line 1 mid-line -> must NOT mark seen_auto_peeks
+        b_tiny = bundle_mod.query_compound_bundle(conn, repo, "dispatch_req_r02", max_peek_chars=10)
+        assert b_tiny["auto_peek"]
+        seen_after_tiny = json.loads(
+            conn.execute("SELECT value FROM meta WHERE key='seen_auto_peeks'").fetchone()[0]
+        )
+        assert not any(s.startswith("pkg/dispatcher.py:") for s in seen_after_tiny)
+
+        # Excluding pkg/plugins suppresses silent_targets auto-peek, CRITICAL_SILENT_IMPORT_ROOT_CAUSE, and plugin guard
+        conn.execute("DELETE FROM meta WHERE key='seen_auto_peeks'")
+        conn.commit()
+        b_ex = bundle_mod.query_compound_bundle(
+            conn, repo, "dispatch_req_r02 --exclude=pkg/plugins", max_peek_chars=1200
+        )
+        assert "CRITICAL_SILENT_IMPORT_ROOT_CAUSE" not in b_ex
+        assert not any("pkg/plugins/broken.py" in k for k in b_ex["auto_peek"])
+        assert not any("pkg/plugins/broken.py" in str(g) for g in b_ex.get("jit_ast_guards", []))
+
+    # 3. Large-repo PPR reserves seed-definition file (`zzz/seed.py`) ahead of >90 alphabetical neighbor files
+    ppr_repo = tmp_path / "ppr_r02_seed"
+    ppr_repo.mkdir()
+    p_conn, _ = open_db(ppr_repo)
+    with contextlib.closing(p_conn):
+        sym_rows = [("zzz/seed.py", "z_seed_entry", "z seed entry", "def z_seed_entry()")]
+        call_rows: list[tuple[str, str, int, str]] = [
+            ("noise/pad.py", f"pad_{i}", i, "noop_fn") for i in range(10_050)
+        ]
+        for i in range(95):
+            fp = f"aaa/caller_{i:03d}.py"
+            fn = f"caller_fn_{i:03d}"
+            sym_rows.append((fp, fn, fn, f"def {fn}()"))
+            call_rows.append((fp, fn, 2, "z_seed_entry"))
+        for i in range(10):
+            fp = f"bbb/out_{i:03d}.py"
+            fn = f"outbound_fn_{i:03d}"
+            sym_rows.append((fp, fn, fn, f"def {fn}()"))
+            call_rows.append(("zzz/seed.py", "z_seed_entry", 3 + i, fn))
+        p_conn.executemany(
+            "INSERT INTO symbols(filepath, is_test, is_overload, kind, qualname, tokens, start_line, code_start_line, end_line, signature) "
+            "VALUES (?, 0, 0, 'function', ?, ?, 1, 1, 5, ?)",
+            sym_rows,
+        )
+        p_conn.executemany(
+            "INSERT INTO calls(caller_file, caller_qual, caller_line, callee_name) VALUES (?, ?, ?, ?)",
+            call_rows,
+        )
+        p_conn.commit()
+        bridges = compute_ppr_bridges(p_conn, ["z_seed_entry"], set(), limit=6)
+        assert bridges, "Seed zzz/seed.py must not be evicted by >90 alphabetical caller files"
+        joined = "\n".join(bridges)
+        assert "outbound_fn_" in joined or "caller_fn_" in joined
+
+
+def test_r02_09_memory_nudge_quoting_shift_retrieve_budget_and_ticket_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    iso_tmp = tmp_path / "tmp_r02_9"
+    iso_tmp.mkdir()
+    monkeypatch.setattr("symwal.db.tempfile.gettempdir", lambda: str(iso_tmp))
+
+    repo = tmp_path / "repo_r02_9"
+    _git_init(repo)
+    (repo / "pkg").mkdir()
+    (repo / "a.py").write_text("\n".join(f"x_{i} = {i}" for i in range(1, 20)) + "\n", encoding="utf-8")
+    (repo / "pkg" / "a.py").write_text("y = 1\n", encoding="utf-8")
+    cafe_path = repo / "caf\u00e9.py"
+    cafe_path.write_text("val = 1\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=repo, check=True)
+
+    # 1. _parse_diff_added_by_file decodes Git C-quoted octal UTF-8 filenames
+    quoted_diff = (
+        'diff --git "a/caf\\303\\251.py" "b/caf\\303\\251.py"\n'
+        '--- "a/caf\\303\\251.py"\n'
+        '+++ "b/caf\\303\\251.py"\n'
+        "@@ -1 +1 @@\n"
+        "-val = 1\n"
+        "+val = eval(x)\n"
+    )
+    added_map, touched = _parse_diff_added_by_file(quoted_diff)
+    assert "caf\u00e9.py" in touched
+    assert "eval(x)" in added_map["caf\u00e9.py"]
+
+    # 2. _replace_exact_anchor_ref enforces left path boundary
+    rewritten = _replace_exact_anchor_ref(
+        "compare pkg/a.py:10-12 and sub_a.py:10-12 with a.py:10-12",
+        "a.py",
+        10,
+        12,
+        "a.py:12-14",
+    )
+    assert "pkg/a.py:10-12" in rewritten
+    assert "sub_a.py:10-12" in rewritten
+    assert "with a.py:12-14" in rewritten
+
+    conn, _ = open_db(repo)
+    with contextlib.closing(conn):
+        # 3. hl_context_nudge with explicit diff_text & modified_files=None derives files from diff (no git calls!)
+        hl_context_remember(
+            conn,
+            repo,
+            category="invariant",
+            content="FORBID_TOKEN:eval( MUST_TOUCH:required.py",
+            anchor_spec="caf\u00e9.py:1-1",
+        )
+        orig_run_git = _run_git
+        monkeypatch.setattr(
+            "symwal.memory.context._run_git",
+            lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("git must not be called for explicit diff")),
+        )
+        monkeypatch.setattr(
+            "symwal.memory.context._run_git_bytes",
+            lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("git bytes must not be called for explicit diff")),
+        )
+        nudge_res = hl_context_nudge(conn, repo, diff_text=quoted_diff, modified_files=None)
+        assert any("eval(" in f for f in nudge_res)
+        assert any("required.py" in f for f in nudge_res)
+
+        # Workspace git diff --name-only -z handles UTF-8 filenames (`café.py`) cleanly
+        monkeypatch.setattr("symwal.memory.context._run_git", orig_run_git)
+        from symwal.config import _run_git_bytes
+
+        monkeypatch.setattr("symwal.memory.context._run_git_bytes", _run_git_bytes)
+        cafe_path.write_text("val = eval(99)\n", encoding="utf-8")
+        ws_nudge = hl_context_nudge(conn, repo)
+        assert any("eval(" in f for f in ws_nudge)
+        assert any("required.py" in f for f in ws_nudge)
+
+        # 4. hl_shift_span_memories preserves unrelated path suffix & stays atomic with BEGIN IMMEDIATE
+        conn.execute("DELETE FROM memories")
+        conn.commit()
+        sp_m = hl_context_remember(
+            conn,
+            repo,
+            category="span",
+            content="keep pkg/a.py:10-12 and shift a.py:10-12",
+            anchor_spec="a.py:10-12",
+        )
+        shift_trace: list[str] = []
+        conn.set_trace_callback(shift_trace.append)
+        try:
+            hl_shift_span_memories(conn, repo, "a.py", edit_start=11, edit_end=11, line_delta=2)
+        finally:
+            conn.set_trace_callback(None)
+        assert any(q.strip().upper().startswith("BEGIN IMMEDIATE") for q in shift_trace)
+        assert any("STATUS='ACTIVE'" in q.upper() and "UPDATE MEMORIES" in q.upper() for q in shift_trace)
+        row_sp = conn.execute("SELECT content, start_line, end_line FROM memories WHERE id = ?", (sp_m["id"],)).fetchone()
+        assert row_sp is not None
+        assert "pkg/a.py:10-12" in row_sp[0]
+        assert "shift a.py:10-14" in row_sp[0]
+        assert not conn.in_transaction
+
+        # 5. hl_context_retrieve fetches >64 invariants without cap & bounds items[i]["content"] for small limit_tokens
+        conn.execute("DELETE FROM memories")
+        conn.commit()
+        first_inv = hl_context_remember(
+            conn, repo, category="invariant", content="OLDEST_INVARIANT_ZERO_CAP_CHECK_NEEDLE"
+        )
+        for idx in range(70):
+            hl_context_remember(conn, repo, category="invariant", content=f"newer invariant number {idx}")
+        ret_all = hl_context_retrieve(conn, repo, query="OLDEST_INVARIANT_ZERO_CAP_CHECK_NEEDLE", limit_tokens=500)
+        assert any(it["id"] == first_inv["id"] for it in ret_all["items"])
+        # Full content preserved when within budget
+        matched_it = next(it for it in ret_all["items"] if it["id"] == first_inv["id"])
+        assert matched_it["content"] == "OLDEST_INVARIANT_ZERO_CAP_CHECK_NEEDLE"
+
+        # Small limit_tokens=1 bounds BOTH briefing and items[0]["content"] to <= 4 chars
+        ret_tiny = hl_context_retrieve(conn, repo, query="*", include_state=False, limit_tokens=1)
+        assert ret_tiny["briefing"] and len(ret_tiny["briefing"][0]) <= 4
+        assert ret_tiny["items"] and len(str(ret_tiny["items"][0]["content"])) <= 4
+
+        # 6. write_ticket_superseding acquires BEGIN IMMEDIATE BEFORE reading spec_state_hashes
+        sql_trace: list[str] = []
+        conn.set_trace_callback(sql_trace.append)
+        try:
+            write_ticket_superseding(conn, repo, {"work_items": "atomic ticket lock test"})
+        finally:
+            conn.set_trace_callback(None)
+        begin_idx = next(i for i, q in enumerate(sql_trace) if q.strip().upper().startswith("BEGIN IMMEDIATE"))
+        hash_read_idx = next(i for i, q in enumerate(sql_trace) if "spec_state_hashes" in q and "SELECT" in q.upper())
+        assert begin_idx < hash_read_idx

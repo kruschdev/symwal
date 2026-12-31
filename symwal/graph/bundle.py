@@ -35,7 +35,7 @@ _EXPLICIT_EXCLUDE_FLAG_RE = re.compile(
 )
 
 
-def _extract_explicit_exclude_paths(query: str) -> set[str]:
+def _extract_hard_excludes(query: str) -> set[str]:
     """Extract normalized path filters from explicit `--exclude=<path>` / `--exclude <path>` flags."""
     out: set[str] = set()
     for m in _EXPLICIT_EXCLUDE_FLAG_RE.finditer(query or ""):
@@ -43,6 +43,9 @@ def _extract_explicit_exclude_paths(query: str) -> set[str]:
         if tok:
             out.add(tok)
     return out
+
+
+_extract_explicit_exclude_paths = _extract_hard_excludes
 
 
 def _is_hard_excluded_path(filepath: str, hard_excludes: set[str]) -> bool:
@@ -53,26 +56,64 @@ def _is_hard_excluded_path(filepath: str, hard_excludes: set[str]) -> bool:
         return False
     parts = norm.split("/")
     for ex in hard_excludes:
-        if norm == ex or norm.startswith(ex + "/") or f"/{ex}/" in f"/{norm}" or ex in parts:
+        ex_norm = str(ex or "").replace("\\", "/").strip().lstrip("./").rstrip("/").lower()
+        if not ex_norm:
+            continue
+        if norm == ex_norm or norm.startswith(ex_norm + "/") or f"/{ex_norm}/" in f"/{norm}" or ex_norm in parts:
             return True
     return False
 
 
-def _emitted_span_key(fp: str, full_snippet: str, emitted_snippet: str, fallback_sl: int, fallback_el: int) -> str:
+def _emitted_span_key(
+    fp: str,
+    full_snippet: str,
+    emitted_snippet: str,
+    fallback_sl: int,
+    fallback_el: int,
+    *,
+    truncated: bool = False,
+) -> str | None:
     """Return the actual line span emitted to the caller so early truncation never hides unread lines in `seen_peeks`."""
+    if not emitted_snippet:
+        return None
     was_char_truncated = len(emitted_snippet) < len(full_snippet)
     was_line_truncated = "... (truncated at line " in emitted_snippet
-    if not was_char_truncated and not was_line_truncated:
-        return f"{fp}:{fallback_sl}-{fallback_el}"
     raw_lines = emitted_snippet.splitlines()
+    full_lines = full_snippet.splitlines()
+    if not raw_lines:
+        return None
+    # Single-line mid-line truncation (including read_span max_line_chars ellipsis clamp)
     if (
-        was_char_truncated
-        and len(raw_lines) > 1
-        and len(full_snippet) > len(emitted_snippet)
-        and full_snippet[len(emitted_snippet)] != "\n"
+        len(raw_lines) == 1
+        and (
+            was_char_truncated
+            or truncated
+            or (len(full_lines) == 1 and raw_lines[0].endswith("...") and len(raw_lines[0]) >= 185)
+        )
+        and (
+            truncated
+            or not full_lines
+            or len(raw_lines[0]) < len(full_lines[0])
+            or raw_lines[0] != full_lines[0]
+            or raw_lines[0].endswith("...")
+        )
     ):
-        # Last line was cut mid-line by char budget; drop partial trailing line unless it is the only line
-        raw_lines = raw_lines[:-1]
+        return None
+    if not was_char_truncated and not was_line_truncated and not truncated:
+        return f"{fp}:{fallback_sl}-{fallback_el}"
+    if was_char_truncated or truncated:
+        idx_last = len(raw_lines) - 1
+        last_cut_midline = (
+            idx_last >= len(full_lines)
+            or raw_lines[-1] != full_lines[idx_last]
+            or (
+                len(full_snippet) > len(emitted_snippet)
+                and full_snippet[len(emitted_snippet)] != "\n"
+            )
+            or (truncated and raw_lines[-1].endswith("..."))
+        )
+        if last_cut_midline:
+            raw_lines = raw_lines[:-1]
     min_ln: int | None = None
     max_ln: int | None = None
     for ln in raw_lines:
@@ -89,7 +130,87 @@ def _emitted_span_key(fp: str, full_snippet: str, emitted_snippet: str, fallback
             max_ln = b if max_ln is None else max(max_ln, b)
     if min_ln is not None and max_ln is not None:
         return f"{fp}:{min_ln}-{max_ln}"
-    return ""
+    return None
+
+
+def _filter_jit_playbook_hard_excludes(
+    jit_pb: dict[str, object],
+    hard_excludes: set[str],
+    raw_silent_targets: list[object],
+    kept_silent_targets: list[object],
+    critical_silent_msg: object,
+) -> tuple[dict[str, object], object]:
+    """Strip any hard-excluded paths from JIT diagnostics and silent-import alerts."""
+    if not hard_excludes:
+        return jit_pb, critical_silent_msg
+    filtered_pb: dict[str, object] = {}
+    excluded_silent_rels = {
+        str(st[0])
+        for st in raw_silent_targets
+        if isinstance(st, (list, tuple)) and st and _is_hard_excluded_path(str(st[0]), hard_excludes)
+    }
+    path_list_keys = {
+        "docstring_forbidden_spans",
+        "sibling_methods_consuming_target",
+        "neighbor_error_templates_in_file",
+        "neighbor_type_tuples",
+        "linked_tutorial_tests",
+        "linked_tutorial_test_assertions",
+        "linked_en_docs",
+    }
+    for k, val in jit_pb.items():
+        if k in path_list_keys and isinstance(val, list):
+            kept = [
+                it
+                for it in val
+                if not _is_hard_excluded_path(str(it).split(":", 1)[0].strip(), hard_excludes)
+            ]
+            if kept:
+                filtered_pb[k] = kept
+        elif k == "file_symbol_body_spans" and isinstance(val, dict):
+            kept_d = {
+                fk: fv for fk, fv in val.items() if not _is_hard_excluded_path(str(fk), hard_excludes)
+            }
+            if kept_d:
+                filtered_pb[k] = kept_d
+        elif k == "jit_ast_guards" and isinstance(val, list):
+            kept_g: list[object] = []
+            for g in val:
+                gs = str(g)
+                m_plug = re.match(r"^Plugin module ([^\s(]+)", gs)
+                if m_plug and _is_hard_excluded_path(m_plug.group(1), hard_excludes):
+                    continue
+                if any(ex_r in gs for ex_r in excluded_silent_rels):
+                    continue
+                kept_g.append(g)
+            if kept_g:
+                filtered_pb[k] = kept_g
+        else:
+            filtered_pb[k] = val
+
+    if critical_silent_msg:
+        if raw_silent_targets and not kept_silent_targets:
+            critical_silent_msg = None
+        elif isinstance(critical_silent_msg, str) and excluded_silent_rels:
+            m_notes = re.search(r"via symtable \((.+?)\)!", critical_silent_msg)
+            if m_notes:
+                clauses = [c.strip() for c in m_notes.group(1).split("; ") if c.strip()]
+                kept_clauses = [
+                    c
+                    for c in clauses
+                    if not _is_hard_excluded_path(c.split(" -> ", 1)[0].strip(), hard_excludes)
+                ]
+                if not kept_clauses:
+                    critical_silent_msg = None
+                else:
+                    critical_silent_msg = (
+                        critical_silent_msg[: m_notes.start(1)]
+                        + "; ".join(kept_clauses)
+                        + critical_silent_msg[m_notes.end(1) :]
+                    )
+            elif any(ex_r in critical_silent_msg for ex_r in excluded_silent_rels):
+                critical_silent_msg = None
+    return filtered_pb, critical_silent_msg
 
 _jit_playbook_extractor: Callable[[Path, list[str]], dict[str, object]] | None = None
 
@@ -305,7 +426,7 @@ def query_compound_bundle(
     raw_items: list[str] | None = None,
     max_peek_chars: int = 3800,
 ) -> dict[str, object]:
-    hard_excludes = _extract_explicit_exclude_paths(query)
+    hard_excludes = _extract_hard_excludes(query)
     active_query, ruled_out_terms = _pybot_parse_ruled_out_and_active_query(query, raw_items=raw_items)
     raw_terms = [t.strip("`'\"(),.:;") for t in active_query.replace(",", " ").split()]
     terms = [t.lower() for t in raw_terms if len(t) >= 2]
@@ -750,14 +871,30 @@ def query_compound_bundle(
         + [f"{x[2]}:{x[3]}-{x[4]}" for x in scored_src[:10]]
         + [":".join(m.split(":", 2)[:2]) for m in literal_hits[:2]]
     )
+    if hard_excludes:
+        peeked_rels = [
+            pr for pr in peeked_rels if not _is_hard_excluded_path(pr.split(":", 1)[0].strip(), hard_excludes)
+        ]
     global _jit_playbook_extractor
     if _jit_playbook_extractor is None:
         from symwal.audit.jit_playbook import extract_jit_ast_playbook as _default_jit_extractor
 
         _jit_playbook_extractor = _default_jit_extractor
     jit_pb = extract_jit_ast_playbook(repo_root, peeked_rels)
-    silent_targets = jit_pb.pop("_silent_submodule_targets", None) or []
+    raw_silent_targets = jit_pb.pop("_silent_submodule_targets", None) or []
+    silent_targets = (
+        [
+            st
+            for st in raw_silent_targets
+            if not (isinstance(st, (list, tuple)) and st and _is_hard_excluded_path(str(st[0]), hard_excludes))
+        ]
+        if hard_excludes
+        else list(raw_silent_targets)
+    )
     critical_silent_msg = jit_pb.pop("CRITICAL_SILENT_IMPORT_ROOT_CAUSE", None)
+    jit_pb, critical_silent_msg = _filter_jit_playbook_hard_excludes(
+        jit_pb, hard_excludes, list(raw_silent_targets), silent_targets, critical_silent_msg
+    )
     added_silent = False
     if max_peek_chars > 0 and silent_targets:
         for s_rel, s_lno in silent_targets[:2]:

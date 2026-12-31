@@ -30,7 +30,7 @@ from symwal.graph.indexer import (
 from symwal.text import _is_secondary_sweep_entry, _is_test_filepath, _split_physical_lines
 
 _cached_ast = _CachedAstProxy()
-_ISO_LOCALE_DIR_RE = re.compile(r"[a-z]{2}(?:-[a-z]{2,4})?")
+_ISO_LOCALE_DIR_RE = re.compile(r"[a-z]{2}(?:-[a-z]{2,4})?", re.IGNORECASE)
 
 
 def _iter_scope_defs(tree: ast.AST) -> list[ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef]:
@@ -390,12 +390,12 @@ def fast_literal_grep(
             cur_root = Path(root_str)
             rel_dir = "" if root_str == root_real_str else root_str[len(root_prefix):].replace(os.sep, "/")
             if rel_dir == "docs" and not rp_item.startswith("docs/"):
-                # Skip translated human-language doc trees (`docs/de`, `docs/es`, `docs/fr`, `docs/zh-hans`, etc.) unless explicitly requested
+                # Skip translated human-language doc trees (`docs/de`, `docs/es`, `docs/fr`, `docs/pt-BR`, `docs/zh-Hans`, etc.) unless explicitly requested
                 dirs[:] = sorted(
                     d
                     for d in dirs
                     if not _is_excluded_subdir(cur_root, d)
-                    and not (d != "en" and _ISO_LOCALE_DIR_RE.fullmatch(d))
+                    and not (d.lower() != "en" and _ISO_LOCALE_DIR_RE.fullmatch(d))
                 )
             else:
                 dirs[:] = sorted(d for d in dirs if not _is_excluded_subdir(cur_root, d))
@@ -449,14 +449,14 @@ def fast_literal_grep(
                     open_path = fpath_str
                 if not stat.S_ISREG(st.st_mode) or st.st_size > 1_200_000:
                     continue
-                with open(open_path, encoding="utf-8", errors="replace") as fh:
-                    text = fh.read()
+                with open(open_path, "rb") as fh:
+                    text = fh.read().decode("utf-8", errors="replace")
             except OSError:
                 continue
             t_low = text.lower()
             if not any(lp in t_low for lp in low_pats):
                 continue
-            for lno, raw_ln in enumerate(text.splitlines(), 1):
+            for lno, raw_ln in enumerate(_split_physical_lines(text), 1):
                 ln_low = raw_ln.lower()
                 if any(lp in ln_low for lp in low_pats):
                     snippet = raw_ln.strip()
@@ -580,14 +580,14 @@ def _polyglot_literal_grep(
             if fpath_resolved.stat().st_size > 1_200_000:
                 continue
             rel = fpath_resolved.relative_to(root_resolved).as_posix()
-            text = fpath_resolved.read_text(encoding="utf-8", errors="replace")
+            text = fpath_resolved.read_bytes().decode("utf-8", errors="replace")
         except (OSError, ValueError):
             continue
         t_low = text.lower()
         if not any(lp in t_low for lp in low_pats):
             continue
         is_test_file = int(_is_test_filepath(rel))
-        for lno, raw_ln in enumerate(text.splitlines(), 1):
+        for lno, raw_ln in enumerate(_split_physical_lines(text), 1):
             if any(lp in raw_ln.lower() for lp in low_pats):
                 snippet = raw_ln.strip()
                 if len(snippet) > 150:

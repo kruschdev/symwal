@@ -5,6 +5,7 @@ import contextlib
 import contextvars
 import copy
 import hashlib
+import inspect
 import json
 import os
 import re
@@ -25,6 +26,9 @@ _JIT_FILE_CACHE_MAX = 512
 _READ_SPAN_CACHE_MAX = 512
 _SW_AST_CACHE_MAX = 512
 _REPO_JIT_CACHE_SCHEMA_V = 1
+_BROAD_EXCEPT_FALLBACK_RE = re.compile(
+    r"\bexcept\*?\s*(?::|(?:Exception|BaseException)\b|\([^)]*\b(?:Exception|BaseException)\b[^)]*\))"
+)
 
 _DOCSTRING_RANGES_CACHE: OrderedDict[tuple[bytes, int], list[tuple[int, int, int]]] = OrderedDict()
 _WHOLE_SIG_CANDIDATES_CACHE: OrderedDict[bytes, list[tuple[int, int, str]]] = OrderedDict()
@@ -219,28 +223,19 @@ def _install_sw_core_ast_caches(sw_core_mod: Any, ensure_indexed_fn: Any = None)
 
     orig_undef = getattr(sw_core_mod, "_unresolved_globals_with_scope_lines", None)
     if callable(orig_undef) and not getattr(orig_undef, "_symwal_cached", False):
+        _accepts_repo_root = False
+        with contextlib.suppress(ValueError, TypeError):
+            _sig = inspect.signature(orig_undef)
+            _accepts_repo_root = "repo_root" in _sig.parameters or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in _sig.parameters.values()
+            )
 
-        def _cached_unresolved_globals(src: str, filename: str = "<module>") -> dict[str, tuple[str, int]]:
-            digest = hashlib.blake2b(src.encode("utf-8", errors="replace"), digest_size=16).digest()
-            key = (digest, str(filename))
-            hit = _UNDEF_GLOBALS_CACHE.get(key)
-            if hit is not None:
-                _UNDEF_GLOBALS_CACHE.move_to_end(key)
-                return dict(hit)
-            disk_key = f"undef:{digest.hex()}:{filename}"
-            disk_hit = _repo_jit_cache_get(disk_key)
-            if isinstance(disk_hit, dict):
-                res = {
-                    str(k): (str(v[0]), int(v[1]))
-                    for k, v in disk_hit.items()
-                    if isinstance(v, list) and len(v) == 2
-                }
-                _lru_put(_UNDEF_GLOBALS_CACHE, key, res, max_size=_UNDEF_CACHE_MAX)
-                return dict(res)
-            res = dict(orig_undef(src, filename))
-            _lru_put(_UNDEF_GLOBALS_CACHE, key, res, max_size=_UNDEF_CACHE_MAX)
-            _repo_jit_cache_put(disk_key, "undef", {k: [v[0], int(v[1])] for k, v in res.items()})
-            return dict(res)
+        def _cached_unresolved_globals(
+            src: str, filename: str = "<module>", repo_root: Path | None = None
+        ) -> dict[str, tuple[str, int]]:
+            if _accepts_repo_root:
+                return dict(orig_undef(src, filename, repo_root=repo_root))
+            return dict(orig_undef(src, filename))
 
         _cached_unresolved_globals._symwal_cached = True  # type: ignore[attr-defined]
         sw_core_mod._unresolved_globals_with_scope_lines = _cached_unresolved_globals
@@ -297,22 +292,32 @@ def _install_sw_core_ast_caches(sw_core_mod: Any, ensure_indexed_fn: Any = None)
                 for rel in unique_py_rels:
                     if len(Path(rel).parts) < 2:
                         continue
+                    raw_bytes: bytes | None = None
+                    file_digest: bytes | None = None
+                    with contextlib.suppress(OSError, ValueError):
+                        p = (root_resolved / rel).resolve()
+                        if p.is_relative_to(root_resolved) and p.is_file():
+                            raw_bytes = p.read_bytes()
+                            file_digest = hashlib.blake2b(raw_bytes, digest_size=16).digest()
+                    if file_digest is None:
+                        continue
                     matched_summary = next(
-                        (v for (_d, r), v in reversed(_JIT_FILE_SUMMARY_CACHE.items()) if r == rel),
+                        (
+                            v
+                            for (d, r), v in reversed(_JIT_FILE_SUMMARY_CACHE.items())
+                            if d == file_digest and (r == rel or r.endswith(f":{rel}"))
+                        ),
                         None,
                     )
                     if isinstance(matched_summary, dict):
                         if matched_summary.get("has_broad_except"):
                             has_broad_except = True
                             break
-                    else:
-                        with contextlib.suppress(OSError, ValueError):
-                            p = (root_resolved / rel).resolve()
-                            if p.is_relative_to(root_resolved) and p.is_file():
-                                txt = p.read_text(encoding="utf-8", errors="replace")
-                                if re.search(r"\bexcept\s*(?::|(?:Exception|BaseException)\b)", txt):
-                                    has_broad_except = True
-                                    break
+                    elif raw_bytes is not None:
+                        txt = raw_bytes.decode("utf-8", errors="replace")
+                        if _BROAD_EXCEPT_FALLBACK_RE.search(txt):
+                            has_broad_except = True
+                            break
             if not has_broad_except:
                 _lru_put(_JIT_PLAYBOOK_CACHE, key, copy.deepcopy(res), max_size=_JIT_PLAYBOOK_CACHE_MAX)
             return res

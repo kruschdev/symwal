@@ -25,21 +25,29 @@ def compute_ppr_bridges(
         # BUG-SW-164: Bound PageRank subgraph on large monorepos (>10k edges) so PPR stays <0.05s!
         seed_slice = seed_leaf_names[:8]
         ph_s = ",".join("?" for _ in seed_slice)
-        # 1. Inbound callers of seed symbols
-        seed_files: set[str] = {
-            str(r[0])
-            for r in conn.execute(
-                f"SELECT DISTINCT caller_file FROM calls WHERE callee_name IN ({ph_s}) AND caller_file NOT LIKE 'docs_src/%' LIMIT 80",
-                seed_slice,
-            ).fetchall()
-        }
-        # 2. Files defining seed symbols (both top-level and Class.method)
-        for (fp_sd,) in conn.execute(
-            f"SELECT DISTINCT filepath FROM symbols WHERE is_test = 0 AND filepath NOT LIKE 'docs_src/%' "
-            f"AND (qualname IN ({ph_s}) OR substr(qualname, instr(qualname, '.') + 1) IN ({ph_s})) LIMIT 40",
-            (*seed_slice, *seed_slice),
-        ).fetchall():
-            seed_files.add(str(fp_sd))
+        # 1. Reserve seed-definition files FIRST so alphabetical neighbor truncation can never evict the seed
+        seed_def_files: list[str] = sorted(
+            {
+                str(r[0])
+                for r in conn.execute(
+                    f"SELECT DISTINCT filepath FROM symbols WHERE is_test = 0 AND filepath NOT LIKE 'docs_src/%' "
+                    f"AND (qualname IN ({ph_s}) OR substr(qualname, instr(qualname, '.') + 1) IN ({ph_s})) LIMIT 40",
+                    (*seed_slice, *seed_slice),
+                ).fetchall()
+            }
+        )
+        seed_def_set = set(seed_def_files)
+        # 2. Inbound callers of seed symbols
+        inbound_files: list[str] = sorted(
+            {
+                str(r[0])
+                for r in conn.execute(
+                    f"SELECT DISTINCT caller_file FROM calls WHERE callee_name IN ({ph_s}) AND caller_file NOT LIKE 'docs_src/%' LIMIT 80",
+                    seed_slice,
+                ).fetchall()
+            }
+            - seed_def_set
+        )
         # 3. Outbound callees called BY seed symbols (expand their defining files)
         out_callees: list[str] = [
             str(r[0])
@@ -50,17 +58,33 @@ def compute_ppr_bridges(
             ).fetchall()
             if r[0]
         ]
+        outbound_files: list[str] = []
         if out_callees:
             ph_oc = ",".join("?" for _ in out_callees)
-            for (fp_out,) in conn.execute(
-                f"SELECT DISTINCT filepath FROM symbols WHERE is_test = 0 AND filepath NOT LIKE 'docs_src/%' "
-                f"AND (qualname IN ({ph_oc}) OR substr(qualname, instr(qualname, '.') + 1) IN ({ph_oc})) LIMIT 60",
-                (*out_callees, *out_callees),
-            ).fetchall():
-                seed_files.add(str(fp_out))
-        if not seed_files:
+            already_seen = seed_def_set | set(inbound_files)
+            outbound_files = sorted(
+                {
+                    str(r[0])
+                    for r in conn.execute(
+                        f"SELECT DISTINCT filepath FROM symbols WHERE is_test = 0 AND filepath NOT LIKE 'docs_src/%' "
+                        f"AND (qualname IN ({ph_oc}) OR substr(qualname, instr(qualname, '.') + 1) IN ({ph_oc})) LIMIT 60",
+                        (*out_callees, *out_callees),
+                    ).fetchall()
+                }
+                - already_seen
+            )
+        sf_list = seed_def_files[:90]
+        remaining = max(0, 90 - len(sf_list))
+        if remaining > 0:
+            in_quota = remaining // 2 if outbound_files else remaining
+            out_quota = remaining - min(len(inbound_files), in_quota)
+            take_out = outbound_files[:out_quota]
+            in_extra = remaining - len(take_out)
+            take_in = inbound_files[:in_extra]
+            sf_list.extend(take_in)
+            sf_list.extend(take_out)
+        if not sf_list:
             return []
-        sf_list = sorted(seed_files)[:90]
         ph_f = ",".join("?" for _ in sf_list)
         sym_rows = conn.execute(
             f"SELECT filepath, qualname, start_line, code_start_line, end_line, signature FROM symbols "
@@ -195,7 +219,7 @@ def _shadow_repo_meta_temp(
         """
         INSERT INTO temp.meta(key, value)
         SELECT key, value FROM main.meta
-        WHERE key IN ('fts5_enabled', 'schema_v7', 'schema_v8', 'repo_root')
+        WHERE key IN ('fts5_enabled', 'schema_v7', 'schema_v8', 'index_format_v', 'repo_root')
            OR key LIKE 'last_good_py:%'
         """
     )

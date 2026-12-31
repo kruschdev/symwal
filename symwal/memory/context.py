@@ -2,12 +2,13 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import os
 import re
 import sqlite3
 import time
 from pathlib import Path
 
-from symwal.config import _baseline_ref, _run_git
+from symwal.config import _baseline_ref, _run_git, _run_git_bytes
 from symwal.db import _VALID_MEMORY_CATEGORIES, _ensure_memories_table, _has_fts5
 from symwal.text import _compute_span_sha256, _parse_anchor_spec, split_identifier_tokens
 
@@ -41,12 +42,59 @@ def _span_drift_status(repo_root: Path, ap: str, sl: int, el: int, sh: str) -> s
     return "VALID" if live_sh == sh else "STALE_DRIFT"
 
 
+_GIT_C_ESCAPES: dict[str, int] = {
+    "a": 0x07,
+    "b": 0x08,
+    "f": 0x0C,
+    "n": 0x0A,
+    "r": 0x0D,
+    "t": 0x09,
+    "v": 0x0B,
+    '"': 0x22,
+    "\\": 0x5C,
+}
+
+
+def _unquote_git_path(raw: str) -> str:
+    """Decode Git C-quoted pathnames (including octal-escaped UTF-8 bytes such as `\"caf\\303\\251.py\"`)."""
+    s = raw.strip()
+    if len(s) >= 2 and s[0] == '"' and s[-1] == '"':
+        inner = s[1:-1]
+        buf = bytearray()
+        i = 0
+        n = len(inner)
+        while i < n:
+            ch = inner[i]
+            if ch == "\\" and i + 1 < n:
+                nxt = inner[i + 1]
+                if (
+                    nxt in "01234567"
+                    and i + 3 < n
+                    and inner[i + 2] in "01234567"
+                    and inner[i + 3] in "01234567"
+                ):
+                    buf.append(int(inner[i + 1 : i + 4], 8))
+                    i += 4
+                    continue
+                if nxt in _GIT_C_ESCAPES:
+                    buf.append(_GIT_C_ESCAPES[nxt])
+                    i += 2
+                    continue
+                buf.extend(nxt.encode("utf-8", errors="surrogateescape"))
+                i += 2
+                continue
+            buf.extend(ch.encode("utf-8", errors="surrogateescape"))
+            i += 1
+        return os.fsdecode(bytes(buf))
+    return s
+
+
 def _replace_exact_anchor_ref(text: str, old_path: str, old_s: int, old_e: int, new_spec: str) -> str:
     """Rewrite only the exact original anchor substring (`path:old_s-old_e` or `path:old_s`), leaving other span refs untouched."""
-    exact_range_pat = rf"{re.escape(old_path)}:{old_s}-{old_e}(?!\d)"
+    exact_range_pat = rf"(?<![A-Za-z0-9_./-]){re.escape(old_path)}:{old_s}-{old_e}(?!\d)"
     if re.search(exact_range_pat, text):
         return re.sub(exact_range_pat, lambda _m: new_spec, text)
-    exact_single_pat = rf"{re.escape(old_path)}:{old_s}(?![\d-])"
+    exact_single_pat = rf"(?<![A-Za-z0-9_./-]){re.escape(old_path)}:{old_s}(?![\d-])"
     if re.search(exact_single_pat, text):
         return re.sub(exact_single_pat, lambda _m: new_spec, text)
     return text
@@ -60,10 +108,12 @@ def _parse_diff_added_by_file(diff_text: str) -> tuple[dict[str, str], set[str]]
     pending_old: str | None = None
     for ln in diff_text.splitlines():
         if ln.startswith("diff --git "):
-            m_dg = re.match(r'^diff --git (?:"a/([^"]+)"|a/(\S+)) (?:"b/([^"]+)"|b/(\S+))$', ln)
+            m_dg = re.match(r'^diff --git ("(?:[^"\\]|\\.)*"|\S+) ("(?:[^"\\]|\\.)*"|\S+)$', ln)
             if m_dg:
-                old_p = m_dg.group(1) or m_dg.group(2) or ""
-                new_p = m_dg.group(3) or m_dg.group(4) or ""
+                old_raw = _unquote_git_path(m_dg.group(1))
+                new_raw = _unquote_git_path(m_dg.group(2))
+                old_p = old_raw[2:] if old_raw.startswith("a/") else old_raw
+                new_p = new_raw[2:] if new_raw.startswith("b/") else new_raw
                 pending_old = old_p
                 current_file = new_p or old_p
                 if current_file:
@@ -74,12 +124,12 @@ def _parse_diff_added_by_file(diff_text: str) -> tuple[dict[str, str], set[str]]
                 pending_old = None
             continue
         if ln.startswith("--- "):
-            raw_old = ln[4:].strip().strip('"')
+            raw_old = _unquote_git_path(ln[4:])
             if raw_old.startswith("a/"):
                 pending_old = raw_old[2:]
             continue
         if ln.startswith("+++ "):
-            raw_new = ln[4:].strip().strip('"')
+            raw_new = _unquote_git_path(ln[4:])
             if raw_new == "/dev/null":
                 current_file = pending_old
             elif raw_new.startswith("b/"):
@@ -276,43 +326,54 @@ def hl_shift_span_memories(
 ) -> int:
     """Auto-supersede anchored `span` memories in `rel_path` when `replace_span` shifts line numbers (`ARCH-SW-231b`)."""
     _ensure_memories_table(conn)
-    rows = conn.execute(
-        "SELECT id, category, content, start_line, end_line FROM memories WHERE status='ACTIVE' AND anchor_path=? AND start_line > 0",
-        (rel_path,),
-    ).fetchall()
-    shifted = 0
-    for mid, cat, c_txt, sl, el in rows:
-        mid_i, cat_s, sl_i, el_i = int(mid), str(cat), int(sl), int(el)
-        if sl_i > edit_end and line_delta != 0:
-            ns, ne = max(1, sl_i + line_delta), max(1, el_i + line_delta)
-            new_spec = f"{rel_path}:{ns}-{ne}"
-            upd_txt = _replace_exact_anchor_ref(str(c_txt), rel_path, sl_i, el_i, new_spec)
-            rev = hl_context_revise(
-                conn,
-                repo_root,
-                action_kind="supersede",
-                target_id=mid_i,
-                reason=f"line_shift({line_delta:+d})",
-                new_content=upd_txt,
-                new_anchor=new_spec,
-            )
-            if rev.get("ok"):
-                shifted += 1
-        elif not (el_i < edit_start or sl_i > edit_end):
-            ns = sl_i if sl_i < edit_start else edit_start
-            ne = max(ns, (el_i + line_delta) if el_i > edit_end else max(edit_start, edit_end + line_delta))
-            new_spec = f"{rel_path}:{ns}-{ne}"
-            upd_txt = _replace_exact_anchor_ref(str(c_txt), rel_path, sl_i, el_i, new_spec)
-            sh_now = _compute_span_sha256(repo_root, rel_path, ns, ne)
-            was_in_tx = conn.in_transaction
-            conn.execute(
-                "UPDATE memories SET content=?, start_line=?, end_line=?, span_hash=?, created_at=? WHERE id=?",
-                (upd_txt, ns, ne, sh_now, time.time(), mid_i),
-            )
-            _upsert_memory_fts(conn, mid_i, cat_s, upd_txt, rel_path)
-            if not was_in_tx:
-                conn.commit()
-    return shifted
+    was_in_tx = conn.in_transaction
+    started_tx = False
+    try:
+        if not was_in_tx:
+            conn.execute("BEGIN IMMEDIATE")
+            started_tx = True
+        rows = conn.execute(
+            "SELECT id, category, content, start_line, end_line FROM memories WHERE status='ACTIVE' AND anchor_path=? AND start_line > 0",
+            (rel_path,),
+        ).fetchall()
+        shifted = 0
+        for mid, cat, c_txt, sl, el in rows:
+            mid_i, cat_s, sl_i, el_i = int(mid), str(cat), int(sl), int(el)
+            if sl_i > edit_end and line_delta != 0:
+                ns, ne = max(1, sl_i + line_delta), max(1, el_i + line_delta)
+                new_spec = f"{rel_path}:{ns}-{ne}"
+                upd_txt = _replace_exact_anchor_ref(str(c_txt), rel_path, sl_i, el_i, new_spec)
+                rev = hl_context_revise(
+                    conn,
+                    repo_root,
+                    action_kind="supersede",
+                    target_id=mid_i,
+                    reason=f"line_shift({line_delta:+d})",
+                    new_content=upd_txt,
+                    new_anchor=new_spec,
+                )
+                if rev.get("ok"):
+                    shifted += 1
+            elif not (el_i < edit_start or sl_i > edit_end):
+                ns = sl_i if sl_i < edit_start else edit_start
+                ne = max(ns, (el_i + line_delta) if el_i > edit_end else max(edit_start, edit_end + line_delta))
+                new_spec = f"{rel_path}:{ns}-{ne}"
+                upd_txt = _replace_exact_anchor_ref(str(c_txt), rel_path, sl_i, el_i, new_spec)
+                sh_now = _compute_span_sha256(repo_root, rel_path, ns, ne)
+                cur = conn.execute(
+                    "UPDATE memories SET content=?, start_line=?, end_line=?, span_hash=?, created_at=? WHERE id=? AND status='ACTIVE'",
+                    (upd_txt, ns, ne, sh_now, time.time(), mid_i),
+                )
+                if cur.rowcount == 1:
+                    _upsert_memory_fts(conn, mid_i, cat_s, upd_txt, rel_path)
+        if started_tx:
+            conn.commit()
+        return shifted
+    except BaseException:
+        if started_tx and conn.in_transaction:
+            with contextlib.suppress(sqlite3.Error):
+                conn.rollback()
+        raise
 
 
 def hl_context_health(conn: sqlite3.Connection, repo_root: Path) -> dict[str, object]:
@@ -381,7 +442,7 @@ def hl_context_retrieve(
         for r in conn.execute(f"{base_select} AND id IN ({ph})", fts_list).fetchall():
             rows_by_id[int(r[0])] = r
     for r in conn.execute(
-        f"{base_select} AND category IN ('invariant', 'blocker') ORDER BY id DESC LIMIT 64"
+        f"{base_select} AND category IN ('invariant', 'blocker') ORDER BY id DESC"
     ).fetchall():
         rows_by_id[int(r[0])] = r
     recent_limit = 128 if (q_toks and not has_fts) else 32
@@ -426,6 +487,12 @@ def hl_context_retrieve(
             if briefing:
                 break
             trimmed = (l_str[: char_budget - 3] + "...") if char_budget >= 4 else l_str[:char_budget]
+            raw_content = str(it_obj.get("content", ""))
+            if len(raw_content) > char_budget:
+                trimmed_content = (
+                    (raw_content[: char_budget - 3] + "...") if char_budget >= 4 else raw_content[:char_budget]
+                )
+                it_obj = {**it_obj, "content": trimmed_content}
             packed_items.append(it_obj)
             briefing.append(trimmed)
             used_chars += len(trimmed)
@@ -466,22 +533,29 @@ def hl_context_nudge(
     _ensure_memories_table(conn)
     git_failed = False
     base_r: str | None = None
-    if not diff_text:
+    explicit_diff = bool(diff_text)
+    if not explicit_diff:
         base_r = _baseline_ref(repo_root)
         ok_diff, diff_out = _run_git(["diff", base_r, "--"], repo_root, timeout=15.0)
         if ok_diff:
             diff_text = diff_out
         else:
             git_failed = True
+    added_by_file, touched_in_diff = _parse_diff_added_by_file(diff_text)
     if modified_files is None:
-        if base_r is None:
-            base_r = _baseline_ref(repo_root)
-        ok_mf, raw_mf = _run_git(["diff", "--name-only", base_r, "--"], repo_root, timeout=15.0)
-        if ok_mf:
-            modified_files = [ln.strip() for ln in raw_mf.splitlines() if ln.strip()]
+        if explicit_diff:
+            modified_files = sorted(touched_in_diff)
         else:
-            git_failed = True
-            modified_files = []
+            if base_r is None:
+                base_r = _baseline_ref(repo_root)
+            ok_mf, raw_mf_bytes = _run_git_bytes(
+                ["diff", "--name-only", "-z", base_r, "--"], repo_root, timeout=15.0
+            )
+            if ok_mf:
+                modified_files = [os.fsdecode(part) for part in raw_mf_bytes.split(b"\x00") if part]
+            else:
+                git_failed = True
+                modified_files = []
     if git_failed and not diff_text.strip() and not modified_files:
         return [
             "ContextNudgeWarning: git diff inspection failed; unable to verify active invariants against workspace changes."
@@ -492,7 +566,6 @@ def hl_context_nudge(
     added_lines = "\n".join(
         ln[1:] for ln in diff_text.splitlines() if ln.startswith("+") and not ln.startswith("+++")
     )
-    added_by_file, touched_in_diff = _parse_diff_added_by_file(diff_text)
     diff_hash = hashlib.sha256(diff_text.encode("utf-8")).hexdigest()[:16] if diff_text.strip() else ""
     findings: list[str] = []
 

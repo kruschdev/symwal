@@ -107,7 +107,7 @@ def discover_repo_root() -> Path:
 
 
 def workspace_hash(repo_root: Path) -> str:
-    return hashlib.sha256(str(Path(repo_root).resolve()).encode("utf-8")).hexdigest()[:12]
+    return hashlib.sha256(os.fsencode(Path(repo_root).resolve())).hexdigest()[:12]
 
 
 def _baseline_ref(repo_root: Path) -> str:
@@ -131,6 +131,21 @@ def _run_git(args: list[str], cwd: Path, *, timeout: float = 5.0) -> tuple[bool,
         )
     except (OSError, subprocess.SubprocessError):
         return False, ""
+    return proc.returncode == 0, proc.stdout
+
+
+def _run_git_bytes(args: list[str], cwd: Path, *, timeout: float = 5.0) -> tuple[bool, bytes]:
+    """Run a bounded git subprocess returning raw stdout bytes without raising on missing binary or timeout."""
+    try:
+        proc = subprocess.run(
+            ["git", *args],
+            cwd=cwd,
+            capture_output=True,
+            check=False,
+            timeout=timeout,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False, b""
     return proc.returncode == 0, proc.stdout
 
 
@@ -338,9 +353,15 @@ def normalize_model_id(model_id: str | None = None) -> str:
     low = raw.lower()
     if low in aliases:
         return aliases[low]
-    ci_profiles = {k.lower(): k for k in profiles}
-    if low in ci_profiles:
-        return ci_profiles[low]
+    if raw in profiles:
+        return raw
+    ci_matches = [k for k in profiles if k.lower() == low]
+    if len(ci_matches) > 1:
+        raise ValueError(
+            f"Ambiguous case-insensitive model ID {raw!r}; matches multiple configured profiles: {', '.join(sorted(ci_matches))}"
+        )
+    if len(ci_matches) == 1:
+        return ci_matches[0]
     return raw
 
 
