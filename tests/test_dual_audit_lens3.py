@@ -2136,3 +2136,183 @@ def test_r04_l3_4_overload_positional_and_keyword_calling_convention() -> None:
     cur_po_ov = base_po_ov.replace("def f(*args, **kwargs):", "def f(**kwargs):")
     d_po_ov = contracts_mod._check_api_and_template_contracts(base_po_ov, cur_po_ov, "ov_po2.py")
     assert any("@overload" in d and "x" in d for d in d_po_ov), d_po_ov
+
+
+# ---------------------------------------------------------------------------
+# Dual-Audit R05 Lens 3 P1 regression tests (L3-1 .. L3-4)
+# ---------------------------------------------------------------------------
+
+
+def test_r05_l3_1_restore_worktree_snapshot_loop_header_interrupt(tmp_path: Path) -> None:
+    import linecache
+
+    ws = tmp_path / "repo_r05_l3_1"
+    (ws / "pkg").mkdir(parents=True)
+    _init_git_repo(ws)
+
+    (ws / "pkg" / "__init__.py").write_text("", encoding="utf-8")
+    for idx in (1, 2, 3):
+        (ws / "pkg" / f"f{idx}.py").write_text(f"VAL = {idx}\n", encoding="utf-8")
+    _commit_all(ws)
+
+    for idx in (1, 2, 3):
+        (ws / "pkg" / f"f{idx}.py").write_text(f"VAL = {idx * 100}\n", encoding="utf-8")
+
+    ok, root_resolved, saved_entries, deleted_touched, swapped_state = (
+        baseline_mod._snapshot_and_swap_to_baseline(
+            ws, "_swegemma_baseline", ["pkg/f1.py", "pkg/f2.py", "pkg/f3.py"], []
+        )
+    )
+    assert ok is True
+    for idx in (1, 2, 3):
+        assert (ws / "pkg" / f"f{idx}.py").read_text(encoding="utf-8") == f"VAL = {idx}\n"
+
+    fired = False
+
+    def _trace(frame, event, _arg):
+        nonlocal fired
+        if (
+            not fired
+            and event == "line"
+            and frame.f_code.co_name == "_restore_worktree_snapshot"
+            and frame.f_locals.get("idx") == 1
+        ):
+            src_line = linecache.getline(frame.f_code.co_filename, frame.f_lineno).strip()
+            if src_line.startswith("while idx < len(items):"):
+                fired = True
+                raise KeyboardInterrupt("loop-header interrupt after file 1")
+        return _trace
+
+    old_trace = sys.gettrace()
+    sys.settrace(_trace)
+    try:
+        with pytest.raises(KeyboardInterrupt, match="loop-header interrupt"):
+            baseline_mod._restore_worktree_snapshot(
+                root_resolved, saved_entries, deleted_touched, swapped_state
+            )
+    finally:
+        sys.settrace(old_trace)
+
+    assert fired is True
+    for idx in (1, 2, 3):
+        assert (ws / "pkg" / f"f{idx}.py").read_text(encoding="utf-8") == f"VAL = {idx * 100}\n"
+
+
+def test_r05_l3_2_overload_positional_and_keyword_slot_collision() -> None:
+    # 1. `ov(value: int, /, *, scale: int = 1)` with `(*args, **kwargs) -> (scale=1)` collides at slot 0 -> flags `'scale'`
+    base_scale = (
+        "from typing import overload\n"
+        "@overload\n"
+        "def f(value: int, /, *, scale: int = 1) -> int: ...\n"
+        "def f(*args, **kwargs):\n"
+        "    return 1\n"
+    )
+    cur_scale = base_scale.replace("def f(*args, **kwargs):", "def f(scale=1):")
+    d_scale = contracts_mod._check_api_and_template_contracts(base_scale, cur_scale, "ov_scale.py")
+    assert any("@overload" in d and "scale" in d for d in d_scale), d_scale
+
+    # 2. `ov(x: int)` with `(value=None, /, *args, **kw) -> (value=None, /, **kw)` still returns []
+    base_po_kw = (
+        "from typing import overload\n"
+        "@overload\n"
+        "def f(x: int) -> int: ...\n"
+        "def f(value=None, /, *args, **kw):\n"
+        "    return 1\n"
+    )
+    cur_po_kw = base_po_kw.replace("def f(value=None, /, *args, **kw):", "def f(value=None, /, **kw):")
+    assert contracts_mod._check_api_and_template_contracts(base_po_kw, cur_po_kw, "ov_pokw.py") == []
+
+    # 3. `ov(a: int, b: int)` with `(a=1, b=2) -> (b=1, a=2)` collides on `f(1, b=2)` -> flags `'b'`
+    base_swap = (
+        "from typing import overload\n"
+        "@overload\n"
+        "def f(a: int, b: int) -> int: ...\n"
+        "def f(a=1, b=2):\n"
+        "    return a + b\n"
+    )
+    cur_swap = base_swap.replace("def f(a=1, b=2):", "def f(b=1, a=2):")
+    d_swap = contracts_mod._check_api_and_template_contracts(base_swap, cur_swap, "ov_swap.py")
+    assert any("@overload" in d and "'b'" in d for d in d_swap), d_swap
+
+
+def test_r05_l3_3_annotation_only_annassign_does_not_override_template(tmp_path: Path) -> None:
+    ws = tmp_path / "repo_r05_l3_3"
+    (ws / "pkg").mkdir(parents=True)
+
+    base_tpl = (
+        "class A:\n"
+        '    TPL = "a {x}"\n\n'
+        "class B(A):\n"
+        "    TPL: str\n\n"
+        "class Mid(A):\n"
+        "    TPL: str\n\n"
+        "class Leaf(Mid):\n"
+        "    pass\n\n"
+        "class Assigned(A):\n"
+        '    TPL: str = "{x}"\n'
+        "    def render_assigned(self):\n"
+        "        return self.TPL.format(x=1)\n"
+    )
+    cur_base = (
+        base_tpl.replace('TPL = "a {x}"', 'TPL = "a {x} {extra}"')
+        + "\ndef ok_callers():\n"
+        "    _ = Assigned.TPL.format(x=1)\n"
+        "    return A.TPL.format(x=1, extra=2)\n"
+    )
+    (ws / "pkg" / "m.py").write_text(cur_base, encoding="utf-8")
+    # Assigned `TPL: str = "{x}"` overrides A.TPL -> no warning
+    assert (
+        contracts_mod._check_api_and_template_contracts(
+            base_tpl, cur_base, "pkg/m.py", repo_root=ws
+        )
+        == []
+    )
+
+    # Annotation-only `class B(A): TPL: str` and intermediate `Mid(A): TPL: str` still inherit A.TPL!
+    for snippet in (
+        "def bad_b_cls():\n    return B.TPL.format(x=1)\n",
+        "class BSub(B):\n    def render(self):\n        return self.TPL.format(x=1)\n",
+        "def bad_leaf():\n    return Leaf.TPL.format(x=1)\n",
+    ):
+        cur_bad = cur_base + "\n" + snippet
+        (ws / "pkg" / "m.py").write_text(cur_bad, encoding="utf-8")
+        diags = contracts_mod._check_api_and_template_contracts(
+            base_tpl, cur_bad, "pkg/m.py", repo_root=ws
+        )
+        assert any("extra" in d and "KeyError" in d for d in diags), (snippet, diags)
+
+
+def test_r05_l3_4_jit_playbook_colon_and_surrogate_filenames(tmp_path: Path) -> None:
+    import types
+
+    from symwal.text import sqlite_safe_text
+
+    ws = tmp_path / "repo_r05_l3_4"
+    ws.mkdir(parents=True)
+    (ws / "a.py").write_text("OK = 1\n", encoding="utf-8")
+    colon_p = ws / "a.py:b.py"
+    colon_p.write_text("def run():\n    return MISSING_COLON_SYM\n", encoding="utf-8")
+
+    fake_mod = types.SimpleNamespace(extract_jit_ast_playbook=jit_playbook_mod.extract_jit_ast_playbook)
+    ast_cache._install_sw_core_ast_caches(fake_mod)
+    ast_cache._JIT_PLAYBOOK_CACHE.clear()
+    ast_cache._JIT_FILE_SUMMARY_CACHE.clear()
+
+    pb1 = fake_mod.extract_jit_ast_playbook(ws, ["a.py:b.py:1-2"])
+    guards1 = pb1.get("jit_ast_guards") or []
+    assert any("MISSING_COLON_SYM" in g for g in guards1), pb1
+
+    # Editing `a.py:b.py` must invalidate the wrapped cache and reflect the updated source
+    colon_p.write_text("def run():\n    return MISSING_COLON_SYM_V2\n", encoding="utf-8")
+    pb2 = fake_mod.extract_jit_ast_playbook(ws, ["a.py:b.py:1-2"])
+    guards2 = pb2.get("jit_ast_guards") or []
+    assert any("MISSING_COLON_SYM_V2" in g for g in guards2), pb2
+    assert not any("MISSING_COLON_SYM@" in g for g in guards2), pb2
+
+    # Canonical `_SURR_PREFIX`-encoded non-UTF-8 path also resolves cleanly
+    surr_name = os.fsdecode(b"surr_\xff.py")
+    (ws / surr_name).write_text("def f():\n    return MISSING_SURR_SYM\n", encoding="utf-8")
+    surr_key = sqlite_safe_text(surr_name)
+    pb_surr = fake_mod.extract_jit_ast_playbook(ws, [f"{surr_key}:1-2"])
+    guards_surr = pb_surr.get("jit_ast_guards") or []
+    assert any("MISSING_SURR_SYM" in g for g in guards_surr), pb_surr

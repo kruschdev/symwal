@@ -177,21 +177,33 @@ def _check_api_and_template_contracts(
         if impl is None:
             return ov_union, set(), set()
         impl_prof = _param_profile(impl, is_m)
-        impl_all_pos = impl_prof["all_pos"]
-        impl_kw_capable = set(impl_prof["pos_or_kw"]) | set(impl_prof["all_kwonly"])
-        impl_explicit = set(impl_all_pos) | set(impl_prof["all_kwonly"])
+        impl_pos_slots = impl_prof["all_pos"]
+        impl_pos_or_kw_set = set(impl_prof["pos_or_kw"])
+        impl_kwonly_set = set(impl_prof["all_kwonly"])
+        impl_explicit = set(impl_pos_slots) | impl_kwonly_set
         has_vararg = bool(impl_prof["has_vararg"])
         has_kwarg = bool(impl_prof["has_kwarg"])
         impl_posonly_req_count = int(impl_prof["req_posonly_count"])
         uncovered: set[str] = set()
         for ov_prof in ov_profs:
             for idx, p in enumerate(ov_prof["all_pos"]):
-                if not (has_vararg or idx < len(impl_all_pos)):
+                if not (has_vararg or idx < len(impl_pos_slots)):
                     uncovered.add(p)
-            for p in (*ov_prof["pos_or_kw"], *ov_prof["all_kwonly"]):
-                explicit_kw_ok = p in impl_kw_capable
-                var_kw_ok = has_kwarg and (impl_posonly_req_count <= len(ov_prof["posonly"]))
-                if not (explicit_kw_ok or var_kw_ok):
+            ov_pos_or_kw_set = ov_prof["all_pos_or_kw"]
+            var_kw_ok = has_kwarg and (impl_posonly_req_count <= int(ov_prof["req_posonly_count"]))
+            for idx_kw, p in enumerate(ov_prof["all_pos"]):
+                if p not in ov_pos_or_kw_set:
+                    continue
+                occupied = set(impl_pos_slots[:idx_kw])
+                slot_collision = (p in impl_pos_or_kw_set) and (p in occupied)
+                explicit_kw_ok = (p in impl_kwonly_set) or (p in impl_pos_or_kw_set and p not in occupied)
+                if slot_collision or not (explicit_kw_ok or var_kw_ok):
+                    uncovered.add(p)
+            kwonly_occupied = set(impl_pos_slots[: len(ov_prof["all_pos"])])
+            for p in ov_prof["all_kwonly"]:
+                slot_collision = (p in impl_pos_or_kw_set) and (p in kwonly_occupied)
+                explicit_kw_ok = (p in impl_kwonly_set) or (p in impl_pos_or_kw_set and p not in kwonly_occupied)
+                if slot_collision or not (explicit_kw_ok or var_kw_ok):
                     uncovered.add(p)
         return ov_union, impl_explicit, uncovered
 
@@ -374,7 +386,7 @@ def _check_api_and_template_contracts(
                         for tg in st.targets:
                             if isinstance(tg, ast.Name):
                                 attrs_set.add(tg.id)
-                    elif isinstance(st, ast.AnnAssign) and isinstance(st.target, ast.Name):
+                    elif isinstance(st, ast.AnnAssign) and isinstance(st.target, ast.Name) and st.value is not None:
                         attrs_set.add(st.target.id)
                     elif isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
                         attrs_set.add(st.name)

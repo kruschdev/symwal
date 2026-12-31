@@ -7,10 +7,12 @@ import math
 import os
 import re
 import shutil
+import signal
 import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import uuid
 from collections import Counter
 from pathlib import Path
@@ -791,6 +793,13 @@ def _restore_worktree_snapshot(
     """
     restore_errors: list[tuple[str, OSError]] = []
     pending_interrupt: KeyboardInterrupt | None = None
+    deferred_sigint = False
+    prev_sigint = None
+    installed_sigint = False
+
+    def _defer_sigint(_signum: int, _frame: object) -> None:
+        nonlocal deferred_sigint
+        deferred_sigint = True
 
     def _restore_one(rel: str, swap_kind: str, expected_val: bytes | str | None) -> None:
         p = _safe_contained_worktree_path(root_resolved, rel)
@@ -826,20 +835,49 @@ def _restore_worktree_snapshot(
             assert isinstance(payload, bytes)
             _atomic_write_bytes(p, payload, mode=mode)
 
-    for rel, (swap_kind, expected_val) in swapped_state.items():
-        for _attempt in range(2):
+    if threading.current_thread() is threading.main_thread():
+        try:
+            prev_sigint = signal.getsignal(signal.SIGINT)
+            if prev_sigint not in (None, signal.SIG_IGN):
+                signal.signal(signal.SIGINT, _defer_sigint)
+                installed_sigint = True
+        except (OSError, ValueError):
+            installed_sigint = False
+
+    items = list(swapped_state.items())
+    idx = 0
+    last_interrupted_idx = -1
+    entry_retries = 0
+    try:
+        while idx < len(items):
             try:
-                _restore_one(rel, swap_kind, expected_val)
-                break
-            except OSError as exc:
-                restore_errors.append((rel, exc))
-                break
+                while idx < len(items):
+                    rel, (swap_kind, expected_val) = items[idx]
+                    try:
+                        _restore_one(rel, swap_kind, expected_val)
+                    except OSError as exc:
+                        restore_errors.append((rel, exc))
+                    idx += 1
+                    entry_retries = 0
             except KeyboardInterrupt as ki:
                 if pending_interrupt is None:
                     pending_interrupt = ki
+                if idx == last_interrupted_idx:
+                    entry_retries += 1
+                else:
+                    last_interrupted_idx = idx
+                    entry_retries = 1
+                if entry_retries >= 2:
+                    idx += 1
+                    entry_retries = 0
+    finally:
+        if installed_sigint and prev_sigint is not None:
+            signal.signal(signal.SIGINT, prev_sigint)
 
     if pending_interrupt is not None:
         raise pending_interrupt
+    if deferred_sigint:
+        raise KeyboardInterrupt()
     if restore_errors:
         details = "; ".join(f"{rel}: {exc}" for rel, exc in restore_errors)
         raise OSError(f"Failed to restore baseline worktree snapshot: {details}") from restore_errors[0][1]

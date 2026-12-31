@@ -25,6 +25,7 @@ from symwal.graph.ast_cache import (
     _repo_jit_cache_put,
 )
 from symwal.graph.spans import _get_cached_docstring_ranges
+from symwal.text import _resolve_repo_path
 
 _cached_ast = _CachedAstProxy()
 _PY_VER = f"{sys.version_info.major}.{sys.version_info.minor}"
@@ -258,7 +259,11 @@ def extract_jit_ast_playbook(
     target_mids: dict[str, list[int]] = defaultdict(list)
     for rp in rel_paths:
         raw_rp = rp.strip()
-        r, _, span = raw_rp.partition(":")
+        m_sp = re.match(r"^(.*):(\d+(?:-\d+)?)$", raw_rp)
+        if m_sp:
+            r, span = m_sp.group(1), m_sp.group(2)
+        else:
+            r, span = raw_rp, ""
         r = r.strip().lstrip("/")
         if r.endswith(".py"):
             if r not in clean_rels:
@@ -289,20 +294,16 @@ def extract_jit_ast_playbook(
     resolved_root = repo_root.resolve()
     canonical_clean_rels: list[str] = []
     for r_c in clean_rels[:6]:
-        try:
-            p_c = (resolved_root / r_c).resolve()
-            if p_c.is_relative_to(resolved_root):
-                canonical_clean_rels.append(p_c.relative_to(resolved_root).as_posix())
-        except OSError:
+        res_c = _resolve_repo_path(resolved_root, r_c)
+        if res_c is None:
             continue
+        canonical_clean_rels.append(res_c[1].relative_to(resolved_root).as_posix())
 
     for raw_rel in prioritized_rels:
-        try:
-            p = (resolved_root / raw_rel).resolve()
-        except OSError:
+        res = _resolve_repo_path(resolved_root, raw_rel)
+        if res is None:
             continue
-        if not p.is_relative_to(resolved_root):
-            continue
+        _, p = res
         if not p.is_file():
             continue
         rel = p.relative_to(resolved_root).as_posix()
