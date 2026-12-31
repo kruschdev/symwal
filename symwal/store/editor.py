@@ -290,16 +290,30 @@ class StoreEditorMixin:
 
             sw_core = self._sw_core()
             base_sha = ""
+            base_byte_size = 0
+            found_b = False
             if rel_p.endswith(".py"):
                 base_ref = _baseline_ref(repo_root)
                 safe_base_ref = base_ref if base_ref and not base_ref.startswith("-") else "HEAD"
-                base_sha = sw_core._baseline_blob_sha(root_resolved, safe_base_ref, rel_p)
+                found_b, base_bytes_b, _ = sw_core._git_show_baseline(
+                    root_resolved, safe_base_ref, rel_p, None, text=False
+                )
+                if found_b:
+                    base_sha = sw_core._blob_sha256(base_bytes_b)
+                    base_byte_size = len(base_bytes_b)
+
+            is_byte_wipe = bool(found_b and base_byte_size >= 4000 and len(best_bytes) < 0.30 * base_byte_size)
+            orig_is_byte_wipe = bool(found_b and base_byte_size >= 4000 and len(orig_bytes) < 0.30 * base_byte_size)
+            if is_byte_wipe:
+                raise ValueError(
+                    f"WipedModuleError: Replacement would truncate {base_byte_size}-byte {rel_p} below 30% of baseline; target only the surgical hunk!"
+                )
 
             repo_conn, ws_hash, _ = self._open_repo_db(repo_root)
             with contextlib.closing(repo_conn):
                 model_conn, canonical_model, _ = self._open_model_db(model_id)
                 with contextlib.closing(model_conn):
-                    if rel_p.endswith(".py") and base_sha and len(orig_text) <= 300_000:
+                    if rel_p.endswith(".py") and base_sha and not orig_is_byte_wipe and len(orig_text) <= 300_000:
                         repo_conn.execute(
                             "INSERT OR IGNORE INTO meta(key, value) VALUES (?, ?)",
                             (
@@ -313,12 +327,28 @@ class StoreEditorMixin:
                             f"Concurrent modification detected on {rel_p} before write; re-read span and retry"
                         )
                     _atomic_write_bytes(f_abs, best_bytes)
+                    model_conn.execute(
+                        "DELETE FROM ws_seen_peeks WHERE ws_hash = ? AND (span_key = ? OR substr(span_key, 1, length(?) + 1) = ? || ':')",
+                        (ws_hash, rel_p, rel_p, rel_p),
+                    )
+                    repo_conn.execute(
+                        "DELETE FROM repo_seen_peeks WHERE span_key = ? OR substr(span_key, 1, length(?) + 1) = ? || ':'",
+                        (rel_p, rel_p, rel_p),
+                    )
+                    model_conn.commit()
+                    repo_conn.commit()
                     undef_warns = (
                         sw_core.check_newly_introduced_undefined_names(repo_root, rel_p)
                         if rel_p.endswith(".py")
                         else []
                     )
-                    if rel_p.endswith(".py") and base_sha and not undef_warns and len(best_candidate) <= 300_000:
+                    if (
+                        rel_p.endswith(".py")
+                        and base_sha
+                        and not is_byte_wipe
+                        and not undef_warns
+                        and len(best_candidate) <= 300_000
+                    ):
                         repo_conn.execute(
                             "INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)",
                             (

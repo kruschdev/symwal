@@ -1793,3 +1793,405 @@ def test_r02_reset_locked_peer_compact_pre_ckpt_busy_peek_paths_rollback_u2028_s
     assert tiny_repo == []
     assert part_ws and all(k.startswith("pkg/backfill_trunc.py:1-") and not k.endswith("-21") for k in part_ws)
     assert any(k in b_bf_part["auto_peek"] for k in part_ws)
+
+
+# ---------------------------------------------------------------------------
+# R03 Lens 2 Regression Tests (L2-A through L2-E)
+# ---------------------------------------------------------------------------
+
+
+def test_r03_l2a_replace_span_byte_wipe_blocks_short_line_truncation_and_protects_last_good_py(
+    tmp_path: Path,
+) -> None:
+    store = SymWALStore(tmp_path / "r03_l2a_store")
+    repo = tmp_path / "r03_l2a_repo"
+    _init_repo(repo)
+
+    wide_py = repo / "pkg" / "wide_one_liner.py"
+    orig_src = f'blob = "{"x" * 5000}"\n'
+    assert len(orig_src.encode("utf-8")) == 5010
+    wide_py.write_text(orig_src, encoding="utf-8")
+    subprocess.run(["git", "add", "pkg/wide_one_liner.py"], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "add wide one liner"], cwd=repo, check=True)
+
+    # Seed an authoritative last_good_py snapshot in repo meta before the wipe attempt
+    r_conn, _, _ = store._open_repo_db(repo)
+    try:
+        r_conn.execute(
+            "INSERT OR REPLACE INTO meta(key, value) VALUES ('last_good_py:pkg/wide_one_liner.py', 'sentinel_good')"
+        )
+        r_conn.commit()
+    finally:
+        r_conn.close()
+
+    with pytest.raises(ValueError, match="WipedModuleError"):
+        store.replace_span(
+            repo_path=repo,
+            target_span="pkg/wide_one_liner.py:1-1",
+            new_code='blob = ""',
+            model_id="gemma4:e4b",
+            session_id="r03-l2a",
+        )
+
+    assert wide_py.read_text(encoding="utf-8") == orig_src
+    r_conn, _, _ = store._open_repo_db(repo)
+    try:
+        lg_val = r_conn.execute(
+            "SELECT value FROM meta WHERE key = 'last_good_py:pkg/wide_one_liner.py'"
+        ).fetchone()[0]
+    finally:
+        r_conn.close()
+    assert lg_val == "sentinel_good"
+
+
+def test_r03_l2b_pybot_legacy_db_migration_and_isolation(tmp_path: Path) -> None:
+    store_dir = tmp_path / "r03_l2b_store"
+    pybot_dir = store_dir / "pybot"
+    pybot_dir.mkdir(parents=True, exist_ok=True)
+
+    # 1. Pre-R02 pybot_{slug}_{digest}.sqlite with matching owner migrates cleanly to pybot_v2_
+    session_id = "user:legacy-mig"
+    slug = "user_legacy-mig"
+    digest = hashlib.blake2b(session_id.encode("utf-8"), digest_size=4).hexdigest()
+    legacy_db = pybot_dir / f"pybot_{slug}_{digest}.sqlite"
+    target_db = pybot_dir / f"pybot_v2_{slug}_{digest}.sqlite"
+
+    # Populate via a temporary v2 instance then move back to legacy R01 filename
+    seed = PyBotSymWALMemory(session_id=session_id, store_dir=store_dir)
+    seed.run_turn(
+        lambda _t, m: (
+            m.update(
+                {
+                    "user": {"name": "Ada"},
+                    "facts_log": [{"key": "city", "value": "Portland", "text": "I live in Portland", "turn": 0}],
+                }
+            ),
+            {"reply": "Nice to meet you Ada in Portland.", "module": "facts"},
+        )[1],
+        "I am Ada from Portland",
+    )
+    with seed._db() as conn:
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    os.replace(seed.db_path, legacy_db)
+    for sc in (Path(f"{seed.db_path}-wal"), Path(f"{seed.db_path}-shm")):
+        sc.unlink(missing_ok=True)
+    assert legacy_db.is_file() and not target_db.exists()
+
+    migrated = PyBotSymWALMemory(session_id=session_id, store_dir=store_dir)
+    assert migrated.db_path == target_db
+    assert target_db.is_file()
+    assert not legacy_db.exists()
+    assert migrated.memory.get("user") == {"name": "Ada"}
+    assert migrated.get_facts().get("city") == ["Portland"]
+    assert any("Portland" in r["user"] for r in migrated.recall_turns("Portland"))
+
+    # 2. Un-owned legacy pybot_{slug}.sqlite stays isolated (does NOT migrate)
+    unowned_sid = "legacy-unowned"
+    unowned_legacy = pybot_dir / f"pybot_{unowned_sid}.sqlite"
+    conn = sqlite3.connect(str(unowned_legacy))
+    try:
+        conn.execute(
+            "CREATE TABLE session_state (key TEXT PRIMARY KEY, json_val TEXT NOT NULL, updated_at REAL NOT NULL)"
+        )
+        conn.execute(
+            "INSERT INTO session_state(key, json_val, updated_at) VALUES ('topic', '\"secret_unowned\"', 1.0)"
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    fresh_unowned = PyBotSymWALMemory(session_id=unowned_sid, store_dir=store_dir)
+    assert fresh_unowned.db_path.name.startswith("pybot_v2_")
+    assert unowned_legacy.is_file()
+    assert "topic" not in fresh_unowned.memory
+
+    # 3. Mismatched-owner legacy DB stays isolated (does NOT migrate)
+    mismatch_sid = "team/shared"
+    mismatch_slug = "team_shared"
+    mismatch_digest = hashlib.blake2b(mismatch_sid.encode("utf-8"), digest_size=4).hexdigest()
+    mismatch_legacy = pybot_dir / f"pybot_{mismatch_slug}_{mismatch_digest}.sqlite"
+    conn = sqlite3.connect(str(mismatch_legacy))
+    try:
+        conn.execute(
+            "CREATE TABLE session_state (key TEXT PRIMARY KEY, json_val TEXT NOT NULL, updated_at REAL NOT NULL)"
+        )
+        conn.execute(
+            "INSERT INTO session_state(key, json_val, updated_at) VALUES ('__symwal_session_id__', ?, 1.0)",
+            (json.dumps("team:other"),),
+        )
+        conn.execute(
+            "INSERT INTO session_state(key, json_val, updated_at) VALUES ('topic', '\"other_owner\"', 1.0)"
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    fresh_mismatch = PyBotSymWALMemory(session_id=mismatch_sid, store_dir=store_dir)
+    assert fresh_mismatch.db_path.name.startswith("pybot_v2_")
+    assert mismatch_legacy.is_file()
+    assert "topic" not in fresh_mismatch.memory
+
+    # 4. Locked legacy DB raises OperationalError instead of silently initializing a divergent target_path
+    locked_sid = "locked-legacy"
+    locked_digest = hashlib.blake2b(locked_sid.encode("utf-8"), digest_size=4).hexdigest()
+    locked_legacy = pybot_dir / f"pybot_{locked_sid}_{locked_digest}.sqlite"
+    locked_target = pybot_dir / f"pybot_v2_{locked_sid}_{locked_digest}.sqlite"
+    conn = sqlite3.connect(str(locked_legacy))
+    try:
+        conn.execute(
+            "CREATE TABLE session_state (key TEXT PRIMARY KEY, json_val TEXT NOT NULL, updated_at REAL NOT NULL)"
+        )
+        conn.execute(
+            "INSERT INTO session_state(key, json_val, updated_at) VALUES ('__symwal_session_id__', ?, 1.0)",
+            (json.dumps(locked_sid),),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    locker = sqlite3.connect(str(locked_legacy), isolation_level=None)
+    try:
+        locker.execute("BEGIN EXCLUSIVE")
+        with pytest.raises(sqlite3.OperationalError, match="busy/locked"):
+            PyBotSymWALMemory(session_id=locked_sid, store_dir=store_dir)
+        assert not locked_target.exists()
+    finally:
+        locker.execute("ROLLBACK")
+        locker.close()
+
+
+def test_r03_l2c_sync_sweep_normalizes_ordinary_scope_and_keeps_sweep_scope(tmp_path: Path) -> None:
+    store = SymWALStore(tmp_path / "r03_l2c_store")
+    repo = tmp_path / "r03_l2c_repo"
+    _init_repo(repo)
+
+    # Ordinary session ticket synced to shared repo_sweep_tickets normalizes session_scope to ''
+    store.manage_ticket(
+        repo_path=repo,
+        action="write",
+        model_id="gemma4:e4b",
+        session_id="ordinary",
+        root_cause="Ordinary issue to import",
+        work_items="pkg/mod.py:1-2",
+    )
+    sync_res = store.sync_sweep_lineage_from_models()
+    assert sync_res["tickets_synced"] >= 1
+
+    r_conn, _, _ = store._open_repo_db(repo)
+    try:
+        scope_row = r_conn.execute(
+            "SELECT session_scope, status FROM repo_sweep_tickets ORDER BY id DESC LIMIT 1"
+        ).fetchone()
+    finally:
+        r_conn.close()
+    assert scope_row == ("", "ACTIVE")
+
+    # Resolving under sweep:1 cleanly resolves the imported ordinary ticket
+    res_ord = store.manage_ticket(
+        repo_path=repo,
+        action="resolve",
+        model_id="gemma4:e4b",
+        session_id="sweep:1",
+        reason="Fixed imported ticket",
+    )
+    assert res_ord["resolved_ticket_id"] is not None
+    assert res_ord["active_ticket"] is None
+
+    # Genuine sweep:2 ticket synced from a model stays generation-scoped and cannot be closed by sweep:1
+    m_conn, _, _ = store._open_model_db("qwen3-coder:30b")
+    try:
+        _, ws_hash = store.repo_db_path(repo)[1], None
+        r_conn, ws_hash, _ = store._open_repo_db(repo)
+        r_conn.close()
+        m_conn.execute(
+            """
+            INSERT INTO ws_tickets(ws_hash, repo_root, status, supersedes_id, spec_text, superseded_reason, git_diff_stat, session_scope, shared_ticket_id, created_at)
+            VALUES (?, ?, 'ACTIVE', NULL, 'root_cause: Gen2 only', '', '', 'sweep:2', NULL, ?)
+            """,
+            (ws_hash, str(repo), time.time() + 10.0),
+        )
+        m_conn.commit()
+    finally:
+        m_conn.close()
+
+    store.sync_sweep_lineage_from_models()
+    r_conn, _, _ = store._open_repo_db(repo)
+    try:
+        gen2_row = r_conn.execute(
+            "SELECT session_scope, status FROM repo_sweep_tickets WHERE status = 'ACTIVE' ORDER BY id DESC LIMIT 1"
+        ).fetchone()
+    finally:
+        r_conn.close()
+    assert gen2_row == ("sweep:2", "ACTIVE")
+
+    # Wrong sweep generation must NOT resolve sweep:2 ticket
+    res_wrong = store.manage_ticket(
+        repo_path=repo,
+        action="resolve",
+        model_id="gemma4:e4b",
+        session_id="sweep:1",
+        reason="Wrong generation",
+    )
+    assert res_wrong["resolved_ticket_id"] is None
+    assert res_wrong["active_ticket"] is not None
+
+    # Matching sweep:2 resolves it cleanly
+    res_right = store.manage_ticket(
+        repo_path=repo,
+        action="resolve",
+        model_id="gemma4:e4b",
+        session_id="sweep:2",
+        reason="Matched generation",
+    )
+    assert res_right["resolved_ticket_id"] is not None
+    assert res_right["active_ticket"] is None
+
+
+def test_r03_l2d_separate_indexing_invalidates_ws_seen_peeks_and_prevents_resurrection(
+    tmp_path: Path,
+) -> None:
+    store = SymWALStore(tmp_path / "r03_l2d_store")
+    repo = tmp_path / "r03_l2d_repo"
+    _init_repo(repo)
+    (repo / "pkg" / "peer.py").write_text("def peer_helper() -> int:\n    return 7\n", encoding="utf-8")
+    (repo / "pkg" / "third.py").write_text("def gamma_widget() -> int:\n    return 9\n", encoding="utf-8")
+    mod_py = repo / "pkg" / "mod.py"
+
+    # 1. Single-model: bundle -> same-line-count edit -> audit_workspace (different model indexes repo.sqlite) -> bundle
+    b1 = store.query_bundle(repo_path=repo, query="add", model_id="gemma4:e4b", session_id="l2d-single")
+    assert any(k.startswith("pkg/mod.py:") for k in b1["auto_peek"])
+    assert any("return a + b" in v for v in b1["auto_peek"].values())
+
+    # Same line count (2 lines) edit!
+    mod_py.write_text("def add(a: int, b: int) -> int:\n    return a + b + 111\n", encoding="utf-8")
+    os.utime(mod_py, (time.time() + 10, time.time() + 10))
+    # Separate audit_workspace reindexes repo.sqlite before gemma4:e4b queries again
+    store.audit_workspace(repo_path=repo, model_id="qwen3-coder:30b", session_id="l2d-audit", read_only=True)
+
+    b2 = store.query_bundle(repo_path=repo, query="add", model_id="gemma4:e4b", session_id="l2d-single")
+    assert any(k.startswith("pkg/mod.py:") for k in b2["auto_peek"])
+    assert any("return a + b + 111" in v for v in b2["auto_peek"].values())
+
+    # 2. Multi-model shared sweep: m1 bundle -> edit -> m2 bundle (reindexes repo.sqlite on other file) -> m1 bundle
+    m1_b1 = store.query_bundle(repo_path=repo, query="add", model_id="gemma4:e4b", session_id="sweep:l2d-multi")
+    assert any(k.startswith("pkg/mod.py:") for k in m1_b1["auto_peek"])
+    assert any("return a + b + 111" in v for v in m1_b1["auto_peek"].values())
+
+    # Edit pkg/mod.py with same line count (2 lines)
+    mod_py.write_text("def add(a: int, b: int) -> int:\n    return a + b + 222\n", encoding="utf-8")
+    os.utime(mod_py, (time.time() + 20, time.time() + 20))
+
+    # m2 runs query_bundle for peer_helper -> reindexes repo.sqlite and clears repo_seen_peeks for pkg/mod.py
+    store.query_bundle(repo_path=repo, query="peer_helper", model_id="qwen3-coder:30b", session_id="sweep:l2d-multi")
+    r_conn, _, _ = store._open_repo_db(repo)
+    try:
+        mod_in_repo_before = r_conn.execute(
+            "SELECT span_key FROM repo_seen_peeks WHERE session_id = 'sweep:l2d-multi' AND span_key LIKE 'pkg/mod.py:%'"
+        ).fetchall()
+    finally:
+        r_conn.close()
+    assert mod_in_repo_before == []
+
+    # When m1 queries an unrelated unseen file (gamma_widget), m1 evicts its stale pkg/mod.py entry
+    # and MUST NOT resurrect pkg/mod.py into repo_seen_peeks!
+    store.query_bundle(repo_path=repo, query="gamma_widget", model_id="gemma4:e4b", session_id="sweep:l2d-multi")
+    r_conn, _, _ = store._open_repo_db(repo)
+    try:
+        mod_in_repo_after_third = r_conn.execute(
+            "SELECT span_key FROM repo_seen_peeks WHERE session_id = 'sweep:l2d-multi' AND span_key LIKE 'pkg/mod.py:%'"
+        ).fetchall()
+    finally:
+        r_conn.close()
+    assert mod_in_repo_after_third == []
+
+    # Now m1 queries add -> must show updated source (return a + b + 222) instead of hiding it as already_shown
+    m1_b2 = store.query_bundle(repo_path=repo, query="add", model_id="gemma4:e4b", session_id="sweep:l2d-multi")
+    assert any(k.startswith("pkg/mod.py:") for k in m1_b2["auto_peek"])
+    assert any("return a + b + 222" in v for v in m1_b2["auto_peek"].values())
+
+
+def test_r03_l2e_busy_clean_slug_migration_raises_instead_of_diverging(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = SymWALStore(tmp_path / "r03_l2e_store")
+    profiles_file = tmp_path / "r03_l2e_profiles.json"
+
+    # Start with a single configured model using clean slug team_alpha.sqlite
+    profiles_file.write_text(
+        json.dumps(
+            {
+                "models": {
+                    "team:alpha": {
+                        "node": "local",
+                        "context_tokens": 16384,
+                        "role": "Alpha",
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("SYMWAL_PROFILES_FILE", str(profiles_file))
+    store.remember_guardrail("team:alpha", "pre_collision_rule", "Must never diverge on busy migration.")
+    _, clean_db = store.model_db_path("team:alpha")
+    assert clean_db.name == "team_alpha.sqlite"
+    assert clean_db.is_file()
+
+    # Introduce colliding profile team/alpha so team:alpha now targets digest-suffixed DB
+    profiles_file.write_text(
+        json.dumps(
+            {
+                "models": {
+                    "team:alpha": {"node": "local", "context_tokens": 16384, "role": "Alpha"},
+                    "team/alpha": {"node": "local", "context_tokens": 16384, "role": "Slash Alpha"},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    _, digest_target = store.model_db_path("team:alpha")
+    assert digest_target != clean_db
+    assert not digest_target.exists()
+
+    # 1. Under WAL mode + BEGIN EXCLUSIVE, owner verification succeeds and checkpoint busy defers cleanly to clean_db
+    wal_locker = sqlite3.connect(str(clean_db), isolation_level=None)
+    try:
+        wal_locker.execute("BEGIN EXCLUSIVE")
+        deferred_conn, _, deferred_path = store._open_model_db("team:alpha")
+        deferred_conn.close()
+        assert deferred_path == clean_db
+        assert not digest_target.exists()
+    finally:
+        wal_locker.execute("ROLLBACK")
+        wal_locker.close()
+
+    # 2. Under rollback journal (DELETE) mode + BEGIN EXCLUSIVE, owner verification itself hits database-is-locked;
+    #    opening team:alpha MUST raise OperationalError instead of silently creating a divergent empty digest DB!
+    j_conn = sqlite3.connect(str(clean_db), isolation_level=None)
+    try:
+        j_conn.execute("PRAGMA journal_mode=DELETE")
+    finally:
+        j_conn.close()
+
+    locker = sqlite3.connect(str(clean_db), isolation_level=None)
+    try:
+        locker.execute("BEGIN EXCLUSIVE")
+        with pytest.raises(sqlite3.OperationalError, match="locked"):
+            store._open_model_db("team:alpha")
+        assert not digest_target.exists()
+        assert clean_db.is_file()
+    finally:
+        locker.execute("ROLLBACK")
+        locker.close()
+
+    # 3. Once unlocked, migration succeeds cleanly and preserves pre_collision_rule
+    m_conn, canonical, migrated_db = store._open_model_db("team:alpha")
+    try:
+        assert canonical == "team:alpha"
+        assert migrated_db == digest_target
+        assert digest_target.is_file()
+        assert not clean_db.exists()
+        keys = {r[0] for r in m_conn.execute("SELECT pattern_key FROM model_guardrails").fetchall()}
+        assert "pre_collision_rule" in keys
+    finally:
+        m_conn.close()

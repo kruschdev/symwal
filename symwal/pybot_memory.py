@@ -15,6 +15,7 @@ import json
 import os
 import re
 import sqlite3
+import threading
 import time
 from collections.abc import Callable, Iterator
 from pathlib import Path
@@ -26,6 +27,7 @@ _PERSISTED_DICT_KEYS = ("user", "facts_log", "topics", "topic", "meal", "last_an
 _PASSING_ATTEMPT_OUTCOMES = ("READY_TO_SUBMIT", "PASS", "CLEAN_PASS", "CLEAN_READ_ONLY", "OK")
 _SESSION_ID_META_KEY = "__symwal_session_id__"
 _MISSING = object()
+_PYBOT_MIGRATION_LOCK = threading.Lock()
 
 
 def _values_equal(a: Any, b: Any) -> bool:
@@ -134,11 +136,84 @@ class PyBotSymWALMemory:
         slug = _sanitize_session_id(self.raw_session_id)
         digest = hashlib.blake2b(self.raw_session_id.encode("utf-8"), digest_size=4).hexdigest()
         self.session_id = slug
-        self.db_path = self.db_dir / f"pybot_v2_{slug}_{digest}.sqlite"
+        target_path = self.db_dir / f"pybot_v2_{slug}_{digest}.sqlite"
+        if not target_path.exists():
+            self.db_path = self._migrate_legacy_pybot_db_if_needed(slug, digest, target_path)
+        else:
+            self.db_path = target_path
         self.max_recent_turns = max(4, int(max_recent_turns))
         self._fts5_enabled = False
         self._init_schema()
         self.memory: dict[str, Any] = self.hydrate_memory()
+
+    def _migrate_legacy_pybot_db_if_needed(self, slug: str, digest: str, target_path: Path) -> Path:
+        """Promote an owner-verified legacy `pybot_*.sqlite` DB to `pybot_v2_<slug>_<digest>.sqlite`."""
+        candidates = (
+            (self.db_dir / f"pybot_{slug}_{digest}.sqlite", True),
+            (self.db_dir / f"pybot_{slug}.sqlite", False),
+        )
+        with _PYBOT_MIGRATION_LOCK:
+            if target_path.exists():
+                return target_path
+            for legacy_path, _is_digest_scoped in candidates:
+                if not legacy_path.is_file():
+                    continue
+                try:
+                    l_conn = sqlite3.connect(str(legacy_path), timeout=1.0)
+                except sqlite3.OperationalError as exc:
+                    msg = str(exc).lower()
+                    if ("locked" in msg or "busy" in msg) and "no such table" not in msg:
+                        raise sqlite3.OperationalError(
+                            f"Legacy PyBot session DB {legacy_path.name} is busy/locked; deferring migration"
+                        ) from exc
+                    continue
+                except sqlite3.Error:
+                    continue
+
+                owner_matches = False
+                deferred_busy = False
+                busy = 1
+                try:
+                    l_conn.execute("PRAGMA busy_timeout=250")
+                    row = l_conn.execute(
+                        "SELECT json_val FROM session_state WHERE key = ?",
+                        (_SESSION_ID_META_KEY,),
+                    ).fetchone()
+                    if row is not None:
+                        try:
+                            stored_id = json.loads(row[0])
+                        except (json.JSONDecodeError, TypeError, ValueError):
+                            stored_id = row[0]
+                        owner_matches = stored_id == self.raw_session_id
+                    if owner_matches:
+                        ck_row = l_conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+                        busy = int(ck_row[0]) if ck_row and ck_row[0] is not None else 0
+                        if busy != 0:
+                            deferred_busy = True
+                except sqlite3.OperationalError as exc:
+                    msg = str(exc).lower()
+                    if owner_matches and ("locked" in msg or "busy" in msg):
+                        deferred_busy = True
+                    elif ("locked" in msg or "busy" in msg) and "no such table" not in msg:
+                        raise sqlite3.OperationalError(
+                            f"Legacy PyBot session DB {legacy_path.name} is busy/locked; deferring migration"
+                        ) from exc
+                    else:
+                        owner_matches = False
+                except sqlite3.Error:
+                    owner_matches = False
+                finally:
+                    l_conn.close()
+
+                if deferred_busy:
+                    return legacy_path
+                if owner_matches and busy == 0 and not target_path.exists():
+                    os.replace(legacy_path, target_path)
+                    for sidecar in (Path(f"{legacy_path}-wal"), Path(f"{legacy_path}-shm")):
+                        with contextlib.suppress(OSError):
+                            sidecar.unlink(missing_ok=True)
+                    return target_path
+        return target_path
 
     @contextlib.contextmanager
     def _db(self, *, immediate: bool = False) -> Iterator[sqlite3.Connection]:

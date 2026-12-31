@@ -179,7 +179,28 @@ class StoreAuditAdapterMixin:
         with contextlib.closing(repo_conn):
             model_conn, canonical_model, model_db = self._open_model_db(model_id)
             with contextlib.closing(model_conn):
+                pre_files: dict[str, tuple[int, int]] = {
+                    str(r[0]): (int(r[1]), int(r[2]))
+                    for r in repo_conn.execute("SELECT filepath, mtime_ns, size FROM files").fetchall()
+                }
                 self.ensure_repo_indexed(repo_conn, repo_root, force=False)
+                post_files: dict[str, tuple[int, int]] = {
+                    str(r[0]): (int(r[1]), int(r[2]))
+                    for r in repo_conn.execute("SELECT filepath, mtime_ns, size FROM files").fetchall()
+                }
+                changed_files = {fp for fp, sig in pre_files.items() if post_files.get(fp) != sig}
+                if changed_files:
+                    for rel_ch in changed_files:
+                        model_conn.execute(
+                            "DELETE FROM ws_seen_peeks WHERE ws_hash = ? AND (span_key = ? OR substr(span_key, 1, length(?) + 1) = ? || ':')",
+                            (ws_hash, rel_ch, rel_ch, rel_ch),
+                        )
+                        repo_conn.execute(
+                            "DELETE FROM repo_seen_peeks WHERE span_key = ? OR substr(span_key, 1, length(?) + 1) = ? || ':'",
+                            (rel_ch, rel_ch, rel_ch),
+                        )
+                    model_conn.commit()
+                    repo_conn.commit()
                 if read_only:
                     report = self._run_read_only_audit(
                         repo_root,

@@ -400,9 +400,11 @@ class StoreGuardrailsMixin:
                                             repo_conn.execute(
                                                 "UPDATE repo_sweep_tickets SET status = 'SUPERSEDED', superseded_reason = 'Superseded during sweep lineage sync' WHERE status = 'ACTIVE'"
                                             )
+                                raw_scope = str(tkt_scope or "")
+                                shared_scope = raw_scope if raw_scope.startswith("sweep:") else ""
                                 repo_conn.execute(
                                     "INSERT INTO repo_sweep_tickets(ws_hash, repo_root, owner_model, status, supersedes_id, spec_text, superseded_reason, git_diff_stat, session_scope, created_at) VALUES (?, ?, ?, ?, NULL, ?, ?, ?, ?, ?)",
-                                    (r_ws_hash, str(repo_root_str), mod_id, eff_status, eff_spec, eff_reason, diff_stat, str(tkt_scope or ""), created_at),
+                                    (r_ws_hash, str(repo_root_str), mod_id, eff_status, eff_spec, eff_reason, diff_stat, shared_scope, created_at),
                                 )
                                 if eff_status == "ACTIVE" and merged_fields:
                                     ts_val = float(created_at or time.time())

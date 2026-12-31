@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import re
 import sqlite3
@@ -23,11 +24,36 @@ from symwal.text import (
     _is_secondary_sweep_entry,
     _is_test_filepath,
     _strip_span_key,
+    decode_sqlite_safe_text,
 )
 
 _PEEK_LINE_NO_RE = re.compile(r"^(\d+):")
 _PEEK_FOLD_RANGE_RE = re.compile(r"lines\s+(\d+)-(\d+)\s+folded by SymWAL")
 _PEEK_TRUNC_FOOTER_RE = re.compile(r"^\.\.\.\s*\(truncated at line (\d+) of (\d+);")
+
+
+def _current_file_peek_sig(root_resolved: Path, rel_path: str, cache: dict[str, str | None]) -> str | None:
+    if rel_path in cache:
+        return cache[rel_path]
+    cand_rel = rel_path
+    if cand_rel.startswith("surr:") and not (root_resolved / cand_rel).exists():
+        cand_rel = decode_sqlite_safe_text(cand_rel)
+    try:
+        p = (root_resolved / cand_rel).resolve()
+        if not p.is_relative_to(root_resolved) or not p.is_file():
+            cache[rel_path] = None
+            return None
+        st = p.stat()
+        if st.st_size <= 1_200_000:
+            digest = hashlib.blake2b(p.read_bytes(), digest_size=8).hexdigest()
+            sig = f"{st.st_mtime_ns}:{st.st_size}:{digest}"
+        else:
+            sig = f"{st.st_mtime_ns}:{st.st_size}"
+    except (OSError, ValueError):
+        cache[rel_path] = None
+        return None
+    cache[rel_path] = sig
+    return sig
 
 
 def _extract_delivered_line_bounds(
@@ -234,25 +260,68 @@ class StoreRetrievalMixin:
                     repo_conn.commit()
 
                 is_shared_sweep = session_id.startswith("sweep:")
-                seen_peeks = [
-                    r[0]
-                    for r in model_conn.execute(
-                        "SELECT span_key FROM ws_seen_peeks WHERE ws_hash = ? AND session_id = ?",
-                        (ws_hash, session_id),
-                    ).fetchall()
-                ]
-                model_seen_set = set(seen_peeks)
+                root_resolved = repo_root.resolve()
+                sig_cache: dict[str, str | None] = {}
+
                 repo_seen_set: set[str] = set()
+                stale_repo_keys: list[str] = []
                 if is_shared_sweep:
-                    seen_set = set(model_seen_set)
-                    for (rk,) in repo_conn.execute(
-                        "SELECT span_key FROM repo_seen_peeks WHERE session_id = ?",
+                    for rk, stored_sig in repo_conn.execute(
+                        "SELECT span_key, file_sig FROM repo_seen_peeks WHERE session_id = ?",
                         (session_id,),
                     ).fetchall():
-                        repo_seen_set.add(rk)
-                        if rk not in seen_set:
-                            seen_set.add(rk)
-                            seen_peeks.append(rk)
+                        rk_s = str(rk)
+                        fp = rk_s.split(":", 1)[0]
+                        sig_s = str(stored_sig or "")
+                        cur_sig = _current_file_peek_sig(root_resolved, fp, sig_cache)
+                        if fp in changed_files or cur_sig is None or (sig_s and sig_s != cur_sig):
+                            stale_repo_keys.append(rk_s)
+                        else:
+                            repo_seen_set.add(rk_s)
+
+                seen_peeks: list[str] = []
+                model_seen_set: set[str] = set()
+                stale_model_keys: list[str] = []
+                for mk, stored_sig in model_conn.execute(
+                    "SELECT span_key, file_sig FROM ws_seen_peeks WHERE ws_hash = ? AND session_id = ?",
+                    (ws_hash, session_id),
+                ).fetchall():
+                    mk_s = str(mk)
+                    fp = mk_s.split(":", 1)[0]
+                    sig_s = str(stored_sig or "")
+                    cur_sig = _current_file_peek_sig(root_resolved, fp, sig_cache)
+                    if (
+                        fp in changed_files
+                        or cur_sig is None
+                        or (sig_s and sig_s != cur_sig)
+                        or (not sig_s and is_shared_sweep and mk_s not in repo_seen_set)
+                    ):
+                        stale_model_keys.append(mk_s)
+                    else:
+                        seen_peeks.append(mk_s)
+                        model_seen_set.add(mk_s)
+
+                if stale_model_keys:
+                    model_conn.executemany(
+                        "DELETE FROM ws_seen_peeks WHERE ws_hash = ? AND session_id = ? AND span_key = ?",
+                        [(ws_hash, session_id, sk) for sk in stale_model_keys],
+                    )
+                    model_conn.commit()
+                if stale_repo_keys:
+                    repo_conn.executemany(
+                        "DELETE FROM repo_seen_peeks WHERE session_id = ? AND span_key = ?",
+                        [(session_id, sk) for sk in stale_repo_keys],
+                    )
+                    repo_conn.commit()
+                if stale_model_keys or stale_repo_keys:
+                    _clear_exhausted_sweep_cache(repo_db_key)
+
+                if is_shared_sweep:
+                    seen_set = set(model_seen_set)
+                    for rk_s in repo_seen_set:
+                        if rk_s not in seen_set:
+                            seen_set.add(rk_s)
+                            seen_peeks.append(rk_s)
                 _shadow_repo_meta_temp(repo_conn, extra_meta={"seen_auto_peeks": json.dumps(seen_peeks)})
 
                 raw_items = [tok for tok in query.split() if tok.strip()]
@@ -506,14 +575,31 @@ class StoreRetrievalMixin:
                     now = time.time()
                     if new_for_model:
                         model_conn.executemany(
-                            "INSERT OR IGNORE INTO ws_seen_peeks(ws_hash, session_id, span_key, created_at) VALUES (?, ?, ?, ?)",
-                            [(ws_hash, session_id, sp, now) for sp in new_for_model],
+                            "INSERT OR REPLACE INTO ws_seen_peeks(ws_hash, session_id, span_key, created_at, file_sig) VALUES (?, ?, ?, ?, ?)",
+                            [
+                                (
+                                    ws_hash,
+                                    session_id,
+                                    sp,
+                                    now,
+                                    _current_file_peek_sig(root_resolved, sp.split(":", 1)[0], sig_cache) or "",
+                                )
+                                for sp in new_for_model
+                            ],
                         )
                         model_conn.commit()
                     if new_for_repo:
                         repo_conn.executemany(
-                            "INSERT OR IGNORE INTO repo_seen_peeks(session_id, span_key, created_at) VALUES (?, ?, ?)",
-                            [(session_id, sp, now) for sp in new_for_repo],
+                            "INSERT OR REPLACE INTO repo_seen_peeks(session_id, span_key, created_at, file_sig) VALUES (?, ?, ?, ?)",
+                            [
+                                (
+                                    session_id,
+                                    sp,
+                                    now,
+                                    _current_file_peek_sig(root_resolved, sp.split(":", 1)[0], sig_cache) or "",
+                                )
+                                for sp in new_for_repo
+                            ],
                         )
                         repo_conn.commit()
 
@@ -627,14 +713,32 @@ class StoreRetrievalMixin:
                     finally:
                         _SWEEP_NORMALIZE_JIT_PATHS.reset(sweep_tok)
                     if seen_keys_recorded:
+                        pk_sig_cache: dict[str, str | None] = {}
                         model_conn.executemany(
-                            "INSERT OR IGNORE INTO ws_seen_peeks(ws_hash, session_id, span_key, created_at) VALUES (?, ?, ?, ?)",
-                            [(ws_hash, session_id, sk, now) for sk in seen_keys_recorded],
+                            "INSERT OR REPLACE INTO ws_seen_peeks(ws_hash, session_id, span_key, created_at, file_sig) VALUES (?, ?, ?, ?, ?)",
+                            [
+                                (
+                                    ws_hash,
+                                    session_id,
+                                    sk,
+                                    now,
+                                    _current_file_peek_sig(root_resolved, sk.split(":", 1)[0], pk_sig_cache) or "",
+                                )
+                                for sk in seen_keys_recorded
+                            ],
                         )
                         if session_id.startswith("sweep:"):
                             repo_conn.executemany(
-                                "INSERT OR IGNORE INTO repo_seen_peeks(session_id, span_key, created_at) VALUES (?, ?, ?)",
-                                [(session_id, sk, now) for sk in seen_keys_recorded],
+                                "INSERT OR REPLACE INTO repo_seen_peeks(session_id, span_key, created_at, file_sig) VALUES (?, ?, ?, ?)",
+                                [
+                                    (
+                                        session_id,
+                                        sk,
+                                        now,
+                                        _current_file_peek_sig(root_resolved, sk.split(":", 1)[0], pk_sig_cache) or "",
+                                    )
+                                    for sk in seen_keys_recorded
+                                ],
                             )
                         model_conn.commit()
                     if repo_conn.in_transaction:

@@ -40,6 +40,11 @@ def _legacy_unconfigured_model_slug(canonical: str) -> str:
     return f"{low_slug[:64]}_{suffix}"
 
 
+def _is_sqlite_lock_err(exc: sqlite3.OperationalError) -> bool:
+    msg = str(exc).lower()
+    return "locked" in msg or "busy" in msg
+
+
 def _exec_alter_idempotent(conn: sqlite3.Connection, sql: str, *, allow_missing_col: bool = False) -> None:
     try:
         conn.execute(sql)
@@ -81,6 +86,9 @@ class StoreLifecycleMixin:
                 v9_row = conn.execute("SELECT value FROM meta WHERE key = 'schema_v9'").fetchone()
                 v10_row = conn.execute("SELECT value FROM meta WHERE key = 'schema_v10'").fetchone()
                 root_row = conn.execute("SELECT value FROM meta WHERE key = 'repo_root'").fetchone()
+                repo_peek_cols = {
+                    str(r[1]) for r in conn.execute("PRAGMA table_info(repo_seen_peeks)").fetchall()
+                }
                 already_v10 = bool(
                     v8_row
                     and v8_row[0] == "1"
@@ -90,6 +98,7 @@ class StoreLifecycleMixin:
                     and v10_row[0] == "1"
                     and root_row
                     and root_row[0] == str(repo_root)
+                    and "file_sig" in repo_peek_cols
                 )
             except sqlite3.OperationalError:
                 already_v10 = False
@@ -129,6 +138,7 @@ class StoreLifecycleMixin:
                         session_id TEXT NOT NULL,
                         span_key TEXT NOT NULL,
                         created_at REAL NOT NULL,
+                        file_sig TEXT NOT NULL DEFAULT '',
                         PRIMARY KEY (session_id, span_key)
                     );
                     CREATE TABLE IF NOT EXISTS repo_sweep_spec (
@@ -182,6 +192,14 @@ class StoreLifecycleMixin:
                         _exec_alter_idempotent(
                             conn,
                             "ALTER TABLE repo_sweep_tickets ADD COLUMN session_scope TEXT NOT NULL DEFAULT ''",
+                        )
+                    repo_peek_cols = {
+                        str(r[1]) for r in conn.execute("PRAGMA table_info(repo_seen_peeks)").fetchall()
+                    }
+                    if repo_peek_cols and "file_sig" not in repo_peek_cols:
+                        _exec_alter_idempotent(
+                            conn,
+                            "ALTER TABLE repo_seen_peeks ADD COLUMN file_sig TEXT NOT NULL DEFAULT ''",
                         )
                     conn.execute(
                         "UPDATE repo_sweep_tickets SET ws_hash = ? WHERE ws_hash = '' OR ws_hash IS NULL",
@@ -266,9 +284,13 @@ class StoreLifecycleMixin:
                     continue
                 try:
                     l_conn = sqlite3.connect(str(legacy_path), timeout=1.0)
-                except sqlite3.OperationalError:
-                    if is_digest_scoped:
-                        return legacy_path
+                except sqlite3.OperationalError as exc:
+                    if _is_sqlite_lock_err(exc):
+                        if is_digest_scoped:
+                            return legacy_path
+                        raise sqlite3.OperationalError(
+                            f"Legacy model DB {legacy_path.name} is locked; deferring migration to {target_path.name}"
+                        ) from exc
                     continue
                 except sqlite3.Error:
                     continue
@@ -284,9 +306,15 @@ class StoreLifecycleMixin:
                         busy = int(ck_row[0]) if ck_row and ck_row[0] is not None else 0
                         if busy != 0:
                             deferred_busy = True
-                except sqlite3.OperationalError:
+                except sqlite3.OperationalError as exc:
                     if owner_matches or is_digest_scoped:
                         deferred_busy = True
+                    elif _is_sqlite_lock_err(exc):
+                        raise sqlite3.OperationalError(
+                            f"Legacy model DB {legacy_path.name} is locked while verifying owner; deferring migration to {target_path.name}"
+                        ) from exc
+                    else:
+                        owner_matches = False
                 except sqlite3.Error:
                     owner_matches = False
                 finally:
@@ -333,6 +361,14 @@ class StoreLifecycleMixin:
                 _exec_alter_idempotent(
                     conn,
                     "ALTER TABLE ws_tickets ADD COLUMN shared_ticket_id INTEGER",
+                )
+            peek_cols = {
+                str(r[1]) for r in conn.execute("PRAGMA table_info(ws_seen_peeks)").fetchall()
+            }
+            if peek_cols and "file_sig" not in peek_cols:
+                _exec_alter_idempotent(
+                    conn,
+                    "ALTER TABLE ws_seen_peeks ADD COLUMN file_sig TEXT NOT NULL DEFAULT ''",
                 )
             conn.commit()
         except BaseException:
@@ -418,6 +454,7 @@ class StoreLifecycleMixin:
             needs_hud_fp_col = False
             needs_ticket_scope_col = False
             needs_ticket_shared_id_col = False
+            needs_peek_sig_col = False
             existing_seeds: dict[str, tuple[str, str, str]] = {}
             try:
                 if existing_meta.get("schema_ready") == "1":
@@ -427,6 +464,9 @@ class StoreLifecycleMixin:
                     ticket_cols = {
                         str(r[1]) for r in conn.execute("PRAGMA table_info(ws_tickets)").fetchall()
                     }
+                    peek_cols = {
+                        str(r[1]) for r in conn.execute("PRAGMA table_info(ws_seen_peeks)").fetchall()
+                    }
                     has_audit_meta = (
                         conn.execute(
                             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='ws_audit_meta'"
@@ -435,7 +475,12 @@ class StoreLifecycleMixin:
                     )
                     if "hl_turn_seq" in hud_cols and "sw_turn_seq" not in hud_cols:
                         needs_hud_col_rename = True
-                    if ("sw_turn_seq" in hud_cols or needs_hud_col_rename) and has_audit_meta and ticket_cols:
+                    if (
+                        ("sw_turn_seq" in hud_cols or needs_hud_col_rename)
+                        and has_audit_meta
+                        and ticket_cols
+                        and peek_cols
+                    ):
                         needs_schema = False
                         if "last_audit_fp" not in hud_cols:
                             needs_hud_fp_col = True
@@ -443,6 +488,8 @@ class StoreLifecycleMixin:
                             needs_ticket_scope_col = True
                         if "shared_ticket_id" not in ticket_cols:
                             needs_ticket_shared_id_col = True
+                        if "file_sig" not in peek_cols:
+                            needs_peek_sig_col = True
                     if expected_seeds:
                         existing_seeds = {
                             str(r[0]): (str(r[1]), str(r[2]), str(r[3]))
@@ -468,6 +515,7 @@ class StoreLifecycleMixin:
                 and not needs_hud_fp_col
                 and not needs_ticket_scope_col
                 and not needs_ticket_shared_id_col
+                and not needs_peek_sig_col
                 and not needs_meta_write
                 and not needs_seed_write
             ):
@@ -536,6 +584,7 @@ class StoreLifecycleMixin:
                         session_id TEXT NOT NULL,
                         span_key TEXT NOT NULL,
                         created_at REAL NOT NULL,
+                        file_sig TEXT NOT NULL DEFAULT '',
                         PRIMARY KEY (ws_hash, session_id, span_key)
                     );
                     CREATE TABLE IF NOT EXISTS ws_session_hud (
@@ -569,6 +618,7 @@ class StoreLifecycleMixin:
                 or needs_hud_fp_col
                 or needs_ticket_scope_col
                 or needs_ticket_shared_id_col
+                or needs_peek_sig_col
             ):
                 self._run_serialized_model_alters(conn)
 
