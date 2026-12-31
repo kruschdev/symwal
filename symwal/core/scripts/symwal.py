@@ -317,20 +317,52 @@ def _git_run(
         )
 
 
+_SURR_PREFIX = "__symwal_surr__/"
+
+
 def _sqlite_safe_text(s: str) -> str:
-    """Return `s` unchanged if valid UTF-8; otherwise encode raw OS bytes deterministically into reversible ASCII-safe text."""
-    try:
-        s.encode("utf-8")
+    """Return `s` unchanged if valid UTF-8 and not prefixed with `_SURR_PREFIX`; otherwise injectively encode raw OS bytes into colon-free reversible ASCII-safe text."""
+    if not s.startswith(_SURR_PREFIX):
+        try:
+            s.encode("utf-8")
+            return s
+        except UnicodeEncodeError:
+            pass
+    raw = os.fsencode(s)
+    parts: list[str] = []
+    for b in raw:
+        if 0x20 <= b <= 0x7E and b not in (0x25, 0x3A):
+            parts.append(chr(b))
+        else:
+            parts.append(f"%{b:02X}")
+    return _SURR_PREFIX + "".join(parts)
+
+
+def _decode_sqlite_safe_text(s: str) -> str:
+    """Reverse `_sqlite_safe_text` encoding back to OS path text; fall back to `s` if malformed."""
+    if not s.startswith(_SURR_PREFIX):
         return s
-    except UnicodeEncodeError:
-        raw = os.fsencode(s)
-        parts: list[str] = []
-        for b in raw:
-            if 0x20 <= b <= 0x7E and b != 0x25:
-                parts.append(chr(b))
+    body = s[len(_SURR_PREFIX) :]
+    buf = bytearray()
+    i = 0
+    n = len(body)
+    try:
+        while i < n:
+            ch = body[i]
+            if ch == "%":
+                if i + 2 >= n:
+                    return s
+                hex2 = body[i + 1 : i + 3]
+                if not all(c in "0123456789abcdefABCDEF" for c in hex2):
+                    return s
+                buf.append(int(hex2, 16))
+                i += 3
             else:
-                parts.append(f"%{b:02X}")
-        return "surr:" + "".join(parts)
+                buf.extend(ch.encode("utf-8"))
+                i += 1
+        return os.fsdecode(bytes(buf))
+    except (ValueError, UnicodeEncodeError):
+        return s
 
 
 def _git_path_exists_at_ref(
@@ -540,10 +572,76 @@ def _encode_workspace_text(text: str, rel: str, encoding: str, newline: str = "\
     return payload
 
 
-def _atomic_write_bytes_core(path: Path, payload: bytes) -> None:
+def _path_has_symlink_component(root_resolved: Path, rel: str) -> bool:
+    """Return True if any path component of `rel` under `root_resolved` is a symlink or escapes `root_resolved`."""
+    if not rel or "\x00" in rel or Path(rel).is_absolute():
+        return True
+    try:
+        root = root_resolved.resolve()
+    except OSError:
+        return True
+    probe = root
+    for part in Path(rel).parts:
+        if part in ("", "."):
+            continue
+        if part == "..":
+            probe = probe.parent
+            if not probe.is_relative_to(root):
+                return True
+            continue
+        probe = probe / part
+        try:
+            if probe.is_symlink():
+                return True
+        except OSError:
+            return True
+    try:
+        if not (root / rel).resolve().is_relative_to(root):
+            return True
+    except (OSError, ValueError):
+        return True
+    return False
+
+
+def _atomic_write_bytes_core(
+    path: Path,
+    payload: bytes,
+    *,
+    root_resolved: Path | None = None,
+) -> None:
     """Atomically write `payload` to `path` without following symlinks, preserving existing regular-file mode bits."""
-    if path.is_symlink():
-        raise OSError(f"Refusing to overwrite symlink target: {path}")
+    def _assert_safe_target() -> None:
+        if path.is_symlink():
+            raise OSError(f"Refusing to overwrite symlink target: {path}")
+        if root_resolved is not None:
+            try:
+                root = root_resolved.resolve()
+            except OSError as exc:
+                raise OSError(f"Cannot resolve workspace root {root_resolved}: {exc}") from exc
+            cur = path
+            reached_root = False
+            while cur != cur.parent:
+                if cur == root:
+                    reached_root = True
+                    break
+                if cur.is_symlink():
+                    raise OSError(f"Refusing to overwrite symlink target: {cur}")
+                cur = cur.parent
+            if not reached_root:
+                try:
+                    rel_cand = path.relative_to(root_resolved)
+                except ValueError as exc:
+                    raise OSError(f"Refusing to write outside workspace root {root}: {path}") from exc
+                if _path_has_symlink_component(root, rel_cand.as_posix()):
+                    raise OSError(f"Refusing to overwrite symlink target: {path}")
+            else:
+                try:
+                    if not path.resolve().is_relative_to(root):
+                        raise OSError(f"Refusing to write outside workspace root {root}: {path}")
+                except (OSError, ValueError) as exc:
+                    raise OSError(f"Refusing to write outside workspace root {root}: {path}") from exc
+
+    _assert_safe_target()
     orig_mode: int | None = None
     try:
         st = os.lstat(path)
@@ -561,8 +659,7 @@ def _atomic_write_bytes_core(path: Path, payload: bytes) -> None:
             fh.flush()
         if orig_mode is not None:
             os.chmod(tmp_path, orig_mode)
-        if path.is_symlink():
-            raise OSError(f"Refusing to overwrite symlink target: {path}")
+        _assert_safe_target()
         os.replace(tmp_path, path)
     except BaseException:
         with contextlib.suppress(OSError):
@@ -570,13 +667,20 @@ def _atomic_write_bytes_core(path: Path, payload: bytes) -> None:
         raise
 
 
-def _write_workspace_text(path: Path, text: str, encoding: str, newline: str = "\n") -> bytes:
+def _write_workspace_text(
+    path: Path,
+    text: str,
+    encoding: str,
+    newline: str = "\n",
+    *,
+    root_resolved: Path | None = None,
+) -> bytes:
     normalized = _normalize_newlines(text, newline)
     try:
         payload = normalized.encode(encoding)
     except (LookupError, UnicodeEncodeError) as exc:
         raise ValueError(f"Cannot encode {path.name} as {encoding}: {exc}") from exc
-    _atomic_write_bytes_core(path, payload)
+    _atomic_write_bytes_core(path, payload, root_resolved=root_resolved)
     return payload
 
 
@@ -610,7 +714,21 @@ def _validate_mutable_workspace_path(
     root_resolved = repo_root.resolve()
     raw_in = (rel or "").strip()
     if not raw_in or "\x00" in raw_in:
-        return None, "", f"Invalid file path: {rel!r}"
+        return None, "", f"Invalid file path: {_sqlite_safe_text(rel or '')!r}"
+    if raw_in.startswith(_SURR_PREFIX):
+        decoded_in = _decode_sqlite_safe_text(raw_in)
+        if decoded_in != raw_in:
+            lit_exists = (not _path_has_symlink_component(root_resolved, raw_in)) and (root_resolved / raw_in).exists()
+            if not decoded_in or "\x00" in decoded_in or Path(decoded_in).is_absolute():
+                if not lit_exists:
+                    return None, "", f"Invalid file path: {_sqlite_safe_text(raw_in)!r}"
+            elif _path_has_symlink_component(root_resolved, decoded_in):
+                if not lit_exists:
+                    return None, "", f"Forbidden symlink or escaped path: {_sqlite_safe_text(raw_in)!r}"
+            else:
+                dec_abs = (root_resolved / decoded_in).resolve()
+                if dec_abs.exists() or not lit_exists:
+                    raw_in = decoded_in
     if raw_in.startswith("/workspace/"):
         rel_p = raw_in[len("/workspace/") :]
     elif Path(raw_in).is_absolute():
@@ -994,6 +1112,8 @@ def _extract_raw_action_positionals(raw_non_sep: list[str], action_names: tuple[
         return list(raw_non_sep[1:])
     matched = False
     matched_act = ""
+    saw_action_opt = False
+    saw_positional = False
     out: list[str] = []
     payload_taken = 0
     i = 0
@@ -1013,6 +1133,7 @@ def _extract_raw_action_positionals(raw_non_sep: list[str], action_names: tuple[
                     i += 1
                     continue
         if tok_s == "--action" and i + 1 < len(raw_non_sep):
+            saw_action_opt = True
             act_v = raw_non_sep[i + 1].strip().strip('"').strip("'").strip("`").strip("[] ,")
             if act_v in action_names:
                 matched = True
@@ -1020,6 +1141,7 @@ def _extract_raw_action_positionals(raw_non_sep: list[str], action_names: tuple[
             i += 2
             continue
         if tok_s.startswith(("--action=", "action=")):
+            saw_action_opt = True
             act_v = tok_s.split("=", 1)[1].strip().strip('"').strip("'").strip("`").strip("[] ,")
             if act_v in action_names:
                 matched = True
@@ -1032,6 +1154,14 @@ def _extract_raw_action_positionals(raw_non_sep: list[str], action_names: tuple[
         if tok_s in _CLI_BOOL_OPTS or tok_s.startswith(_CLI_KV_PREFIXES):
             i += 1
             continue
+        if not matched and not saw_action_opt and not saw_positional and not tok_s.startswith("-"):
+            saw_positional = True
+            pos_act = tok_s.strip('"').strip("'").strip("`").strip("[] ,")
+            if pos_act in action_names:
+                matched = True
+                matched_act = pos_act
+                i += 1
+                continue
         out.append(tok)
         i += 1
     return out if matched else None
@@ -1314,12 +1444,12 @@ def run_compound_audit(
             ):
                 if rel not in kept_new_source_files:
                     kept_new_source_files.append(rel)
-                if rel.endswith(".py") and not (resolved_root / rel).is_symlink() and (resolved_root / rel).is_file():
+                if rel.endswith(".py") and not _path_has_symlink_component(resolved_root, rel) and (resolved_root / rel).is_file():
                     if rel not in modified_py:
                         modified_py.append(rel)
                 elif rel not in modified_non_py_tracked:
                     modified_non_py_tracked.append(rel)
-            elif rel.endswith(".py") and not (resolved_root / rel).is_symlink() and (resolved_root / rel).is_file():
+            elif rel.endswith(".py") and not _path_has_symlink_component(resolved_root, rel) and (resolved_root / rel).is_file():
                 if is_rename_entry and rel in kept_new_source_files:
                     if rel not in modified_py:
                         modified_py.append(rel)
@@ -1334,7 +1464,7 @@ def run_compound_audit(
                             protected_modified.append(rel)
                     elif rel not in modified_py:
                         modified_py.append(rel)
-            elif (rel.endswith((".md", ".rst", ".txt")) or rel.startswith("docs/")) and not (resolved_root / rel).is_symlink() and (resolved_root / rel).is_file():
+            elif (rel.endswith((".md", ".rst", ".txt")) or rel.startswith("docs/")) and not _path_has_symlink_component(resolved_root, rel) and (resolved_root / rel).is_file():
                 found_doc, doc_bytes, _abs_doc = _git_show_baseline(resolved_root, base_ref, rel, git_errors, text=False)
                 if found_doc and len(doc_bytes) >= 4000:
                     if (resolved_root / rel).stat().st_size < len(doc_bytes) * 0.2:
@@ -1408,14 +1538,18 @@ def run_compound_audit(
                     if rel not in protected_modified:
                         protected_modified.append(rel)
                     continue
-            if status_str.startswith("D") or not (resolved_root / rel).exists():
+            if status_str.startswith("D") or rel in deleted_tracked_files or not (resolved_root / rel).exists():
                 if rel not in deleted_tracked_files:
                     deleted_tracked_files.append(rel)
             else:
                 if _git_path_exists_at_ref(resolved_root, base_ref, rel, git_errors) is False:
                     if rel not in kept_new_source_files:
                         kept_new_source_files.append(rel)
-                if rel.endswith(".py") and not (resolved_root / rel).is_symlink() and (resolved_root / rel).is_file():
+                if (
+                    rel.endswith(".py")
+                    and not _path_has_symlink_component(resolved_root, rel)
+                    and (resolved_root / rel).is_file()
+                ):
                     if rel not in modified_py:
                         modified_py.append(rel)
                 elif rel not in modified_non_py_tracked:
@@ -1464,15 +1598,15 @@ def run_compound_audit(
                 base_blob_cache[rel] = base_bytes_b
                 base_sha = _blob_sha256(base_bytes_b)
                 if len(base_bytes_b) >= 4000 and len(src.encode(src_enc, errors="replace")) < 0.30 * len(base_bytes_b):
-                    if p.is_symlink():
+                    if _path_has_symlink_component(resolved_root, rel):
                         continue
                     prev_good_w = conn.execute("SELECT value FROM meta WHERE key=?", (f"last_good_py:{rel_db_key}",)).fetchone()
                     decoded_good = _decode_last_good_py(prev_good_w[0] if prev_good_w else None, base_sha)
                     if decoded_good is not None:
                         good_src, good_enc = decoded_good
-                        _write_workspace_text(p, good_src, good_enc, _detect_newline(good_src))
+                        _write_workspace_text(p, good_src, good_enc, _detect_newline(good_src), root_resolved=resolved_root)
                     else:
-                        _atomic_write_bytes_core(p, base_bytes_b)
+                        _atomic_write_bytes_core(p, base_bytes_b, root_resolved=resolved_root)
                         if rel in modified_py:
                             modified_py.remove(rel)
                     compile_errors[rel] = (
@@ -1505,18 +1639,36 @@ def run_compound_audit(
                             base_txt_del = base_txt_decoded
                             base_lines_del = base_txt_del.splitlines()
                             wipe_note = ""
-                            if len(base_lines_del) >= 100 and len(src.splitlines()) < len(base_lines_del) * 0.5 and len(referenced_deleted) >= 2 and not p.is_symlink():
+                            if (
+                                len(base_lines_del) >= 100
+                                and len(src.splitlines()) < len(base_lines_del) * 0.5
+                                and len(referenced_deleted) >= 2
+                                and not _path_has_symlink_component(resolved_root, rel)
+                            ):
                                 prev_good_w = conn.execute("SELECT value FROM meta WHERE key=?", (f"last_good_py:{rel_db_key}",)).fetchone()
                                 decoded_good = _decode_last_good_py(prev_good_w[0] if prev_good_w else None, base_sha)
-                                if decoded_good is not None:
-                                    good_src, good_enc = decoded_good
-                                    _write_workspace_text(p, good_src, good_enc, _detect_newline(good_src))
-                                else:
-                                    _atomic_write_bytes_core(p, base_bytes_b)
-                                wipe_note = (
-                                    f" (AUTO-RECOVERY: Detected accidental write_file wipe truncating {len(base_lines_del)}-line {rel_db_key}; "
-                                    f"SymWAL restored {rel_db_key} on disk — now apply ONLY your surgical change via ['replace_span', '{rel_db_key}:<start>-<end>', '<new_code>']!)"
+                                target_clean_txt = decoded_good[0] if decoded_good is not None else base_txt_decoded
+                                # CB-13b / BUG-SW-193 (tests/test_symwal.py:3720): allow 1-line catastrophic stub wipe (<5% baseline bytes)
+                                # while refusing partial truncations with unrelated/reordered working-copy edits.
+                                is_total_stub_wipe = (
+                                    len(src.splitlines()) <= 1
+                                    and len(src.encode(src_enc, errors="replace")) < 0.05 * len(base_bytes_b)
                                 )
+                                if not is_total_stub_wipe and _audit_recovery_has_unrelated_edits(src, target_clean_txt, rel):
+                                    wipe_note = (
+                                        f" (RECOVERY_REFUSED: {rel_db_key} has unrelated working-copy edits outside the accidental deletion — "
+                                        f"restore {referenced_deleted} directly without auto-restore.)"
+                                    )
+                                else:
+                                    if decoded_good is not None:
+                                        good_src, good_enc = decoded_good
+                                        _write_workspace_text(p, good_src, good_enc, _detect_newline(good_src), root_resolved=resolved_root)
+                                    else:
+                                        _atomic_write_bytes_core(p, base_bytes_b, root_resolved=resolved_root)
+                                    wipe_note = (
+                                        f" (AUTO-RECOVERY: Detected accidental write_file wipe truncating {len(base_lines_del)}-line {rel_db_key}; "
+                                        f"SymWAL restored {rel_db_key} on disk — now apply ONLY your surgical change via ['replace_span', '{rel_db_key}:<start>-<end>', '<new_code>']!)"
+                                    )
                             compile_errors[rel] = (
                                 f"AccidentalDeletionError: Existing exported symbol(s) {referenced_deleted} were deleted from {rel_db_key} "
                                 f"(still imported/referenced elsewhere in the repo) — restore them!{wipe_note}"
@@ -1658,8 +1810,11 @@ def run_compound_audit(
                                         continue
                                     b_s, c_s = bn_t.value.value, cn_t.value.value
                                     if not (
-                                        ("{{" in b_s and c_s.count("{{") < b_s.count("{{"))
-                                        or ("}}" in b_s and c_s.count("}}") < b_s.count("}}"))
+                                        (
+                                            ("{{" in b_s and c_s.count("{{") < b_s.count("{{"))
+                                            or ("}}" in b_s and c_s.count("}}") < b_s.count("}}"))
+                                        )
+                                        and b_s.replace("{", "").replace("}", "") == c_s.replace("{", "").replace("}", "")
                                     ):
                                         continue
                                     bs_t, be_t = int(bn_t.lineno), int(getattr(bn_t, "end_lineno", bn_t.lineno) or bn_t.lineno)
@@ -1667,9 +1822,9 @@ def run_compound_audit(
                                     cur_lns_h = _split_physical_lines_keepends(healed_src)
                                     healed_src = "".join(cur_lns_h[: cs_t - 1]) + "".join(b_lns_tp[bs_t - 1 : be_t]) + "".join(cur_lns_h[ce_t:])
                                     healed_any = True
-                            if healed_any and not p.is_symlink():
+                            if healed_any and not _path_has_symlink_component(resolved_root, rel):
                                 healed_bytes = _encode_workspace_text(healed_src, rel, src_enc, _src_nl)
-                                _atomic_write_bytes_core(p, healed_bytes)
+                                _atomic_write_bytes_core(p, healed_bytes, root_resolved=resolved_root)
                                 src = healed_src
                                 undef = check_newly_introduced_undefined_names(resolved_root, rel)
                     except RecursionError:
@@ -3559,6 +3714,9 @@ def run_compound_audit(
                 pytest_report["incomplete"] = True
             if fail_nodes:
                 pytest_report["failing_nodes"] = fail_nodes[:5]
+            if _meta_out is not None:
+                _meta_out["pytest_full_output"] = nd_comb_str
+                _meta_out["all_failing_nodes"] = list(fail_nodes)
             if zero_regressions_vs_baseline and not pt_passed:
                 pytest_report["zero_regressions_vs_baseline"] = True
             if unrelated_preexisting_err:
@@ -3751,7 +3909,7 @@ def run_compound_audit(
                         continue
                     c_rel_db = _sqlite_safe_text(c_rel)
                     c_path = resolved_root / c_rel
-                    if c_path.is_symlink():
+                    if _path_has_symlink_component(resolved_root, c_rel):
                         continue
                     _safe_commit(conn)
                     found_ar, ar_bytes, _abs_ar = _git_show_baseline(resolved_root, base_ref, c_rel, git_errors, text=False)
@@ -3768,7 +3926,7 @@ def run_compound_audit(
                             refused_recovery_notes.append(f"{c_rel_db} (RECOVERY_REFUSED: unrelated working-copy edits would be clobbered)")
                             compile_errors[c_rel] += f" (RECOVERY_REFUSED: {c_rel_db} has unrelated working-copy edits outside the syntax error — fix directly without auto-restore.)"
                         else:
-                            _write_workspace_text(c_path, good_s, good_e, _detect_newline(good_s))
+                            _write_workspace_text(c_path, good_s, good_e, _detect_newline(good_s), root_resolved=resolved_root)
                             auto_restored_notes.append(f"{c_rel_db} (restored to last compiling edit)")
                             restored_c_rels.append(c_rel_db)
                     elif found_ar:
@@ -3777,7 +3935,7 @@ def run_compound_audit(
                             refused_recovery_notes.append(f"{c_rel_db} (RECOVERY_REFUSED: unrelated working-copy edits would be clobbered)")
                             compile_errors[c_rel] += f" (RECOVERY_REFUSED: {c_rel_db} has unrelated working-copy edits outside the syntax error — fix directly without auto-restore.)"
                         else:
-                            _atomic_write_bytes_core(c_path, ar_bytes)
+                            _atomic_write_bytes_core(c_path, ar_bytes, root_resolved=resolved_root)
                             auto_restored_notes.append(f"{c_rel_db} (restored to clean baseline)")
                             restored_c_rels.append(c_rel_db)
                 if auto_restored_notes:
@@ -3801,7 +3959,7 @@ def run_compound_audit(
                     st_r2 = conn.execute("SELECT value FROM meta WHERE key=?", (f"syn_streak:{c_rel_db}",)).fetchone()
                     if st_r2 and str(st_r2[0]).isdigit() and int(st_r2[0]) >= 2:
                         c_path2 = resolved_root / c_rel
-                        if c_path2.is_symlink():
+                        if _path_has_symlink_component(resolved_root, c_rel):
                             continue
                         _safe_commit(conn)
                         found_ar2, ar2_bytes, _abs_ar2 = _git_show_baseline(resolved_root, base_ref, c_rel, git_errors, text=False)
@@ -3817,7 +3975,7 @@ def run_compound_audit(
                             if _audit_recovery_has_unrelated_edits(cur_ar2_txt, good_s2, c_rel):
                                 compile_errors[c_rel] += f" (RECOVERY_REFUSED: {c_rel_db} has unrelated working-copy edits outside the syntax error — fix directly without auto-restore.)"
                             else:
-                                _write_workspace_text(c_path2, good_s2, good_e2, _detect_newline(good_s2))
+                                _write_workspace_text(c_path2, good_s2, good_e2, _detect_newline(good_s2), root_resolved=resolved_root)
                                 compile_errors[c_rel] += f" (AUTO-RECOVERY: 2nd consecutive SyntaxError on {c_rel_db} — restored last compiling edit on disk; apply surgical ['replace_span', '{c_rel_db}:<body_s>-<body_e>', '<new_code>']!)"
                                 conn.execute("DELETE FROM meta WHERE key=?", (f"syn_streak:{c_rel_db}",))
                                 _safe_commit(conn)
@@ -3826,7 +3984,7 @@ def run_compound_audit(
                             if _audit_recovery_has_unrelated_edits(cur_ar2_txt, base_ar2_txt, c_rel):
                                 compile_errors[c_rel] += f" (RECOVERY_REFUSED: {c_rel_db} has unrelated working-copy edits outside the syntax error — fix directly without auto-restore.)"
                             else:
-                                _atomic_write_bytes_core(c_path2, ar2_bytes)
+                                _atomic_write_bytes_core(c_path2, ar2_bytes, root_resolved=resolved_root)
                                 compile_errors[c_rel] += f" (AUTO-RECOVERY: 2nd consecutive SyntaxError on {c_rel_db} — restored clean baseline on disk; apply surgical ['replace_span', '{c_rel_db}:<body_s>-<body_e>', '<new_code>']!)"
                                 conn.execute("DELETE FROM meta WHERE key=?", (f"syn_streak:{c_rel_db}",))
                                 _safe_commit(conn)
@@ -3952,6 +4110,9 @@ def main(argv: list[str] | None = None) -> int:
     clean_argv: list[str] = []
     in_raw_payload_action = False
     expect_action_val = False
+    expect_opt_val = False
+    saw_action_opt = False
+    saw_positional = False
     for tok in stripped_argv:
         if in_raw_payload_action:
             clean_argv.append(tok)
@@ -3963,29 +4124,48 @@ def main(argv: list[str] | None = None) -> int:
                 in_raw_payload_action = True
                 clean_argv.append("--")
             continue
+        if expect_opt_val:
+            expect_opt_val = False
+            clean_argv.append(tok)
+            continue
         if tok == "--action":
             expect_action_val = True
+            saw_action_opt = True
             clean_argv.append(tok)
             continue
         if tok.startswith("--action="):
+            saw_action_opt = True
             clean_argv.append(tok)
             if tok.split("=", 1)[1].strip().strip('"').strip("'").strip("`").strip("[] ,") in _raw_kv_stop_actions:
                 in_raw_payload_action = True
                 clean_argv.append("--")
+            continue
+        if tok in _CLI_OPTS_WITH_VAL:
+            expect_opt_val = True
+            clean_argv.append(tok)
+            continue
+        if tok in _CLI_BOOL_OPTS:
+            clean_argv.append(tok)
             continue
         kv_match = re.match(r"^(action|query|root_cause|work_items|invariants|repro_cmd|reason|peek|note)=(.+)$", tok, re.DOTALL)
         if kv_match:
             kv_key = kv_match.group(1)
             kv_val = kv_match.group(2).strip().strip('"').strip("'").strip("`")
             clean_argv.extend([f"--{kv_key}", kv_val])
-            if kv_key == "action" and kv_val.strip("[] ,") in _raw_kv_stop_actions:
-                in_raw_payload_action = True
-                clean_argv.append("--")
+            if kv_key == "action":
+                saw_action_opt = True
+                if kv_val.strip("[] ,") in _raw_kv_stop_actions:
+                    in_raw_payload_action = True
+                    clean_argv.append("--")
+        elif tok.startswith(_CLI_KV_PREFIXES):
+            clean_argv.append(tok)
         else:
             clean_argv.append(tok)
-            if not clean_argv[:-1] and tok.strip("[] ,") in _raw_kv_stop_actions:
-                in_raw_payload_action = True
-                clean_argv.append("--")
+            if not saw_positional and not saw_action_opt and not tok.startswith("-"):
+                saw_positional = True
+                if tok.strip("[] ,") in _raw_kv_stop_actions:
+                    in_raw_payload_action = True
+                    clean_argv.append("--")
 
     repo_root = discover_repo_root()
     ws_hash = workspace_hash(repo_root)
@@ -4168,12 +4348,14 @@ def main(argv: list[str] | None = None) -> int:
             restored_turn_wipes: list[str] = []
             if dirty_files and post_action != "audit":
                 b_ref_turn = _baseline_ref(repo_root)
+                root_res_turn = repo_root.resolve()
                 kept_dirty: list[str] = []
                 for df_item in dirty_files:
-                    df_path = repo_root / df_item
+                    df_path = root_res_turn / df_item
                     if (
                         df_item.endswith(".py")
                         and not df_item.startswith(("tests/", "test/"))
+                        and not _path_has_symlink_component(root_res_turn, df_item)
                         and df_path.is_file()
                         and df_path.stat().st_size < 16000
                     ):
@@ -4184,9 +4366,21 @@ def main(argv: list[str] | None = None) -> int:
                             dec_turn = _decode_last_good_py(prev_good_turn[0] if prev_good_turn else None, base_sha_turn)
                             if dec_turn is not None:
                                 good_s_t, good_e_t = dec_turn
-                                _write_workspace_text(df_path, good_s_t, good_e_t, _detect_newline(good_s_t))
-                                restored_turn_wipes.append(df_item)
-                            elif _git_run(["--literal-pathspecs", "checkout", b_ref_turn, "--", df_item], cwd=repo_root).returncode == 0:
+                                try:
+                                    _write_workspace_text(
+                                        df_path,
+                                        good_s_t,
+                                        good_e_t,
+                                        _detect_newline(good_s_t),
+                                        root_resolved=root_res_turn,
+                                    )
+                                    restored_turn_wipes.append(df_item)
+                                except OSError:
+                                    pass
+                            elif (
+                                not _path_has_symlink_component(root_res_turn, df_item)
+                                and _git_run(["--literal-pathspecs", "checkout", b_ref_turn, "--", df_item], cwd=repo_root).returncode == 0
+                            ):
                                 restored_turn_wipes.append(df_item)
                                 continue
                     kept_dirty.append(df_item)
@@ -4772,7 +4966,7 @@ def main(argv: list[str] | None = None) -> int:
                 raw_sp = list(extra_pos)
             target_spec = raw_sp[0].strip().strip('"').strip("'").strip("`") if raw_sp else ""
             has_explicit_new = len(raw_sp) >= 2
-            m_sp = re.match(r"^([^:]+):(\d+)(?:-(\d+))?$", target_spec)
+            m_sp = re.match(r"^(.+?):(\d+)(?:-(\d+))?$", target_spec)
             if not m_sp or not has_explicit_new:
                 print(json.dumps({"ok": False, "error": "Usage: positional_args=['replace_span', '<filepath>:<start_line>-<end_line>', '<new_code>']"}, indent=2))
                 return 0
@@ -5222,7 +5416,7 @@ def main(argv: list[str] | None = None) -> int:
                                     except (SyntaxError, ValueError):
                                         pass
                             if syntax_err_msg:
-                                _write_workspace_text(f_abs, clean_base_txt, clean_base_enc, clean_nl_sp)
+                                _write_workspace_text(f_abs, clean_base_txt, clean_base_enc, clean_nl_sp, root_resolved=root_resolved)
                                 orig_text = clean_base_txt
                                 orig_lines = clean_lines_sp
                                 orig_enc = clean_base_enc
@@ -5354,7 +5548,7 @@ def main(argv: list[str] | None = None) -> int:
                     pass
             try:
                 final_sp_bytes = _encode_workspace_text(candidate, rel_p, orig_enc, orig_nl)
-                _atomic_write_bytes_core(f_abs, final_sp_bytes)
+                _atomic_write_bytes_core(f_abs, final_sp_bytes, root_resolved=root_resolved)
             except (SyntaxError, ValueError, OSError) as exc:
                 print(json.dumps({"ok": False, "error": f"SyntaxError prevented disk write (file left clean): {exc}" if isinstance(exc, SyntaxError) else str(exc)}, indent=2))
                 return 0
@@ -5379,7 +5573,7 @@ def main(argv: list[str] | None = None) -> int:
                     cand_alt = "".join(orig_lines[: s_ln - 1]) + _normalize_newlines(b_alt, orig_nl) + "".join(orig_lines[e_ln:])
                     try:
                         alt_bytes = _encode_workspace_text(cand_alt, rel_p, orig_enc, orig_nl)
-                        _atomic_write_bytes_core(f_abs, alt_bytes)
+                        _atomic_write_bytes_core(f_abs, alt_bytes, root_resolved=root_resolved)
                     except (SyntaxError, ValueError, OSError):
                         continue
                     alt_warns = check_newly_introduced_undefined_names(root_resolved, rel_p)
@@ -5394,7 +5588,7 @@ def main(argv: list[str] | None = None) -> int:
                         hard_tpl_errs = alt_hard
                         break
             if hard_tpl_errs:
-                _atomic_write_bytes_core(f_abs, orig_raw)
+                _atomic_write_bytes_core(f_abs, orig_raw, root_resolved=root_resolved)
                 print(
                     json.dumps(
                         {
@@ -5411,7 +5605,7 @@ def main(argv: list[str] | None = None) -> int:
             # BUG-SW-259: Prevent `replace_span` from overwriting an existing public class method/property (`fastapi_15800` wiping `APIRouter.include_router`)
             del_mth_warns = [w for w in undef_sp_warns if "deleted existing public method/property" in w]
             if del_mth_warns:
-                _atomic_write_bytes_core(f_abs, orig_raw)
+                _atomic_write_bytes_core(f_abs, orig_raw, root_resolved=root_resolved)
                 print(
                     json.dumps(
                         {
@@ -5444,7 +5638,7 @@ def main(argv: list[str] | None = None) -> int:
                             wipe_lno = s_ln + off_w
                             break
                     if wipe_lno:
-                        _atomic_write_bytes_core(f_abs, orig_raw)
+                        _atomic_write_bytes_core(f_abs, orig_raw, root_resolved=root_resolved)
                         print(
                             json.dumps(
                                 {
@@ -5473,13 +5667,18 @@ def main(argv: list[str] | None = None) -> int:
             diff_out = _git_run(["--literal-pathspecs", "diff", "--", rel_p], cwd=root_resolved, text=True).stdout[:3000]
             cand_phys_lines = _split_physical_lines_keepends(candidate)
             line_delta = len(cand_phys_lines) - len(orig_lines)
-            hl_shift_span_memories(conn, repo_root, rel_p, s_ln, e_ln, line_delta)
+            hl_shift_span_memories(conn, repo_root, _sqlite_safe_text(rel_p), s_ln, e_ln, line_delta)
             arb_sp = _pybot_arbitrate_turn_scope(post_action="replace_span", has_undef=bool(undef_sp_warns))
+            try:
+                rel_p.encode("utf-8")
+                resp_sp_fp = rel_p
+            except UnicodeEncodeError:
+                resp_sp_fp = _sqlite_safe_text(rel_p)
             resp_sp: dict[str, object] = {
                 "ok": True,
                 "verdict": "ACTION_REQUIRED_FIX_UNDEFINED_SYMBOL" if undef_sp_warns else "EDIT_APPLIED_MUST_RUN_AUDIT_NEXT",
                 **arb_sp,
-                "filepath": rel_p,
+                "filepath": resp_sp_fp,
                 "replaced_lines": f"{s_ln}-{e_ln}",
                 **({"URGENT_UNDEFINED_SYMBOL_WARNING": undef_sp_warns[:4]} if undef_sp_warns else {}),
             }
@@ -5600,7 +5799,7 @@ def main(argv: list[str] | None = None) -> int:
                 return 0
             f_abs_wf.parent.mkdir(parents=True, exist_ok=True)
             try:
-                _atomic_write_bytes_core(f_abs_wf, best_wf_bytes)
+                _atomic_write_bytes_core(f_abs_wf, best_wf_bytes, root_resolved=root_resolved)
                 written_wf_bytes = best_wf_bytes
             except OSError as exc:
                 print(json.dumps({"ok": False, "error": str(exc)}, indent=2))
@@ -5696,7 +5895,7 @@ def main(argv: list[str] | None = None) -> int:
                 print(json.dumps({"ok": False, "error": err_ef_msg}, indent=2))
                 return 0
             try:
-                _atomic_write_bytes_core(f_abs_ef, best_ef_bytes)
+                _atomic_write_bytes_core(f_abs_ef, best_ef_bytes, root_resolved=root_resolved)
             except OSError as exc:
                 print(json.dumps({"ok": False, "error": str(exc)}, indent=2))
                 return 0
@@ -5757,12 +5956,98 @@ def main(argv: list[str] | None = None) -> int:
                 p_rv for p_rv in (rep.get("auto_reverted_test_edits") or [])
                 if _is_test_filepath(p_rv)
             ]
+            _markup_tokens = ("<html", "<body", "<svg", "<style", "<!DOCTYPE", "\\x1b[")
+            _forbidden_exc_tokens = (
+                "TypeError:",
+                "NameError:",
+                "AttributeError:",
+                "UnboundLocalError:",
+                "ImportError:",
+                "ModuleNotFoundError:",
+                "KeyError:",
+                "IndexError:",
+                "SyntaxError:",
+                "IndentationError:",
+                "ValidationError",
+                "ValueError:",
+                "RuntimeError:",
+                "NotImplementedError:",
+                "ZeroDivisionError:",
+                "OSError:",
+                "LookupError:",
+                "FastAPIError",
+                "HTTPException",
+                "Internal Server Error",
+                "status_code",
+            )
+            all_fail_nodes = list(audit_meta.get("all_failing_nodes") or pt_rep_chk.get("failing_nodes") or [])
+            full_pt_out = str(audit_meta.get("pytest_full_output") or pt_tail_chk)
+            _pt_lines = full_pt_out.splitlines()
+            _pt_sections: list[tuple[str, str]] = []
+            _cur_sec_hdr: str | None = None
+            _cur_sec_buf: list[str] = []
+            for _pl in _pt_lines:
+                _mh = re.match(r"^_{2,}\s+(.+?)\s+_{2,}$", _pl.strip())
+                if _mh:
+                    if _cur_sec_hdr is not None:
+                        _pt_sections.append((_cur_sec_hdr, "\n".join(_cur_sec_buf)))
+                    _cur_sec_hdr = _mh.group(1).strip()
+                    _cur_sec_buf = [_pl]
+                    continue
+                if _cur_sec_hdr is not None and re.match(r"^={3,}\s+.*\s+={3,}$", _pl.strip()):
+                    _pt_sections.append((_cur_sec_hdr, "\n".join(_cur_sec_buf)))
+                    _cur_sec_hdr = None
+                    _cur_sec_buf = []
+                    continue
+                if _cur_sec_hdr is not None:
+                    _cur_sec_buf.append(_pl)
+            if _cur_sec_hdr is not None:
+                _pt_sections.append((_cur_sec_hdr, "\n".join(_cur_sec_buf)))
+            rev_tests_set = set(rev_tests_chk)
+
+            def _node_qualifies_for_snapshot_ack(node_id: str) -> bool:
+                file_part = node_id.split("::", 1)[0]
+                if file_part in rev_tests_set:
+                    return True
+                node_parts = node_id.split("::")
+                dotted_nm = ".".join(node_parts[1:]) if len(node_parts) > 1 else ""
+                leaf_nm = node_parts[-1] if len(node_parts) > 1 else ""
+                matched_secs: list[str] = []
+                if dotted_nm:
+                    exact_secs = [sec for hdr, sec in _pt_sections if hdr == dotted_nm]
+                    if not exact_secs and leaf_nm and leaf_nm != dotted_nm:
+                        exact_secs = [sec for hdr, sec in _pt_sections if hdr == leaf_nm or hdr.endswith("." + leaf_nm)]
+                    if len(exact_secs) > 1 and file_part:
+                        by_file = [sec for sec in exact_secs if f"{file_part}:" in sec]
+                        if by_file:
+                            exact_secs = by_file
+                    matched_secs.extend(exact_secs)
+                summary_lines = [
+                    _pl
+                    for _pl in _pt_lines
+                    if _pl.strip().startswith((f"FAILED {node_id} ", f"FAILED {node_id}\t"))
+                    or _pl.strip() == f"FAILED {node_id}"
+                ]
+                node_block = "\n".join([*matched_secs, *summary_lines]).strip()
+                return (
+                    bool(node_block)
+                    and any(mt in node_block for mt in _markup_tokens)
+                    and not any(ek in node_block for ek in _forbidden_exc_tokens)
+                )
+
+            all_nodes_qualify_snap = (
+                all(_node_qualifies_for_snapshot_ack(fn) for fn in all_fail_nodes)
+                if all_fail_nodes
+                else not (not rev_tests_chk and pt_rep_chk.get("confirmed_baseline_regression"))
+            )
             has_markup_snapshot_sig = (
                 bool(rev_tests_chk)
-                or any(m_tok in pt_tail_chk for m_tok in ("<html", "<body", "<svg", "<style", "<!DOCTYPE", "\\x1b["))
+                or any(m_tok in pt_tail_chk for m_tok in _markup_tokens)
+                or any(m_tok in full_pt_out for m_tok in _markup_tokens)
             )
             is_clean_assertion_only = (
                 has_markup_snapshot_sig
+                and all_nodes_qualify_snap
                 and not other_runner_failed
                 and not rep.get("git_errors")
                 and not rep.get("syntax_errors")
@@ -5773,32 +6058,7 @@ def main(argv: list[str] | None = None) -> int:
                 and bool(pt_rep_chk)
                 and not bool(pt_rep_chk.get("passed"))
                 and ("AssertionError" in pt_tail_chk or "assert " in pt_tail_chk or "FAILED " in pt_tail_chk)
-                and not any(
-                    ek in pt_tail_chk
-                    for ek in (
-                        "TypeError:",
-                        "NameError:",
-                        "AttributeError:",
-                        "UnboundLocalError:",
-                        "ImportError:",
-                        "ModuleNotFoundError:",
-                        "KeyError:",
-                        "IndexError:",
-                        "SyntaxError:",
-                        "IndentationError:",
-                        "ValidationError",
-                        "ValueError:",
-                        "RuntimeError:",
-                        "NotImplementedError:",
-                        "ZeroDivisionError:",
-                        "OSError:",
-                        "LookupError:",
-                        "FastAPIError",
-                        "HTTPException",
-                        "Internal Server Error",
-                        "status_code",
-                    )
-                )
+                and not any(ek in pt_tail_chk for ek in _forbidden_exc_tokens)
             )
             if is_clean_assertion_only and ack_snap_now:
                 rep["ok"] = True

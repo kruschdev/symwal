@@ -2021,3 +2021,295 @@ def test_r03_l4i_wildcard_relative_exports_pass_repo_root_in_comment_and_ignored
     assert rep["ok"] is True, rep
     assert "pkg/consumer.py" not in rep["syntax_errors"], rep
     assert "pkg/consumer.py" not in rep.get("inspected_source_file_warnings", {}), rep
+
+
+# =============================================================================
+# R04 Lens 4 Regression Tests (L4-1 through L4-6)
+# =============================================================================
+
+
+def test_r04_l4_1_symlink_component_and_committed_deletion_guards(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """L4-1: Path-component symlink & committed-deletion guards protect sibling files in audit and turn arbitration."""
+    hl = _load_symwal()
+    big_src = "".join(f"ITEM_{i:03d} = {i}\n" for i in range(320))
+    assert len(big_src.encode("utf-8")) >= 4500
+    ws = _setup_workspace(
+        tmp_path,
+        monkeypatch,
+        "repo_r04_l4_1_turn",
+        {
+            "pkg/__init__.py": "",
+            "pkg/big.py": big_src,
+            "pkg/sibling.py": "SIBLING = 'keep'\n",
+            "pkg/other.py": "OTHER = 1\n",
+        },
+    )
+    big_p = ws / "pkg" / "big.py"
+    sib_p = ws / "pkg" / "sibling.py"
+
+    # 1a. WITHOUT last_good_py in meta: replace big.py with symlink -> grep, peek, unrelated replace_span leave symlink intact!
+    big_p.unlink()
+    big_p.symlink_to("sibling.py")
+    for argv in (
+        ["--", "grep", "OTHER"],
+        ["--", "peek", "pkg/other.py:1-1"],
+        ["--", "replace_span", "pkg/other.py:1-1", "OTHER = 2"],
+    ):
+        hl.main(argv)
+        out = json.loads(capsys.readouterr().out)
+        assert out["ok"] is True, (argv, out)
+        assert big_p.is_symlink() and os.readlink(big_p) == "sibling.py"
+        assert sib_p.read_text(encoding="utf-8") == "SIBLING = 'keep'\n"
+
+    # 1b. WITH last_good_py in meta: grep, peek, unrelated replace_span do NOT raise OSError or overwrite symlink!
+    base_sha = hl._baseline_blob_sha(ws, "_swegemma_baseline", "pkg/big.py")
+    conn, _ = hl.open_db(ws)
+    with contextlib.closing(conn):
+        conn.execute(
+            "INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)",
+            ("last_good_py:pkg/big.py", hl._encode_last_good_py(base_sha, big_src, encoding="utf-8")),
+        )
+        conn.commit()
+    for argv in (
+        ["--", "grep", "OTHER"],
+        ["--", "peek", "pkg/other.py:1-1"],
+        ["--", "replace_span", "pkg/other.py:1-1", "OTHER = 3"],
+    ):
+        hl.main(argv)
+        out = json.loads(capsys.readouterr().out)
+        assert out["ok"] is True, (argv, out)
+        assert big_p.is_symlink() and os.readlink(big_p) == "sibling.py"
+        assert sib_p.read_text(encoding="utf-8") == "SIBLING = 'keep'\n"
+
+    # 2. Committed edit above _swegemma_baseline + directory symlink pkg/ -> sibling_pkg/ MUST NOT classify or overwrite!
+    ws2 = _setup_workspace(
+        tmp_path,
+        monkeypatch,
+        "repo_r04_l4_1_dirlink",
+        {
+            "pkg/__init__.py": "",
+            "pkg/big.py": big_src,
+            "sibling_pkg/__init__.py": "",
+            "sibling_pkg/big.py": "SHORT = 'untouched'\n",
+        },
+    )
+    (ws2 / "pkg" / "big.py").write_text(big_src + "EXTRA = 1\n", encoding="utf-8")
+    subprocess.run(["git", "add", "pkg/big.py"], cwd=ws2, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "committed big edit"], cwd=ws2, check=True)
+    # Replace pkg/ directory with symlink to sibling_pkg/
+    (ws2 / "pkg" / "__init__.py").unlink()
+    (ws2 / "pkg" / "big.py").unlink()
+    (ws2 / "pkg").rmdir()
+    (ws2 / "pkg").symlink_to("sibling_pkg")
+
+    conn2, _ = hl.open_db(ws2)
+    with contextlib.closing(conn2):
+        rep = hl.run_compound_audit(conn2, ws2)
+    assert "pkg/big.py" not in rep["modified_source_files"], rep
+    assert (ws2 / "pkg").is_symlink() and os.readlink(ws2 / "pkg") == "sibling_pkg"
+    assert (ws2 / "sibling_pkg" / "big.py").read_text(encoding="utf-8") == "SHORT = 'untouched'\n"
+    assert hl._path_has_symlink_component(ws2.resolve(), "pkg/big.py") is True
+    with pytest.raises(OSError, match="symlink"):
+        hl._atomic_write_bytes_core(ws2 / "pkg" / "big.py", b"OVERWRITTEN = 1\n", root_resolved=ws2.resolve())
+    assert (ws2 / "sibling_pkg" / "big.py").read_text(encoding="utf-8") == "SHORT = 'untouched'\n"
+
+
+def test_r04_l4_2_template_auto_heal_requires_exclusive_brace_removal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """L4-2: Intentional template edits that also reduce `{{`/`}}` count are never reverted by BUG-SW-223."""
+    hl = _load_symwal()
+    ws = _setup_workspace(
+        tmp_path,
+        monkeypatch,
+        "repo_r04_l4_2",
+        {
+            "pkg/__init__.py": "",
+            "pkg/tpl.py": (
+                'DATE_FMT = "{{{dt:%Y-%m-%d}}}"\n'
+                'REPORT_FMT = "{{report}} {when:%Y;%m}"\n'
+                "OTHER = 1\n"
+            ),
+        },
+    )
+    edited_src = (
+        'DATE_FMT = "{dt:%Y-%m-%d; %H:%M}"\n'
+        'REPORT_FMT = "{when:%Y;%m}"\n'
+        "OTHER = 2\n"
+    )
+    (ws / "pkg" / "tpl.py").write_text(edited_src, encoding="utf-8")
+
+    # 1. Real run_compound_audit passes cleanly without reverting DATE_FMT or REPORT_FMT
+    conn, _ = hl.open_db(ws)
+    with contextlib.closing(conn):
+        rep = hl.run_compound_audit(conn, ws)
+    assert rep["ok"] is True, rep
+    assert (ws / "pkg" / "tpl.py").read_text(encoding="utf-8") == edited_src
+
+    # 2. Even if an unescaped-brace warning fires, exclusive brace-removal guard MUST refuse auto-restore!
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            hl,
+            "check_newly_introduced_undefined_names",
+            lambda *_a, **_kw: [
+                "Line 1: String template 'DATE_FMT' has unescaped '{' or '}' braces breaking .format()!",
+                "Line 2: String template 'REPORT_FMT' has unescaped '{' or '}' braces breaking .format()!",
+            ],
+        )
+        conn2, _ = hl.open_db(ws)
+        with contextlib.closing(conn2):
+            hl.run_compound_audit(conn2, ws)
+    assert (ws / "pkg" / "tpl.py").read_text(encoding="utf-8") == edited_src
+
+
+def test_r04_l4_3_early_accidental_deletion_recovery_refuses_unrelated_edits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """L4-3: Early `<50%` truncation recovery refuses auto-restore when working copy has reordered/unrelated edits."""
+    hl = _load_symwal()
+    filler = "".join(f"X{i} = {i}\n" for i in range(96))
+    base_src = f"A = 1\nB = 2\nMODE = 1\nMODE = 2\n{filler}"
+    assert len(base_src.splitlines()) >= 100
+    assert len(base_src.encode("utf-8")) < 4000  # below CB-13 4000-byte Branch 1 threshold
+    ws = _setup_workspace(
+        tmp_path,
+        monkeypatch,
+        "repo_r04_l4_3",
+        {
+            "pkg/__init__.py": "",
+            "pkg/mod.py": base_src,
+            "pkg/caller.py": "from pkg.mod import A, B\nTOTAL = A + B\n",
+        },
+    )
+    edited_truncated = "MODE = 2\nMODE = 1\n"
+    (ws / "pkg" / "mod.py").write_text(edited_truncated, encoding="utf-8")
+
+    conn, _ = hl.open_db(ws)
+    with contextlib.closing(conn):
+        rep = hl.run_compound_audit(conn, ws)
+    assert rep["ok"] is False, rep
+    err_msg = rep["syntax_errors"].get("pkg/mod.py", "")
+    assert "AccidentalDeletionError" in err_msg, err_msg
+    assert "RECOVERY_REFUSED" in err_msg, err_msg
+    assert (ws / "pkg" / "mod.py").read_text(encoding="utf-8") == edited_truncated
+
+
+def test_r04_l4_4_positional_raw_payload_guard_after_leading_cli_options(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """L4-4: Leading CLI options before positional `edit_file` still activate raw-payload guard & verbatim extraction."""
+    hl = _load_symwal()
+    ws = _setup_workspace(
+        tmp_path,
+        monkeypatch,
+        "repo_r04_l4_4",
+        {
+            "pkg/__init__.py": "",
+            "pkg/flags.txt": "--action=write_file\n",
+            "pkg/ind.py": 'def f():\n    x = "old"\n    return x\n',
+        },
+    )
+
+    hl.main(["--note", "review", "edit_file", "pkg/flags.txt", "--action=write_file", "changed"])
+    r1 = json.loads(capsys.readouterr().out)
+    assert r1["ok"] is True, r1
+    assert "bytes_written" not in r1
+    assert not (ws / "edit_file").exists()
+    assert (ws / "pkg" / "flags.txt").read_text(encoding="utf-8") == "changed\n"
+
+    # Also verify verbatim indentation & quotes preserved when leading option precedes positional edit_file
+    hl.main(["--note", "review", "edit_file", "pkg/ind.py", '    x = "old"', '    x = "new"'])
+    r2 = json.loads(capsys.readouterr().out)
+    assert r2["ok"] is True, r2
+    assert '    x = "new"\n' in (ws / "pkg" / "ind.py").read_text(encoding="utf-8")
+
+
+def test_r04_l4_5_ack_snapshot_verifies_every_failing_pytest_node(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """L4-5: `--ack-snapshot` refuses mixed HTML snapshot + non-snapshot assertion failures, while allowing pure snapshot failure."""
+    hl = _load_symwal()
+    ws = _setup_workspace(
+        tmp_path,
+        monkeypatch,
+        "repo_r04_l4_5",
+        {
+            "pkg/__init__.py": "",
+            "pkg/mix.py": 'HTML = "<html><body>old</body></html>"\nVAL = 1\n',
+            "tests/test_mix.py": (
+                "from pkg.mix import HTML, VAL\n"
+                "def test_html():\n"
+                "    assert HTML == '<html><body>old</body></html>'\n"
+                "def test_val():\n"
+                "    assert VAL == 1\n"
+            ),
+        },
+    )
+    # 1. Both HTML snapshot AND unrelated numeric assertion fail -> --ack-snapshot MUST stay ok=False!
+    (ws / "pkg" / "mix.py").write_text('HTML = "<html><body>new</body></html>"\nVAL = 99\n', encoding="utf-8")
+    hl.main(["--", "audit", "tests/test_mix.py", "--ack-snapshot"])
+    mixed_out = json.loads(capsys.readouterr().out)
+    assert mixed_out["ok"] is False, mixed_out
+    assert mixed_out["verdict"] != "READY_TO_SUBMIT", mixed_out
+    assert not mixed_out.get("pytest_result", {}).get("acknowledged_pre_pr_snapshot_drift"), mixed_out
+
+    # 2. Only HTML snapshot test fails (VAL restored) -> --ack-snapshot unlocks READY_TO_SUBMIT!
+    (ws / "pkg" / "mix.py").write_text('HTML = "<html><body>new</body></html>"\nVAL = 1\n', encoding="utf-8")
+    hl.main(["--", "audit", "tests/test_mix.py", "--ack-snapshot"])
+    pure_out = json.loads(capsys.readouterr().out)
+    assert pure_out["ok"] is True, pure_out
+    assert pure_out["verdict"] == "READY_TO_SUBMIT", pure_out
+    assert pure_out.get("pytest_result", {}).get("acknowledged_pre_pr_snapshot_drift") is True, pure_out
+
+
+def test_r04_l4_6_injective_surr_prefix_and_replace_span_non_utf8_paths(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """L4-6: `__symwal_surr__/` injective encoding matches symwal.text and replace_span accepts both encoded and raw non-UTF-8 paths."""
+    hl = _load_symwal()
+    from symwal.text import decode_sqlite_safe_text, sqlite_safe_text
+
+    raw_surr = os.fsdecode(b"pkg/mod_\xff.py")
+    enc_surr = hl._sqlite_safe_text(raw_surr)
+    assert enc_surr == "__symwal_surr__/pkg/mod_%FF.py"
+    assert enc_surr == sqlite_safe_text(raw_surr)
+    assert hl._decode_sqlite_safe_text(enc_surr) == raw_surr
+    assert hl._decode_sqlite_safe_text(enc_surr) == decode_sqlite_safe_text(enc_surr)
+
+    lit_pref = "__symwal_surr__/literal.py"
+    enc_lit = hl._sqlite_safe_text(lit_pref)
+    assert enc_lit == sqlite_safe_text(lit_pref)
+    assert hl._decode_sqlite_safe_text(enc_lit) == lit_pref
+
+    ws = _setup_workspace(
+        tmp_path,
+        monkeypatch,
+        "repo_r04_l4_6",
+        {"pkg/__init__.py": "", "pkg/clean.py": "OK = 1\n"},
+    )
+    raw_file = ws / "pkg" / os.fsdecode(b"mod_\xff.py")
+    try:
+        raw_file.write_bytes(b"VAL = 1\nOTHER = 10\n")
+    except OSError:
+        pytest.skip("Filesystem does not permit non-UTF-8 filenames")
+    subprocess.run(["git", "add", "-A"], cwd=ws, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "add non-utf8 mod"], cwd=ws, check=True)
+    subprocess.run(["git", "tag", "-f", "_swegemma_baseline"], cwd=ws, check=True)
+
+    # 1. replace_span with encoded `__symwal_surr__/pkg/mod_%FF.py:1-1`
+    hl.main(["--", "replace_span", "__symwal_surr__/pkg/mod_%FF.py:1-1", "VAL = 2"])
+    r_enc = json.loads(capsys.readouterr().out)
+    assert r_enc["ok"] is True, r_enc
+    assert r_enc["filepath"] == "__symwal_surr__/pkg/mod_%FF.py"
+    json.dumps(r_enc).encode("utf-8")
+    assert raw_file.read_bytes() == b"VAL = 2\nOTHER = 10\n"
+
+    # 2. replace_span with raw os.fsdecode(b"pkg/mod_\xff.py") + ":1-1"
+    hl.main(["--", "replace_span", f"{raw_surr}:1-1", "VAL = 3"])
+    r_raw = json.loads(capsys.readouterr().out)
+    assert r_raw["ok"] is True, r_raw
+    assert r_raw["filepath"] == "__symwal_surr__/pkg/mod_%FF.py"
+    json.dumps(r_raw).encode("utf-8")
+    assert raw_file.read_bytes() == b"VAL = 3\nOTHER = 10\n"
