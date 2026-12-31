@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import ast as _ast
 import contextlib
+import hashlib
 import io
 import os
 import re
@@ -11,8 +12,14 @@ import tempfile
 import threading
 import time
 import tokenize
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
+
+try:
+    import fcntl as _fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    _fcntl = None  # type: ignore[assignment]
 
 from symwal.config import (
     _baseline_ref,
@@ -27,7 +34,7 @@ from symwal.text import (
     _unescape_llm_code_candidates,
 )
 
-_STRICT_NEWLINE_RE = re.compile(r"\r\n|\n")
+_STRICT_NEWLINE_RE = re.compile(r"\r\n|\n|\r")
 _FILE_LOCKS_GUARD = threading.Lock()
 _FILE_LOCKS: dict[Path, threading.Lock] = {}
 
@@ -41,19 +48,50 @@ def _get_file_lock(canonical_path: Path) -> threading.Lock:
         return lock
 
 
+@contextlib.contextmanager
+def _cross_process_file_lock(locks_dir: Path, canonical_path: Path) -> Iterator[None]:
+    """Serialize `replace_span` across threads and concurrent processes using a store-side advisory lock."""
+    with _get_file_lock(canonical_path):
+        if _fcntl is None:
+            yield
+            return
+        locks_dir.mkdir(parents=True, exist_ok=True)
+        lock_digest = hashlib.blake2b(os.fsencode(canonical_path)).hexdigest()[:16]
+        lock_path = locks_dir / f"{lock_digest}.lock"
+        with open(lock_path, "a+b") as lock_fh:
+            _fcntl.flock(lock_fh.fileno(), _fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                with contextlib.suppress(OSError):
+                    _fcntl.flock(lock_fh.fileno(), _fcntl.LOCK_UN)
+
+
 def _detect_newline(text: str) -> str:
-    return "\r\n" if "\r\n" in text else "\n"
+    m = _STRICT_NEWLINE_RE.search(text)
+    return m.group(0) if m is not None else "\n"
+
+
+def _split_strict_lines_keepends(text: str) -> list[tuple[str, str]]:
+    """Split text strictly on CRLF/LF/CR into `(body, terminator)` pairs without splitting Unicode separators."""
+    if text == "":
+        return []
+    out: list[tuple[str, str]] = []
+    pos = 0
+    for m in _STRICT_NEWLINE_RE.finditer(text):
+        out.append((text[pos : m.start()], m.group(0)))
+        pos = m.end()
+    if pos < len(text):
+        out.append((text[pos:], ""))
+    return out
 
 
 def _split_strict_lines(text: str) -> tuple[list[str], bool]:
-    """Split text strictly on CRLF/LF without splitting Unicode line separators (`\\x0c`, `\\u2028`, etc.)."""
-    if text == "":
+    """Split text strictly on CRLF/LF/CR without splitting Unicode line separators (`\\x0c`, `\\u2028`, etc.)."""
+    pairs = _split_strict_lines_keepends(text)
+    if not pairs:
         return [], False
-    if text.endswith("\r\n"):
-        return _STRICT_NEWLINE_RE.split(text[:-2]), True
-    if text.endswith("\n"):
-        return _STRICT_NEWLINE_RE.split(text[:-1]), True
-    return _STRICT_NEWLINE_RE.split(text), False
+    return [body for body, _ in pairs], bool(pairs[-1][1])
 
 
 def _collect_git_diff_stat(repo_root: Path) -> str:
@@ -82,6 +120,7 @@ def _atomic_write_bytes(target: Path, payload: bytes) -> None:
 
 class StoreEditorMixin:
     models_dir: Path
+    repos_dir: Path
 
     def _sw_core(self) -> Any:
         raise NotImplementedError
@@ -172,7 +211,7 @@ class StoreEditorMixin:
         else:
             e_ln = s_ln
 
-        with _get_file_lock(f_abs):
+        with _cross_process_file_lock(self.repos_dir / ".locks", f_abs):
             orig_bytes = f_abs.read_bytes()
             if rel_p.endswith(".py"):
                 try:
@@ -187,8 +226,8 @@ class StoreEditorMixin:
                 except UnicodeDecodeError as exc:
                     raise ValueError(f"Cannot decode {rel_p} as strict UTF-8: {exc}") from exc
 
-            newline = _detect_newline(orig_text)
-            orig_lines, has_trailing_nl = _split_strict_lines(orig_text)
+            orig_pairs = _split_strict_lines_keepends(orig_text)
+            orig_lines = [body for body, _ in orig_pairs]
             if len(orig_lines) == 0:
                 if s_ln != 1 or e_ln != 1:
                     raise ValueError(f"Invalid line range {s_ln}-{e_ln} (file has 0 lines)")
@@ -198,6 +237,12 @@ class StoreEditorMixin:
                     raise ValueError(f"Invalid line range {s_ln}-{e_ln} (file has {len(orig_lines)} lines)")
                 e_ln = min(e_ln, len(orig_lines))
 
+            prefix_pairs = orig_pairs[: s_ln - 1]
+            replaced_pairs = orig_pairs[s_ln - 1 : e_ln]
+            suffix_pairs = orig_pairs[e_ln:]
+            span_nl = next((end for _, end in replaced_pairs if end), "") or _detect_newline(orig_text)
+            trailing_span_nl = (replaced_pairs[-1][1] if replaced_pairs else "") or span_nl
+
             cleaned_code = _strip_gutter_line_numbers(new_code, target_start_line=s_ln)
             cands = _unescape_llm_code_candidates(cleaned_code)
             best_candidate: str | None = None
@@ -206,8 +251,13 @@ class StoreEditorMixin:
             last_syn = ""
             for cand_blk in cands:
                 repl_lines = _split_strict_lines(cand_blk)[0] if cand_blk else []
-                merged_lines = orig_lines[: s_ln - 1] + repl_lines + orig_lines[e_ln:]
-                candidate_txt = newline.join(merged_lines) + (newline if (has_trailing_nl or merged_lines) and merged_lines else "")
+                repl_pairs: list[tuple[str, str]] = []
+                if repl_lines:
+                    for ln in repl_lines[:-1]:
+                        repl_pairs.append((ln, span_nl))
+                    repl_pairs.append((repl_lines[-1], trailing_span_nl if suffix_pairs else span_nl))
+                merged_pairs = prefix_pairs + repl_pairs + suffix_pairs
+                candidate_txt = "".join(body + end for body, end in merged_pairs)
                 try:
                     cand_bytes = candidate_txt.encode(encoding)
                 except UnicodeEncodeError as exc:
@@ -239,14 +289,23 @@ class StoreEditorMixin:
                 )
 
             sw_core = self._sw_core()
+            base_sha = ""
+            if rel_p.endswith(".py"):
+                base_ref = _baseline_ref(repo_root)
+                safe_base_ref = base_ref if base_ref and not base_ref.startswith("-") else "HEAD"
+                base_sha = sw_core._baseline_blob_sha(root_resolved, safe_base_ref, rel_p)
+
             repo_conn, ws_hash, _ = self._open_repo_db(repo_root)
             with contextlib.closing(repo_conn):
                 model_conn, canonical_model, _ = self._open_model_db(model_id)
                 with contextlib.closing(model_conn):
-                    if rel_p.endswith(".py") and len(orig_text) <= 300_000:
+                    if rel_p.endswith(".py") and base_sha and len(orig_text) <= 300_000:
                         repo_conn.execute(
                             "INSERT OR IGNORE INTO meta(key, value) VALUES (?, ?)",
-                            (f"last_good_py:{rel_p}", orig_text),
+                            (
+                                f"last_good_py:{rel_p}",
+                                sw_core._encode_last_good_py(base_sha, orig_text, encoding=encoding),
+                            ),
                         )
                         repo_conn.commit()
                     if f_abs.read_bytes() != orig_bytes:
@@ -259,10 +318,13 @@ class StoreEditorMixin:
                         if rel_p.endswith(".py")
                         else []
                     )
-                    if rel_p.endswith(".py") and not undef_warns and len(best_candidate) <= 300_000:
+                    if rel_p.endswith(".py") and base_sha and not undef_warns and len(best_candidate) <= 300_000:
                         repo_conn.execute(
                             "INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)",
-                            (f"last_good_py:{rel_p}", best_candidate),
+                            (
+                                f"last_good_py:{rel_p}",
+                                sw_core._encode_last_good_py(base_sha, best_candidate, encoding=encoding),
+                            ),
                         )
                         repo_conn.commit()
 
@@ -424,18 +486,168 @@ class StoreEditorMixin:
                 diff_stat = _collect_git_diff_stat(repo_root)
                 res_reason = (reason.strip() or note.strip() or "Resolved on CLEAN_PASS")[:200]
                 local_resolved_id: int | None = None
+                if is_shared_sweep:
+                    shared_resolved_id: int | None = None
+                    resolved_scope = session_id
+                    repo_conn, _, _ = self._open_repo_db(repo_root)
+                    with contextlib.closing(repo_conn):
+                        repo_conn.execute("BEGIN IMMEDIATE")
+                        try:
+                            shared_act = repo_conn.execute(
+                                """
+                                SELECT id, session_scope
+                                FROM repo_sweep_tickets
+                                WHERE status = 'ACTIVE'
+                                  AND (session_scope = ? OR session_scope = '')
+                                ORDER BY id DESC LIMIT 1
+                                """,
+                                (session_id,),
+                            ).fetchone()
+                            if shared_act is not None:
+                                cand_shared = int(shared_act[0])
+                                cand_scope = str(shared_act[1] or session_id)
+                                cur_s = repo_conn.execute(
+                                    """
+                                    UPDATE repo_sweep_tickets
+                                    SET status = 'RESOLVED', superseded_reason = ?, git_diff_stat = ?
+                                    WHERE id = ? AND status = 'ACTIVE'
+                                      AND (session_scope = ? OR session_scope = '')
+                                    """,
+                                    (res_reason, diff_stat, cand_shared, session_id),
+                                )
+                                if cur_s.rowcount > 0:
+                                    shared_resolved_id = cand_shared
+                                    resolved_scope = cand_scope
+                                    repo_conn.execute("DELETE FROM repo_sweep_spec")
+                            else:
+                                any_active = repo_conn.execute(
+                                    "SELECT 1 FROM repo_sweep_tickets WHERE status = 'ACTIVE' LIMIT 1"
+                                ).fetchone()
+                                if any_active is None:
+                                    repo_conn.execute("DELETE FROM repo_sweep_spec")
+                            repo_conn.commit()
+                        except BaseException:
+                            if repo_conn.in_transaction:
+                                repo_conn.rollback()
+                            raise
+
+                        if shared_resolved_id is not None:
+                            m_cols = {
+                                str(r[1])
+                                for r in model_conn.execute("PRAGMA table_info(ws_tickets)").fetchall()
+                            }
+                            model_conn.execute("BEGIN IMMEDIATE")
+                            try:
+                                if "shared_ticket_id" in m_cols:
+                                    cur_act = model_conn.execute(
+                                        """
+                                        SELECT id FROM ws_tickets
+                                        WHERE ws_hash = ? AND status = 'ACTIVE'
+                                          AND session_scope = ?
+                                          AND (shared_ticket_id IS NULL OR shared_ticket_id <= ?)
+                                        ORDER BY id DESC LIMIT 1
+                                        """,
+                                        (ws_hash, resolved_scope, shared_resolved_id),
+                                    ).fetchone()
+                                else:
+                                    cur_act = model_conn.execute(
+                                        """
+                                        SELECT id FROM ws_tickets
+                                        WHERE ws_hash = ? AND status = 'ACTIVE' AND session_scope = ?
+                                        ORDER BY id DESC LIMIT 1
+                                        """,
+                                        (ws_hash, resolved_scope),
+                                    ).fetchone()
+                                if cur_act is not None:
+                                    cand_id = int(cur_act[0])
+                                    cur_upd = model_conn.execute(
+                                        """
+                                        UPDATE ws_tickets
+                                        SET status = 'RESOLVED', superseded_reason = ?, git_diff_stat = ?
+                                        WHERE id = ? AND status = 'ACTIVE' AND session_scope = ?
+                                        """,
+                                        (res_reason, diff_stat, cand_id, resolved_scope),
+                                    )
+                                    if cur_upd.rowcount > 0:
+                                        local_resolved_id = cand_id
+                                        model_conn.execute("DELETE FROM ws_spec_state WHERE ws_hash = ?", (ws_hash,))
+                                model_conn.commit()
+                            except BaseException:
+                                if model_conn.in_transaction:
+                                    model_conn.rollback()
+                                raise
+
+                            for peer_db in sorted(self.models_dir.glob("*.sqlite")):
+                                if peer_db == model_db:
+                                    continue
+                                try:
+                                    p_conn = sqlite3.connect(str(peer_db), timeout=5.0)
+                                    with contextlib.closing(p_conn):
+                                        p_conn.execute("PRAGMA busy_timeout=5000")
+                                        p_cols = {
+                                            str(r[1])
+                                            for r in p_conn.execute("PRAGMA table_info(ws_tickets)").fetchall()
+                                        }
+                                        if "session_scope" not in p_cols:
+                                            continue
+                                        p_conn.execute("BEGIN IMMEDIATE")
+                                        try:
+                                            if "shared_ticket_id" in p_cols:
+                                                p_act = p_conn.execute(
+                                                    """
+                                                    SELECT id FROM ws_tickets
+                                                    WHERE ws_hash = ? AND status = 'ACTIVE'
+                                                      AND session_scope = ?
+                                                      AND (shared_ticket_id IS NULL OR shared_ticket_id <= ?)
+                                                    ORDER BY id DESC LIMIT 1
+                                                    """,
+                                                    (ws_hash, resolved_scope, shared_resolved_id),
+                                                ).fetchone()
+                                            else:
+                                                p_act = p_conn.execute(
+                                                    """
+                                                    SELECT id FROM ws_tickets
+                                                    WHERE ws_hash = ? AND status = 'ACTIVE' AND session_scope = ?
+                                                    ORDER BY id DESC LIMIT 1
+                                                    """,
+                                                    (ws_hash, resolved_scope),
+                                                ).fetchone()
+                                            if p_act is not None:
+                                                p_upd = p_conn.execute(
+                                                    """
+                                                    UPDATE ws_tickets
+                                                    SET status = 'RESOLVED', superseded_reason = ?, git_diff_stat = ?
+                                                    WHERE id = ? AND status = 'ACTIVE' AND session_scope = ?
+                                                    """,
+                                                    (res_reason, diff_stat, int(p_act[0]), resolved_scope),
+                                                )
+                                                if p_upd.rowcount > 0:
+                                                    p_conn.execute(
+                                                        "DELETE FROM ws_spec_state WHERE ws_hash = ?", (ws_hash,)
+                                                    )
+                                            p_conn.commit()
+                                        except BaseException:
+                                            if p_conn.in_transaction:
+                                                p_conn.rollback()
+                                            raise
+                                except sqlite3.Error:
+                                    continue
+                        lineage = self.get_shared_sweep_lineage(repo_conn, model_conn, ws_hash)
+                    return {
+                        "model_id": canonical_model,
+                        "model_db": str(model_db),
+                        "workspace_hash": ws_hash,
+                        "resolved_ticket_id": shared_resolved_id,
+                        "local_ticket_id": local_resolved_id,
+                        **lineage,
+                    }
+
                 model_conn.execute("BEGIN IMMEDIATE")
                 try:
-                    if is_shared_sweep:
-                        cur_act = model_conn.execute(
-                            "SELECT id FROM ws_tickets WHERE ws_hash = ? AND status = 'ACTIVE' AND session_scope = ? ORDER BY id DESC LIMIT 1",
-                            (ws_hash, session_id),
-                        ).fetchone()
-                    else:
-                        cur_act = model_conn.execute(
-                            "SELECT id FROM ws_tickets WHERE ws_hash = ? AND status = 'ACTIVE' ORDER BY id DESC LIMIT 1",
-                            (ws_hash,),
-                        ).fetchone()
+                    cur_act = model_conn.execute(
+                        "SELECT id FROM ws_tickets WHERE ws_hash = ? AND status = 'ACTIVE' ORDER BY id DESC LIMIT 1",
+                        (ws_hash,),
+                    ).fetchone()
                     if cur_act is not None:
                         cand_id = int(cur_act[0])
                         cur_upd = model_conn.execute(
@@ -444,84 +656,12 @@ class StoreEditorMixin:
                         )
                         if cur_upd.rowcount > 0:
                             local_resolved_id = cand_id
-                    if not is_shared_sweep or local_resolved_id is not None:
-                        model_conn.execute("DELETE FROM ws_spec_state WHERE ws_hash = ?", (ws_hash,))
+                    model_conn.execute("DELETE FROM ws_spec_state WHERE ws_hash = ?", (ws_hash,))
                     model_conn.commit()
                 except BaseException:
                     if model_conn.in_transaction:
                         model_conn.rollback()
                     raise
-
-                if is_shared_sweep:
-                    shared_resolved_id: int | None = None
-                    repo_conn, _, _ = self._open_repo_db(repo_root)
-                    with contextlib.closing(repo_conn):
-                        repo_conn.execute("BEGIN IMMEDIATE")
-                        try:
-                            shared_act = repo_conn.execute(
-                                "SELECT id FROM repo_sweep_tickets WHERE status = 'ACTIVE' ORDER BY id DESC LIMIT 1"
-                            ).fetchone()
-                            if shared_act is not None:
-                                cand_shared = int(shared_act[0])
-                                cur_s = repo_conn.execute(
-                                    "UPDATE repo_sweep_tickets SET status = 'RESOLVED', superseded_reason = ?, git_diff_stat = ? WHERE id = ? AND status = 'ACTIVE'",
-                                    (res_reason, diff_stat, cand_shared),
-                                )
-                                if cur_s.rowcount > 0:
-                                    shared_resolved_id = cand_shared
-                            repo_conn.execute("DELETE FROM repo_sweep_spec")
-                            repo_conn.commit()
-                        except BaseException:
-                            if repo_conn.in_transaction:
-                                repo_conn.rollback()
-                            raise
-
-                        for peer_db in sorted(self.models_dir.glob("*.sqlite")):
-                            if peer_db == model_db:
-                                continue
-                            try:
-                                p_conn = sqlite3.connect(str(peer_db), timeout=5.0)
-                                with contextlib.closing(p_conn):
-                                    p_conn.execute("PRAGMA busy_timeout=5000")
-                                    p_cols = {
-                                        str(r[1])
-                                        for r in p_conn.execute("PRAGMA table_info(ws_tickets)").fetchall()
-                                    }
-                                    if "session_scope" not in p_cols:
-                                        continue
-                                    p_conn.execute("BEGIN IMMEDIATE")
-                                    try:
-                                        p_act = p_conn.execute(
-                                            "SELECT id FROM ws_tickets WHERE ws_hash = ? AND status = 'ACTIVE' AND session_scope = ? ORDER BY id DESC LIMIT 1",
-                                            (ws_hash, session_id),
-                                        ).fetchone()
-                                        if p_act is not None:
-                                            p_upd = p_conn.execute(
-                                                "UPDATE ws_tickets SET status = 'RESOLVED', superseded_reason = ?, git_diff_stat = ? WHERE id = ? AND status = 'ACTIVE'",
-                                                (res_reason, diff_stat, int(p_act[0])),
-                                            )
-                                            if p_upd.rowcount > 0:
-                                                p_conn.execute(
-                                                    "DELETE FROM ws_spec_state WHERE ws_hash = ?", (ws_hash,)
-                                                )
-                                        p_conn.commit()
-                                    except BaseException:
-                                        if p_conn.in_transaction:
-                                            p_conn.rollback()
-                                        raise
-                            except sqlite3.Error:
-                                continue
-                        lineage = self.get_shared_sweep_lineage(repo_conn, model_conn, ws_hash)
-                    return {
-                        "model_id": canonical_model,
-                        "model_db": str(model_db),
-                        "workspace_hash": ws_hash,
-                        "resolved_ticket_id": shared_resolved_id
-                        if shared_resolved_id is not None
-                        else local_resolved_id,
-                        "local_ticket_id": local_resolved_id,
-                        **lineage,
-                    }
                 return {
                     "model_id": canonical_model,
                     "model_db": str(model_db),
@@ -542,6 +682,50 @@ class StoreEditorMixin:
                     if v and v.strip()
                 }
                 diff_stat = _collect_git_diff_stat(repo_root)
+                shared_ticket_id: int | None = None
+                if is_shared_sweep and fields:
+                    repo_conn, _, _ = self._open_repo_db(repo_root)
+                    with contextlib.closing(repo_conn):
+                        repo_conn.execute("BEGIN IMMEDIATE")
+                        try:
+                            for k, val in fields.items():
+                                repo_conn.execute(
+                                    "INSERT OR REPLACE INTO repo_sweep_spec(key, value, updated_at) VALUES (?, ?, ?)",
+                                    (k, val[:1200], now),
+                                )
+                            shared_merged = dict(
+                                repo_conn.execute("SELECT key, value FROM repo_sweep_spec ORDER BY key").fetchall()
+                            )
+                            shared_spec = (" | ".join(f"{k}: {v}" for k, v in shared_merged.items() if v))[:1600]
+                            s_act = repo_conn.execute(
+                                "SELECT id, spec_text, session_scope FROM repo_sweep_tickets WHERE status = 'ACTIVE' ORDER BY id DESC LIMIT 1"
+                            ).fetchone()
+                            if s_act is not None:
+                                if s_act[1] != shared_spec or str(s_act[2] or "") != session_id:
+                                    auto_reason = reason.strip() or note.strip() or "Superseded by updated hypothesis"
+                                    repo_conn.execute(
+                                        "UPDATE repo_sweep_tickets SET status = 'SUPERSEDED', superseded_reason = ?, git_diff_stat = ? WHERE id = ? AND status = 'ACTIVE'",
+                                        (auto_reason[:200], diff_stat, int(s_act[0])),
+                                    )
+                                    cur_ins = repo_conn.execute(
+                                        "INSERT INTO repo_sweep_tickets(ws_hash, repo_root, owner_model, status, supersedes_id, spec_text, superseded_reason, git_diff_stat, session_scope, created_at) VALUES (?, ?, ?, 'ACTIVE', ?, ?, '', ?, ?, ?)",
+                                        (ws_hash, str(repo_root), canonical_model, int(s_act[0]), shared_spec, diff_stat, session_id, now),
+                                    )
+                                    shared_ticket_id = int(cur_ins.lastrowid) if cur_ins.lastrowid is not None else None
+                                else:
+                                    shared_ticket_id = int(s_act[0])
+                            else:
+                                cur_ins = repo_conn.execute(
+                                    "INSERT INTO repo_sweep_tickets(ws_hash, repo_root, owner_model, status, supersedes_id, spec_text, superseded_reason, git_diff_stat, session_scope, created_at) VALUES (?, ?, ?, 'ACTIVE', NULL, ?, '', ?, ?, ?)",
+                                    (ws_hash, str(repo_root), canonical_model, shared_spec, diff_stat, session_id, now),
+                                )
+                                shared_ticket_id = int(cur_ins.lastrowid) if cur_ins.lastrowid is not None else None
+                            repo_conn.commit()
+                        except BaseException:
+                            if repo_conn.in_transaction:
+                                repo_conn.rollback()
+                            raise
+
                 canonical_spec = ""
                 model_conn.execute("BEGIN IMMEDIATE")
                 try:
@@ -558,7 +742,7 @@ class StoreEditorMixin:
                     canonical_spec = (" | ".join(f"{k}: {v}" for k, v in merged.items() if v))[:1600]
                     if canonical_spec:
                         cur_act = model_conn.execute(
-                            "SELECT id, spec_text FROM ws_tickets WHERE ws_hash = ? AND status = 'ACTIVE' ORDER BY id DESC LIMIT 1",
+                            "SELECT id, spec_text, session_scope, shared_ticket_id FROM ws_tickets WHERE ws_hash = ? AND status = 'ACTIVE' ORDER BY id DESC LIMIT 1",
                             (ws_hash,),
                         ).fetchone()
                         if cur_act is not None:
@@ -570,58 +754,26 @@ class StoreEditorMixin:
                                     (auto_reason[:200], diff_stat, prev_id),
                                 )
                                 model_conn.execute(
-                                    "INSERT INTO ws_tickets(ws_hash, repo_root, status, supersedes_id, spec_text, superseded_reason, git_diff_stat, session_scope, created_at) VALUES (?, ?, 'ACTIVE', ?, ?, '', ?, ?, ?)",
-                                    (ws_hash, str(repo_root), prev_id, canonical_spec, diff_stat, session_id, now),
+                                    "INSERT INTO ws_tickets(ws_hash, repo_root, status, supersedes_id, spec_text, superseded_reason, git_diff_stat, session_scope, shared_ticket_id, created_at) VALUES (?, ?, 'ACTIVE', ?, ?, '', ?, ?, ?, ?)",
+                                    (ws_hash, str(repo_root), prev_id, canonical_spec, diff_stat, session_id, shared_ticket_id, now),
+                                )
+                            elif is_shared_sweep and (
+                                str(cur_act[2] or "") != session_id or cur_act[3] != shared_ticket_id
+                            ):
+                                model_conn.execute(
+                                    "UPDATE ws_tickets SET session_scope = ?, shared_ticket_id = ? WHERE id = ? AND status = 'ACTIVE'",
+                                    (session_id, shared_ticket_id, prev_id),
                                 )
                         else:
                             model_conn.execute(
-                                "INSERT INTO ws_tickets(ws_hash, repo_root, status, supersedes_id, spec_text, superseded_reason, git_diff_stat, session_scope, created_at) VALUES (?, ?, 'ACTIVE', NULL, ?, '', ?, ?, ?)",
-                                (ws_hash, str(repo_root), canonical_spec, diff_stat, session_id, now),
+                                "INSERT INTO ws_tickets(ws_hash, repo_root, status, supersedes_id, spec_text, superseded_reason, git_diff_stat, session_scope, shared_ticket_id, created_at) VALUES (?, ?, 'ACTIVE', NULL, ?, '', ?, ?, ?, ?)",
+                                (ws_hash, str(repo_root), canonical_spec, diff_stat, session_id, shared_ticket_id, now),
                             )
                     model_conn.commit()
                 except BaseException:
                     if model_conn.in_transaction:
                         model_conn.rollback()
                     raise
-
-                if canonical_spec and is_shared_sweep:
-                    repo_conn, _, _ = self._open_repo_db(repo_root)
-                    with contextlib.closing(repo_conn):
-                        repo_conn.execute("BEGIN IMMEDIATE")
-                        try:
-                            for k, val in fields.items():
-                                repo_conn.execute(
-                                    "INSERT OR REPLACE INTO repo_sweep_spec(key, value, updated_at) VALUES (?, ?, ?)",
-                                    (k, val[:1200], now),
-                                )
-                            shared_merged = dict(
-                                repo_conn.execute("SELECT key, value FROM repo_sweep_spec ORDER BY key").fetchall()
-                            )
-                            shared_spec = (" | ".join(f"{k}: {v}" for k, v in shared_merged.items() if v))[:1600]
-                            s_act = repo_conn.execute(
-                                "SELECT id, spec_text FROM repo_sweep_tickets WHERE status = 'ACTIVE' ORDER BY id DESC LIMIT 1"
-                            ).fetchone()
-                            if s_act is not None:
-                                if s_act[1] != shared_spec:
-                                    auto_reason = reason.strip() or note.strip() or "Superseded by updated hypothesis"
-                                    repo_conn.execute(
-                                        "UPDATE repo_sweep_tickets SET status = 'SUPERSEDED', superseded_reason = ?, git_diff_stat = ? WHERE id = ? AND status = 'ACTIVE'",
-                                        (auto_reason[:200], diff_stat, int(s_act[0])),
-                                    )
-                                    repo_conn.execute(
-                                        "INSERT INTO repo_sweep_tickets(ws_hash, repo_root, owner_model, status, supersedes_id, spec_text, superseded_reason, git_diff_stat, created_at) VALUES (?, ?, ?, 'ACTIVE', ?, ?, '', ?, ?)",
-                                        (ws_hash, str(repo_root), canonical_model, int(s_act[0]), shared_spec, diff_stat, now),
-                                    )
-                            else:
-                                repo_conn.execute(
-                                    "INSERT INTO repo_sweep_tickets(ws_hash, repo_root, owner_model, status, supersedes_id, spec_text, superseded_reason, git_diff_stat, created_at) VALUES (?, ?, ?, 'ACTIVE', NULL, ?, '', ?, ?)",
-                                    (ws_hash, str(repo_root), canonical_model, shared_spec, diff_stat, now),
-                                )
-                            repo_conn.commit()
-                        except BaseException:
-                            if repo_conn.in_transaction:
-                                repo_conn.rollback()
-                            raise
 
             if is_shared_sweep:
                 repo_conn, _, _ = self._open_repo_db(repo_root)

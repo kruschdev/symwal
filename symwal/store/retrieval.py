@@ -11,6 +11,11 @@ from pathlib import Path
 from typing import Any
 
 from symwal.graph.ast_cache import _ACTIVE_REPO_CONN, _SWEEP_NORMALIZE_JIT_PATHS
+from symwal.graph.bundle import (
+    _emitted_span_key,
+    _extract_hard_excludes,
+    _is_hard_excluded_path,
+)
 from symwal.graph.ppr import _prioritize_sweep_production_bundle, _shadow_repo_meta_temp
 from symwal.graph.spans import _polyglot_literal_grep
 from symwal.text import (
@@ -31,12 +36,15 @@ def _extract_delivered_line_bounds(
     requested_start: int,
     requested_end: int,
 ) -> tuple[int, int, bool]:
-    """Compute actual delivered `(start_line, end_line, was_truncated)` from a `read_span` output."""
+    """Compute actual delivered `(start_line, end_line, was_truncated)` from a `read_span` output (LF-only)."""
     char_truncated = len(full_snip) > len(delivered_snip)
     line_truncated = False
-    raw_lines = delivered_snip.splitlines()
+    raw_lines = delivered_snip.split("\n") if delivered_snip else []
+    ended_with_nl = bool(raw_lines and raw_lines[-1] == "")
+    if ended_with_nl:
+        raw_lines = raw_lines[:-1]
     # If truncated mid-line by the char cap, drop the partial trailing line when earlier lines exist
-    scan_lines = raw_lines[:-1] if (char_truncated and len(raw_lines) > 1 and not delivered_snip.endswith("\n")) else raw_lines
+    scan_lines = raw_lines[:-1] if (char_truncated and len(raw_lines) > 1 and not ended_with_nl) else raw_lines
     first_ln: int | None = None
     last_ln: int | None = None
     for ln in scan_lines:
@@ -199,10 +207,31 @@ class StoreRetrievalMixin:
         with contextlib.closing(repo_conn):
             model_conn, canonical_model, model_db = self._open_model_db(model_id)
             with contextlib.closing(model_conn):
+                pre_files: dict[str, tuple[int, int]] = {
+                    str(r[0]): (int(r[1]), int(r[2]))
+                    for r in repo_conn.execute("SELECT filepath, mtime_ns, size FROM files").fetchall()
+                }
                 n_syms, n_calls, reindexed_files = self.ensure_repo_indexed(repo_conn, repo_root, force=False)
+                post_files: dict[str, tuple[int, int]] = {
+                    str(r[0]): (int(r[1]), int(r[2]))
+                    for r in repo_conn.execute("SELECT filepath, mtime_ns, size FROM files").fetchall()
+                }
+                changed_files = {fp for fp, sig in pre_files.items() if post_files.get(fp) != sig}
                 repo_db_key = str(repo_db)
-                if reindexed_files > 0:
+                if reindexed_files > 0 or changed_files:
                     _clear_exhausted_sweep_cache(repo_db_key)
+                if changed_files:
+                    for rel_ch in changed_files:
+                        model_conn.execute(
+                            "DELETE FROM ws_seen_peeks WHERE ws_hash = ? AND (span_key = ? OR substr(span_key, 1, length(?) + 1) = ? || ':')",
+                            (ws_hash, rel_ch, rel_ch, rel_ch),
+                        )
+                        repo_conn.execute(
+                            "DELETE FROM repo_seen_peeks WHERE span_key = ? OR substr(span_key, 1, length(?) + 1) = ? || ':'",
+                            (rel_ch, rel_ch, rel_ch),
+                        )
+                    model_conn.commit()
+                    repo_conn.commit()
 
                 is_shared_sweep = session_id.startswith("sweep:")
                 seen_peeks = [
@@ -227,6 +256,7 @@ class StoreRetrievalMixin:
                 _shadow_repo_meta_temp(repo_conn, extra_meta={"seen_auto_peeks": json.dumps(seen_peeks)})
 
                 raw_items = [tok for tok in query.split() if tok.strip()]
+                hard_excludes = _extract_hard_excludes(query)
                 sweep_tok = _SWEEP_NORMALIZE_JIT_PATHS.set(is_shared_sweep)
                 repo_tok = _ACTIVE_REPO_CONN.set(repo_conn)
                 try:
@@ -248,21 +278,65 @@ class StoreRetrievalMixin:
                     _SWEEP_NORMALIZE_JIT_PATHS.reset(sweep_tok)
                 if is_shared_sweep:
                     _prioritize_sweep_production_bundle(repo_conn, bundle, raw_items)
+                if hard_excludes:
+                    for list_key in (
+                        "source_matches",
+                        "ppr_bridge_symbols",
+                        "inbound_callers",
+                        "test_matches",
+                        "literal_grep_matches",
+                    ):
+                        vals = bundle.get(list_key)
+                        if isinstance(vals, list):
+                            bundle[list_key] = [
+                                e
+                                for e in vals
+                                if not _is_hard_excluded_path(
+                                    _strip_span_key(str(e)).partition(":")[0], hard_excludes
+                                )
+                            ]
+                    auto_peek_raw = bundle.get("auto_peek")
+                    if isinstance(auto_peek_raw, dict):
+                        bundle["auto_peek"] = {
+                            k: v
+                            for k, v in auto_peek_raw.items()
+                            if not _is_hard_excluded_path(str(k).partition(":")[0], hard_excludes)
+                        }
                 if (
                     not bundle.get("literal_grep_matches")
                     and raw_items
                     and len(bundle.get("source_matches") or []) < 3
                 ):
-                    clean_grep_items = [tok.strip("`'\"(),.:;") for tok in raw_items[:3]]
+                    grep_source_tokens: list[str] = []
+                    skip_next = False
+                    for tok in raw_items:
+                        if skip_next:
+                            skip_next = False
+                            continue
+                        low_tok = tok.lower()
+                        if low_tok == "--exclude":
+                            skip_next = True
+                            continue
+                        if low_tok.startswith("--exclude="):
+                            continue
+                        grep_source_tokens.append(tok)
+                    clean_grep_items = [tok.strip("`'\"(),.:;") for tok in grep_source_tokens[:3]]
                     clean_grep_items = [tok for tok in clean_grep_items if len(tok) >= 3]
                     if clean_grep_items:
-                        bundle["literal_grep_matches"] = _polyglot_literal_grep(
+                        raw_grep = _polyglot_literal_grep(
                             repo_root,
                             clean_grep_items,
-                            limit=8,
+                            limit=32 if hard_excludes else 8,
                             max_files=200 if is_shared_sweep else 600,
                             deadline_s=0.15 if is_shared_sweep else 0.5,
                         )
+                        if hard_excludes:
+                            raw_grep = [
+                                m
+                                for m in raw_grep
+                                if not _is_hard_excluded_path(str(m).partition(":")[0], hard_excludes)
+                            ]
+                        bundle["literal_grep_matches"] = raw_grep[:8]
 
                 updated_seen_row = repo_conn.execute("SELECT value FROM temp.meta WHERE key='seen_auto_peeks'").fetchone()
                 updated_seen: list[str] = json.loads(updated_seen_row[0]) if updated_seen_row else []
@@ -301,7 +375,12 @@ class StoreRetrievalMixin:
                             )
 
                         def _try_backfill_span(rel: str, sl: int, el: int, *, el_explicit: bool = True) -> bool:
-                            if not rel or _is_test_filepath(rel) or _is_span_already_seen(rel, sl, el, el_explicit=el_explicit):
+                            if (
+                                not rel
+                                or _is_test_filepath(rel)
+                                or _is_hard_excluded_path(rel, hard_excludes)
+                                or _is_span_already_seen(rel, sl, el, el_explicit=el_explicit)
+                            ):
                                 return False
                             el_capped = min(max(sl, el), sl + 119)
                             norm_key = f"{rel}:{sl}-{el_capped}"
@@ -316,12 +395,18 @@ class StoreRetrievalMixin:
                             )
                             if not snip:
                                 return False
+                            delivered = snip[:max_peek_chars] if max_peek_chars is not None else snip
+                            emitted_key = _emitted_span_key(rel, snip, delivered, sl, el_capped)
+                            if emitted_key is not None and ("\u2028" in delivered or "\u2029" in delivered):
+                                es, ee, _ = _extract_delivered_line_bounds(delivered, snip, sl, el_capped)
+                                emitted_key = f"{rel}:{es}-{ee}"
                             auto_peek_map = bundle.get("auto_peek")
                             if not isinstance(auto_peek_map, dict):
                                 auto_peek_map = {}
                                 bundle["auto_peek"] = auto_peek_map
-                            auto_peek_map[norm_key] = snip[:max_peek_chars]
-                            updated_seen.append(norm_key)
+                            auto_peek_map[emitted_key or norm_key] = delivered
+                            if emitted_key is not None:
+                                updated_seen.append(emitted_key)
                             return True
 
                         backfilled = False
@@ -330,7 +415,7 @@ class StoreRetrievalMixin:
                                 continue
                             span_key = _strip_span_key(entry)
                             rel, sep, span_part = span_key.partition(":")
-                            if not sep or not rel:
+                            if not sep or not rel or _is_hard_excluded_path(rel, hard_excludes):
                                 continue
                             sl_str, _, el_str = span_part.partition("-")
                             if not sl_str.isdigit():
@@ -341,8 +426,9 @@ class StoreRetrievalMixin:
                                 backfilled = True
                                 break
 
-                        if not backfilled and not _is_sweep_backfill_exhausted(
-                            repo_db_key, session_id, n_syms, n_calls, seen_all
+                        if not backfilled and (
+                            hard_excludes
+                            or not _is_sweep_backfill_exhausted(repo_db_key, session_id, n_syms, n_calls, seen_all)
                         ):
                             sec_clauses = " ".join("AND s.filepath NOT LIKE ?" for _ in _SWEEP_SECONDARY_PREFIXES)
                             sec_params = [f"{pref}%" for pref in _SWEEP_SECONDARY_PREFIXES]
@@ -372,7 +458,7 @@ class StoreRetrievalMixin:
                                 unseen_prod: list[tuple[str, int, int, str, str, str]] = []
                                 for fp, sl_val, el_val, qn, toks, kind in prod_rows:
                                     fp_s = str(fp)
-                                    if _is_test_filepath(fp_s):
+                                    if _is_test_filepath(fp_s) or _is_hard_excluded_path(fp_s, hard_excludes):
                                         continue
                                     sl_i = max(1, int(sl_val))
                                     el_i = max(sl_i, int(el_val))
@@ -404,7 +490,7 @@ class StoreRetrievalMixin:
                                 if len(prod_rows) < page_size:
                                     break
                                 offset += page_size
-                            if not backfilled:
+                            if not backfilled and not hard_excludes:
                                 _mark_sweep_backfill_exhausted(repo_db_key, session_id, n_syms, n_calls, seen_all)
                         if repo_conn.in_transaction:
                             repo_conn.commit()
@@ -496,12 +582,22 @@ class StoreRetrievalMixin:
                         rel_clean = rel_raw.lstrip("/")
                         if rel_clean.startswith("workspace/") and not (root_resolved / rel_clean).exists():
                             rel_clean = rel_clean.removeprefix("workspace/")
-                        cand_path = Path(rel_raw) if Path(rel_raw).is_absolute() else (root_resolved / rel_clean)
-                        try:
-                            resolved_path = cand_path.resolve()
-                        except OSError:
-                            continue
-                        if not resolved_path.is_relative_to(root_resolved) or not resolved_path.is_file():
+                        resolved_path: Path | None = None
+                        if Path(rel_raw).is_absolute():
+                            try:
+                                abs_cand = Path(rel_raw).resolve()
+                                if abs_cand.is_relative_to(root_resolved) and abs_cand.is_file():
+                                    resolved_path = abs_cand
+                            except OSError:
+                                resolved_path = None
+                        if resolved_path is None and rel_clean:
+                            try:
+                                rel_cand = (root_resolved / rel_clean).resolve()
+                                if rel_cand.is_relative_to(root_resolved) and rel_cand.is_file():
+                                    resolved_path = rel_cand
+                            except OSError:
+                                resolved_path = None
+                        if resolved_path is None:
                             continue
                         rel = resolved_path.relative_to(root_resolved).as_posix()
 
@@ -525,23 +621,22 @@ class StoreRetrievalMixin:
                             peeks[peek_key] = delivered
                             seen_keys_recorded.append(seen_key)
                             used += len(delivered)
-                            model_conn.execute(
-                                "INSERT OR IGNORE INTO ws_seen_peeks(ws_hash, session_id, span_key, created_at) VALUES (?, ?, ?, ?)",
-                                (ws_hash, session_id, seen_key, now),
-                            )
-                    model_conn.commit()
-                    if seen_keys_recorded and session_id.startswith("sweep:"):
-                        for sk in seen_keys_recorded:
-                            repo_conn.execute(
-                                "INSERT OR IGNORE INTO repo_seen_peeks(session_id, span_key, created_at) VALUES (?, ?, ?)",
-                                (session_id, sk, now),
-                            )
-                        repo_conn.commit()
                     sweep_tok = _SWEEP_NORMALIZE_JIT_PATHS.set(session_id.startswith("sweep:"))
                     try:
                         jit_pb = sw_core.extract_jit_ast_playbook(repo_root, list(peeks.keys()))
                     finally:
                         _SWEEP_NORMALIZE_JIT_PATHS.reset(sweep_tok)
+                    if seen_keys_recorded:
+                        model_conn.executemany(
+                            "INSERT OR IGNORE INTO ws_seen_peeks(ws_hash, session_id, span_key, created_at) VALUES (?, ?, ?, ?)",
+                            [(ws_hash, session_id, sk, now) for sk in seen_keys_recorded],
+                        )
+                        if session_id.startswith("sweep:"):
+                            repo_conn.executemany(
+                                "INSERT OR IGNORE INTO repo_seen_peeks(session_id, span_key, created_at) VALUES (?, ?, ?)",
+                                [(session_id, sk, now) for sk in seen_keys_recorded],
+                            )
+                        model_conn.commit()
                     if repo_conn.in_transaction:
                         repo_conn.commit()
                 except BaseException:

@@ -342,44 +342,71 @@ class StoreAuditAdapterMixin:
                         "drifted_certified_spans",
                         [_extract_cert_span_coord(w) for w in (report.get("certified_span_warnings") or [])],
                     )
-                    # Sync only changed last_good_py:* back to shared main.meta (never clobber concurrent snapshots)
+                    # Sync only changed last_good_py:* back to shared main.meta with CAS expected-old-value guards
                     lg_rows = repo_conn.execute(
                         "SELECT key, value FROM temp.meta WHERE key LIKE 'last_good_py:%'"
                     ).fetchall()
-                    changed_lg_rows = [
-                        (str(k), str(v)) for k, v in lg_rows if pre_last_good.get(str(k)) != str(v)
-                    ]
-                    if changed_lg_rows:
-                        repo_conn.executemany(
-                            "INSERT OR REPLACE INTO main.meta(key, value) VALUES (?, ?)",
-                            changed_lg_rows,
-                        )
+                    new_last_good = {str(k): str(v) for k, v in lg_rows}
+                    lg_dirty = False
+                    for lg_k, lg_v in new_last_good.items():
+                        if lg_k not in pre_last_good:
+                            repo_conn.execute(
+                                "INSERT OR IGNORE INTO main.meta(key, value) VALUES (?, ?)",
+                                (lg_k, lg_v),
+                            )
+                            lg_dirty = True
+                        elif pre_last_good[lg_k] != lg_v:
+                            repo_conn.execute(
+                                "UPDATE main.meta SET value = ? WHERE key = ? AND value = ?",
+                                (lg_v, lg_k, pre_last_good[lg_k]),
+                            )
+                            lg_dirty = True
+                    for lg_k, old_lg_v in pre_last_good.items():
+                        if lg_k not in new_last_good:
+                            repo_conn.execute(
+                                "DELETE FROM main.meta WHERE key = ? AND value = ?",
+                                (lg_k, old_lg_v),
+                            )
+                            lg_dirty = True
+                    if lg_dirty:
                         repo_conn.commit()
+
+                    ignored_meta_keys = {
+                        "fts5_enabled",
+                        "schema_v7",
+                        "schema_v8",
+                        "schema_v9",
+                        "schema_v10",
+                        "index_format_v",
+                        "repo_root",
+                    }
                     per_model_rows = repo_conn.execute(
                         """
                         SELECT key, value FROM temp.meta
-                        WHERE key NOT IN ('fts5_enabled', 'schema_v7', 'schema_v8', 'schema_v9', 'repo_root')
+                        WHERE key NOT IN ('fts5_enabled', 'schema_v7', 'schema_v8', 'schema_v9', 'schema_v10', 'index_format_v', 'repo_root')
                           AND key NOT LIKE 'last_good_py:%'
                         """
                     ).fetchall()
                     new_per_model = {str(k): str(v) for k, v in per_model_rows}
-                    removed_meta_keys = [
-                        k
-                        for k in model_audit_meta
-                        if k not in new_per_model
-                        and k not in ("fts5_enabled", "schema_v7", "schema_v8", "schema_v9", "repo_root")
-                        and not k.startswith("last_good_py:")
-                    ]
-                    if removed_meta_keys:
-                        model_conn.executemany(
-                            "DELETE FROM ws_audit_meta WHERE ws_hash = ? AND key = ?",
-                            [(ws_hash, k) for k in removed_meta_keys],
-                        )
-                    if per_model_rows:
-                        model_conn.executemany(
-                            "INSERT OR REPLACE INTO ws_audit_meta(ws_hash, key, value) VALUES (?, ?, ?)",
-                            [(ws_hash, str(k), str(v)) for k, v in per_model_rows],
-                        )
+                    for mk, old_mv in model_audit_meta.items():
+                        if mk in ignored_meta_keys or mk.startswith("last_good_py:"):
+                            continue
+                        if mk not in new_per_model:
+                            model_conn.execute(
+                                "DELETE FROM ws_audit_meta WHERE ws_hash = ? AND key = ? AND value = ?",
+                                (ws_hash, mk, old_mv),
+                            )
+                        elif new_per_model[mk] != old_mv:
+                            model_conn.execute(
+                                "UPDATE ws_audit_meta SET value = ? WHERE ws_hash = ? AND key = ? AND value = ?",
+                                (new_per_model[mk], ws_hash, mk, old_mv),
+                            )
+                    for mk, new_mv in new_per_model.items():
+                        if mk not in model_audit_meta:
+                            model_conn.execute(
+                                "INSERT OR IGNORE INTO ws_audit_meta(ws_hash, key, value) VALUES (?, ?, ?)",
+                                (ws_hash, mk, new_mv),
+                            )
 
                 learned_updates: list[str] = []
                 now = time.time()

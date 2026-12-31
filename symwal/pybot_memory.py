@@ -25,6 +25,68 @@ from .store import resolve_store_dir, sw_core
 _PERSISTED_DICT_KEYS = ("user", "facts_log", "topics", "topic", "meal", "last_answer", "entry_answers")
 _PASSING_ATTEMPT_OUTCOMES = ("READY_TO_SUBMIT", "PASS", "CLEAN_PASS", "CLEAN_READ_ONLY", "OK")
 _SESSION_ID_META_KEY = "__symwal_session_id__"
+_MISSING = object()
+
+
+def _values_equal(a: Any, b: Any) -> bool:
+    if a is _MISSING or b is _MISSING:
+        return a is b
+    if isinstance(a, bool) or isinstance(b, bool):
+        return type(a) is type(b) and a == b
+    if isinstance(a, dict) and isinstance(b, dict):
+        if len(a) != len(b) or set(a.keys()) != set(b.keys()):
+            return False
+        return all(_values_equal(a[k], b[k]) for k in a)
+    if isinstance(a, list) and isinstance(b, list):
+        return len(a) == len(b) and all(_values_equal(x, y) for x, y in zip(a, b, strict=True))
+    return a == b
+
+
+def _three_way_merge(base: Any, local: Any, committed: Any) -> Any:
+    """Recursive 3-way merge for nested dicts and append-only list deltas."""
+    if _values_equal(local, base):
+        return _MISSING if committed is _MISSING else copy.deepcopy(committed)
+    if _values_equal(committed, base):
+        return _MISSING if local is _MISSING else copy.deepcopy(local)
+    if _values_equal(local, committed):
+        return _MISSING if local is _MISSING else copy.deepcopy(local)
+
+    if isinstance(local, dict) and isinstance(committed, dict):
+        base_dict = base if isinstance(base, dict) else {}
+        merged: dict[str, Any] = {}
+        for k in dict.fromkeys([*committed.keys(), *local.keys()]):
+            b_v = base_dict.get(k, _MISSING)
+            l_v = local.get(k, _MISSING)
+            c_v = committed.get(k, _MISSING)
+            m_v = _three_way_merge(b_v, l_v, c_v)
+            if m_v is not _MISSING:
+                merged[k] = m_v
+        return merged
+
+    if isinstance(local, list) and isinstance(committed, list):
+        base_list = base if isinstance(base, list) else []
+        b_len = len(base_list)
+        if (
+            len(local) >= b_len
+            and len(committed) >= b_len
+            and _values_equal(local[:b_len], base_list)
+            and _values_equal(committed[:b_len], base_list)
+        ):
+            merged_list = copy.deepcopy(committed)
+            unmatched_committed = list(committed[b_len:])
+            for item in local[b_len:]:
+                matched_idx = next(
+                    (idx for idx, existing in enumerate(unmatched_committed) if _values_equal(existing, item)),
+                    None,
+                )
+                if matched_idx is not None:
+                    unmatched_committed.pop(matched_idx)
+                else:
+                    merged_list.append(copy.deepcopy(item))
+            return merged_list
+        return copy.deepcopy(local)
+
+    return _MISSING if local is _MISSING else copy.deepcopy(local)
 
 
 def _format_not_this_rows(rows: list[tuple[Any, ...]]) -> list[str]:
@@ -72,7 +134,7 @@ class PyBotSymWALMemory:
         slug = _sanitize_session_id(self.raw_session_id)
         digest = hashlib.blake2b(self.raw_session_id.encode("utf-8"), digest_size=4).hexdigest()
         self.session_id = slug
-        self.db_path = self.db_dir / f"pybot_{slug}_{digest}.sqlite"
+        self.db_path = self.db_dir / f"pybot_v2_{slug}_{digest}.sqlite"
         self.max_recent_turns = max(4, int(max_recent_turns))
         self._fts5_enabled = False
         self._init_schema()
@@ -86,13 +148,20 @@ class PyBotSymWALMemory:
             isolation_level=None if immediate else "",
         )
         try:
-            try:
-                conn.execute("PRAGMA journal_mode=WAL")
-            except sqlite3.OperationalError:
-                with contextlib.suppress(sqlite3.OperationalError):
-                    conn.execute("PRAGMA journal_mode=MEMORY")
-            conn.execute("PRAGMA synchronous=NORMAL")
             conn.execute("PRAGMA busy_timeout=10000")
+            for attempt in range(5):
+                try:
+                    conn.execute("PRAGMA journal_mode=WAL")
+                    break
+                except sqlite3.OperationalError as exc:
+                    msg = str(exc).lower()
+                    if ("locked" in msg or "busy" in msg) and attempt < 4:
+                        time.sleep(0.015 * (attempt + 1))
+                        continue
+                    with contextlib.suppress(sqlite3.OperationalError):
+                        conn.execute("PRAGMA journal_mode=MEMORY")
+                    break
+            conn.execute("PRAGMA synchronous=NORMAL")
             if immediate:
                 conn.execute("BEGIN IMMEDIATE")
                 try:
@@ -160,24 +229,25 @@ class PyBotSymWALMemory:
                 );
                 """
             )
+        with self._db(immediate=True) as conn:
+            conn.execute(
+                "INSERT OR IGNORE INTO session_state(key, json_val, updated_at) VALUES (?, ?, ?)",
+                (_SESSION_ID_META_KEY, json.dumps(self.raw_session_id), time.time()),
+            )
             owner_row = conn.execute(
                 "SELECT json_val FROM session_state WHERE key = ?",
                 (_SESSION_ID_META_KEY,),
             ).fetchone()
             if owner_row is None:
-                conn.execute(
-                    "INSERT INTO session_state(key, json_val, updated_at) VALUES (?, ?, ?)",
-                    (_SESSION_ID_META_KEY, json.dumps(self.raw_session_id), time.time()),
+                raise RuntimeError(f"Failed to claim PyBot session ownership for {self.db_path.name}")
+            try:
+                stored_id = json.loads(owner_row[0])
+            except (json.JSONDecodeError, TypeError, ValueError):
+                stored_id = owner_row[0]
+            if stored_id != self.raw_session_id:
+                raise ValueError(
+                    f"PyBot session DB {self.db_path.name} belongs to session {stored_id!r}, not {self.raw_session_id!r}"
                 )
-            else:
-                try:
-                    stored_id = json.loads(owner_row[0])
-                except (json.JSONDecodeError, TypeError, ValueError):
-                    stored_id = owner_row[0]
-                if stored_id != self.raw_session_id:
-                    raise ValueError(
-                        f"PyBot session DB {self.db_path.name} belongs to session {stored_id!r}, not {self.raw_session_id!r}"
-                    )
             try:
                 conn.execute(
                     "CREATE VIRTUAL TABLE IF NOT EXISTS turns_fts USING fts5(user_text, bot_reply, module)"
@@ -297,9 +367,12 @@ class PyBotSymWALMemory:
             else:
                 self.memory.pop("symwal_long_horizon_recall", None)
 
+            pre_turns = self.memory.get("turns")
+            turns_before_len = len(pre_turns) if isinstance(pre_turns, list) else 0
             result = bot_turn_fn(text, self.memory)
             active_ro = [str(x).lower() for x in (self.memory.get("symwal_ruled_out") or []) if len(str(x)) >= 3]
             reply_txt = str(result.get("reply") or "")
+            orig_reply = reply_txt
             candidates = list(result.get("candidates") or [])
             # Guard against PyBot's `arbiter` re-recommending an explicitly ruled-out item when a clean candidate exists
             if active_ro and reply_txt and candidates and result.get("module") != "ruled_out":
@@ -317,16 +390,21 @@ class PyBotSymWALMemory:
                             }
                             reply_txt = c_rep
                             turns_list = self.memory.get("turns")
-                            if isinstance(turns_list, list) and turns_list and isinstance(turns_list[-1], dict):
+                            if (
+                                isinstance(turns_list, list)
+                                and len(turns_list) > turns_before_len
+                                and isinstance(turns_list[-1], dict)
+                                and turns_list[-1].get("bot") == orig_reply
+                            ):
                                 turns_list[-1]["bot"] = c_rep
                                 if new_mod is not None:
                                     turns_list[-1]["module"] = str(new_mod)
                             if "last_answer" in self.memory and self.memory["last_answer"] is not None:
                                 if isinstance(self.memory["last_answer"], dict):
                                     for ans_k in ("reply", "text", "bot"):
-                                        if ans_k in self.memory["last_answer"]:
+                                        if self.memory["last_answer"].get(ans_k) == orig_reply:
                                             self.memory["last_answer"][ans_k] = c_rep
-                                else:
+                                elif self.memory["last_answer"] == orig_reply:
                                     self.memory["last_answer"] = c_rep
                             break
 
@@ -391,48 +469,24 @@ class PyBotSymWALMemory:
 
             pre_snap = memory_snapshot if memory_snapshot is not None else {}
             for k in _PERSISTED_DICT_KEYS:
-                had_before = k in pre_snap and pre_snap[k] is not None
-                before_val = pre_snap.get(k)
-                has_after = k in self.memory and self.memory[k] is not None
-                after_val = self.memory.get(k)
+                b_val = pre_snap[k] if (k in pre_snap and pre_snap[k] is not None) else _MISSING
+                l_val = self.memory[k] if (k in self.memory and self.memory[k] is not None) else _MISSING
+                c_val = committed_state[k] if (k in committed_state and committed_state[k] is not None) else _MISSING
 
-                if not had_before and not has_after:
-                    if k in committed_state:
-                        reloaded_updates[k] = committed_state[k]
-                elif had_before and not has_after:
-                    conn.execute("DELETE FROM session_state WHERE key = ?", (k,))
-                elif had_before and has_after and after_val == before_val:
-                    if k in committed_state:
-                        reloaded_updates[k] = committed_state[k]
-                    else:
+                merged_val = _three_way_merge(b_val, l_val, c_val)
+                if merged_val is _MISSING:
+                    if c_val is not _MISSING or not _values_equal(l_val, b_val):
+                        conn.execute("DELETE FROM session_state WHERE key = ?", (k,))
+                    if l_val is not _MISSING:
                         reloaded_deletes.append(k)
                 else:
-                    eff_val = after_val
-                    if (
-                        isinstance(after_val, dict)
-                        and isinstance(committed_state.get(k), dict)
-                        and isinstance(before_val, dict)
-                    ):
-                        merged_dict = copy.deepcopy(committed_state[k])
-                        for dk in set(before_val) - set(after_val):
-                            merged_dict.pop(dk, None)
-                        for dk, dv in after_val.items():
-                            if dk not in before_val or before_val[dk] != dv:
-                                merged_dict[dk] = dv
-                        eff_val = merged_dict
-                        reloaded_updates[k] = merged_dict
-                    elif (
-                        isinstance(after_val, dict)
-                        and isinstance(committed_state.get(k), dict)
-                        and not had_before
-                    ):
-                        merged_dict = {**copy.deepcopy(committed_state[k]), **after_val}
-                        eff_val = merged_dict
-                        reloaded_updates[k] = merged_dict
-                    conn.execute(
-                        "INSERT OR REPLACE INTO session_state(key, json_val, updated_at) VALUES (?, ?, ?)",
-                        (k, json.dumps(_json_safe(eff_val)), ts),
-                    )
+                    if not _values_equal(merged_val, c_val):
+                        conn.execute(
+                            "INSERT OR REPLACE INTO session_state(key, json_val, updated_at) VALUES (?, ?, ?)",
+                            (k, json.dumps(_json_safe(merged_val)), ts),
+                        )
+                    if not _values_equal(merged_val, l_val):
+                        reloaded_updates[k] = merged_val
 
             for item in list(self.memory.get("facts_log") or []):
                 if isinstance(item, dict) and item.get("key"):

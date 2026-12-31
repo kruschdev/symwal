@@ -9,15 +9,19 @@ import time
 from pathlib import Path
 from typing import Any
 
-from symwal.config import _run_git, workspace_hash
+from symwal.config import _baseline_ref, _run_git, workspace_hash
 
 _SPEC_FIELD_KEYS = frozenset({"invariants", "repro_cmd", "root_cause", "work_items"})
+_SPEC_FIELD_SPLIT_RE = re.compile(r"\s+\|\s+(?=(?:root_cause|work_items|invariants|repro_cmd):)")
 
 
 def _parse_spec_fields(spec_text: str) -> dict[str, str]:
-    """Parse canonical `key: value | ...` spec strings into structured fields."""
+    """Parse canonical `key: value | ...` spec strings into structured fields without breaking literal pipes."""
     fields: dict[str, str] = {}
-    for seg in str(spec_text or "").split(" | "):
+    raw = str(spec_text or "").strip()
+    if not raw:
+        return fields
+    for seg in _SPEC_FIELD_SPLIT_RE.split(raw):
         k, sep, v = seg.partition(":")
         k_clean = k.strip()
         v_clean = v.strip()
@@ -315,8 +319,12 @@ class StoreGuardrailsMixin:
                 try:
                     meta = dict(m_conn.execute("SELECT key, value FROM model_meta").fetchall())
                     mod_id = meta.get("model_id", db_file.stem)
+                    tkt_cols = {
+                        str(r[1]) for r in m_conn.execute("PRAGMA table_info(ws_tickets)").fetchall()
+                    }
+                    scope_expr = "session_scope" if "session_scope" in tkt_cols else "''"
                     tkt_items = m_conn.execute(
-                        "SELECT ws_hash, repo_root, status, spec_text, superseded_reason, git_diff_stat, created_at FROM ws_tickets WHERE status IN ('ACTIVE', 'SUPERSEDED') ORDER BY created_at ASC, id ASC"
+                        f"SELECT ws_hash, repo_root, status, spec_text, superseded_reason, git_diff_stat, {scope_expr}, created_at FROM ws_tickets WHERE status IN ('ACTIVE', 'SUPERSEDED') ORDER BY created_at ASC, id ASC"
                     ).fetchall()
                     span_items = m_conn.execute(
                         "SELECT ws_hash, filepath, start_line, end_line, span_hash, note, created_at FROM ws_certified_spans"
@@ -324,7 +332,7 @@ class StoreGuardrailsMixin:
                 except sqlite3.Error:
                     continue
 
-                for _ws_hash, repo_root_str, status, spec_txt, sup_reason, diff_stat, created_at in tkt_items:
+                for _ws_hash, repo_root_str, status, spec_txt, sup_reason, diff_stat, tkt_scope, created_at in tkt_items:
                     r_path = Path(str(repo_root_str))
                     if not r_path.is_dir():
                         continue
@@ -393,8 +401,8 @@ class StoreGuardrailsMixin:
                                                 "UPDATE repo_sweep_tickets SET status = 'SUPERSEDED', superseded_reason = 'Superseded during sweep lineage sync' WHERE status = 'ACTIVE'"
                                             )
                                 repo_conn.execute(
-                                    "INSERT INTO repo_sweep_tickets(ws_hash, repo_root, owner_model, status, supersedes_id, spec_text, superseded_reason, git_diff_stat, created_at) VALUES (?, ?, ?, ?, NULL, ?, ?, ?, ?)",
-                                    (r_ws_hash, str(repo_root_str), mod_id, eff_status, eff_spec, eff_reason, diff_stat, created_at),
+                                    "INSERT INTO repo_sweep_tickets(ws_hash, repo_root, owner_model, status, supersedes_id, spec_text, superseded_reason, git_diff_stat, session_scope, created_at) VALUES (?, ?, ?, ?, NULL, ?, ?, ?, ?, ?)",
+                                    (r_ws_hash, str(repo_root_str), mod_id, eff_status, eff_spec, eff_reason, diff_stat, str(tkt_scope or ""), created_at),
                                 )
                                 if eff_status == "ACTIVE" and merged_fields:
                                     ts_val = float(created_at or time.time())
@@ -491,12 +499,53 @@ class StoreGuardrailsMixin:
             tree_fp = hashlib.blake2b("\n".join(sorted(override_dirty)).encode("utf-8"), digest_size=8).hexdigest()
         else:
             override_dirty = None
-            ok_git, dirty_raw = _run_git(["status", "--porcelain", "-uno"], repo_root)
+            ok_git, status_raw = _run_git(["status", "--porcelain", "-z", "-uall"], repo_root)
             if ok_git:
-                disk_dirty = [ln[3:].strip() for ln in dirty_raw.splitlines() if len(ln) > 3]
-                _, diff_body = _run_git(["diff"], repo_root)
-                fp_blob = f"{dirty_raw}\x00{diff_body}"
-                tree_fp = hashlib.blake2b(fp_blob.encode("utf-8", errors="replace"), digest_size=8).hexdigest()
+                entries = status_raw.split("\x00")
+                untracked_paths: list[str] = []
+                idx = 0
+                while idx < len(entries):
+                    entry = entries[idx]
+                    idx += 1
+                    if len(entry) < 4:
+                        continue
+                    xy = entry[:2]
+                    path_part = entry[3:]
+                    if not path_part:
+                        continue
+                    if "R" in xy or "C" in xy:
+                        idx += 1
+                    if xy == "??":
+                        untracked_paths.append(path_part)
+                    disk_dirty.append(path_part)
+
+                base_ref = _baseline_ref(repo_root)
+                safe_base_ref = base_ref if base_ref and not base_ref.startswith("-") else "HEAD"
+                ok_diff, diff_body = _run_git(["diff", safe_base_ref, "--"], repo_root)
+                if not ok_diff:
+                    _, unstaged_diff = _run_git(["diff", "--"], repo_root)
+                    _, staged_diff = _run_git(["diff", "--cached", "--"], repo_root)
+                    diff_body = f"{staged_diff}\x00{unstaged_diff}"
+                fp_hash = hashlib.blake2b(digest_size=8)
+                fp_hash.update(status_raw.encode("utf-8", errors="replace"))
+                fp_hash.update(b"\x00DIFF\x00")
+                fp_hash.update(diff_body.encode("utf-8", errors="replace"))
+                fp_hash.update(b"\x00UNTRACKED\x00")
+                root_resolved = repo_root.resolve()
+                for u_rel in sorted(untracked_paths):
+                    fp_hash.update(u_rel.encode("utf-8", errors="replace"))
+                    fp_hash.update(b"\x00")
+                    try:
+                        u_abs = (root_resolved / u_rel).resolve()
+                        if u_abs.is_relative_to(root_resolved) and u_abs.is_file():
+                            st = u_abs.lstat()
+                            fp_hash.update(f"{st.st_size}:{st.st_mtime_ns}:".encode("ascii"))
+                            if st.st_size <= 1_000_000:
+                                fp_hash.update(hashlib.blake2b(u_abs.read_bytes(), digest_size=8).digest())
+                    except OSError:
+                        fp_hash.update(b"ERR")
+                    fp_hash.update(b"\x00")
+                tree_fp = fp_hash.hexdigest()
 
         now = time.time()
         started_tx = False
@@ -566,20 +615,18 @@ class StoreGuardrailsMixin:
                     pending_audit = 0
                     cur_undef = 0
                     last_audit_ok = 1
-                    last_audit_fp = tree_fp
+                    last_audit_fp = tree_fp or "verified:nogit"
                 elif audit_ok is False:
                     pending_audit = 1
                     cur_undef = 1 if has_undef else 0
                     last_audit_ok = 0
                     last_audit_fp = ""
 
-            # Invalidate prior audit PASS if working-tree dirty/diff fingerprint changed since last audit
+            # Invalidate prior audit PASS on legacy empty fingerprint or when working-tree fingerprint changed
             if (
                 last_audit_ok == 1
                 and act_norm not in ("audit", "verify")
-                and last_audit_fp
-                and tree_fp
-                and tree_fp != last_audit_fp
+                and (not last_audit_fp or (tree_fp and tree_fp != last_audit_fp))
             ):
                 last_audit_ok = None
                 last_audit_fp = ""
@@ -655,7 +702,12 @@ class StoreGuardrailsMixin:
                     f"Time {el_s:.0f}s with 0 edits staged: apply minimal surgical fix via edit_file or replace_span NOW!",
                 )
             )
-        if last_audit_ok == 1 and not pending_audit:
+        if (
+            last_audit_ok == 1
+            and not pending_audit
+            and bool(last_audit_fp)
+            and (not tree_fp or last_audit_fp == tree_fp)
+        ):
             candidates.append(
                 (
                     95,

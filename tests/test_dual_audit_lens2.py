@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 import sqlite3
 import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
@@ -945,3 +948,848 @@ def test_cli_audit_exit_code_mcp_defaults_annotations_and_unknown_tool(
     unk_direct = dispatch_mcp_tool_sync(SYMWAL_MCP_TOOLS, lambda _n, _a: {}, "nonexistent_tool", {})
     assert unk_direct["isError"] is True
     assert json.loads(unk_direct["content"][0]["text"])["error"]["code"] == "UNKNOWN_TOOL"
+
+
+# ===========================================================================
+# R02 Regression Tests (Findings 1–6)
+# ===========================================================================
+
+
+def test_r02_replace_span_bare_cr_cross_process_lock_and_json_last_good_py(tmp_path: Path) -> None:
+    import symwal.store as store_mod
+
+    store_dir = tmp_path / "r02_store"
+    store = SymWALStore(store_dir)
+    repo = tmp_path / "r02_repo"
+    _init_repo(repo)
+
+    # 1a. Bare CR (\r) and mixed terminators preserve line endings outside replaced span
+    cr_file = repo / "pkg" / "bare_cr.py"
+    cr_file.write_bytes(b"a=1\rb=2\r")
+    store.replace_span(repo_path=repo, target_span="pkg/bare_cr.py:1-1", new_code="a=10")
+    assert cr_file.read_bytes() == b"a=10\rb=2\r"
+
+    mixed_file = repo / "pkg" / "mixed_nl.py"
+    mixed_file.write_bytes(b"a=1\r\nb=2\rc=3\n")
+    store.replace_span(repo_path=repo, target_span="pkg/mixed_nl.py:2-2", new_code="b=20\nb=21")
+    assert mixed_file.read_bytes() == b"a=1\r\nb=20\rb=21\rc=3\n"
+
+    # 1b. Cross-process advisory lock lives in store.repos_dir/.locks (NEVER inside repo)
+    shared_file = repo / "pkg" / "proc_multi.py"
+    shared_file.write_text("X = 0\nY = 0\n", encoding="utf-8")
+    worker_script = (
+        "import sys; from symwal import SymWALStore; "
+        "s = SymWALStore(sys.argv[1]); "
+        "s.replace_span(repo_path=sys.argv[2], target_span=sys.argv[3], new_code=sys.argv[4])"
+    )
+    p1 = subprocess.Popen(
+        [sys.executable, "-c", worker_script, str(store_dir), str(repo), "pkg/proc_multi.py:1-1", "X = 11"]
+    )
+    p2 = subprocess.Popen(
+        [sys.executable, "-c", worker_script, str(store_dir), str(repo), "pkg/proc_multi.py:2-2", "Y = 22"]
+    )
+    assert p1.wait(timeout=20) == 0
+    assert p2.wait(timeout=20) == 0
+    assert shared_file.read_text(encoding="utf-8") == "X = 11\nY = 22\n"
+    expected_lock = (
+        store.repos_dir
+        / ".locks"
+        / f"{hashlib.blake2b(os.fsencode(shared_file.resolve())).hexdigest()[:16]}.lock"
+    )
+    assert expected_lock.is_file()
+    assert list(repo.rglob("*.lock")) == []
+
+    # 1c. Tracked .py writes JSON last_good_py envelope readable by _decode_last_good_py; untracked skips it
+    latin_tracked = repo / "pkg" / "latin_tracked.py"
+    latin_tracked.write_bytes('# -*- coding: latin-1 -*-\nTXT = "caf\xe9"\nN = 1\n'.encode("latin-1"))
+    subprocess.run(["git", "add", "pkg/latin_tracked.py"], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "add latin_tracked"], cwd=repo, check=True)
+
+    store.replace_span(repo_path=repo, target_span="pkg/mod.py:2-2", new_code="    return a + b + 10")
+    store.replace_span(repo_path=repo, target_span="pkg/latin_tracked.py:3-3", new_code="N = 2")
+    untracked_py = repo / "pkg" / "untracked_new.py"
+    untracked_py.write_text("U = 1\n", encoding="utf-8")
+    store.replace_span(repo_path=repo, target_span="pkg/untracked_new.py:1-1", new_code="U = 2")
+
+    sw_core = store_mod.sw_core
+    r_conn, _, _ = store._open_repo_db(repo)
+    try:
+        mod_raw = r_conn.execute("SELECT value FROM meta WHERE key = 'last_good_py:pkg/mod.py'").fetchone()
+        lat_raw = r_conn.execute("SELECT value FROM meta WHERE key = 'last_good_py:pkg/latin_tracked.py'").fetchone()
+        unt_raw = r_conn.execute("SELECT value FROM meta WHERE key = 'last_good_py:pkg/untracked_new.py'").fetchone()
+    finally:
+        r_conn.close()
+
+    assert mod_raw is not None
+    mod_sha = sw_core._baseline_blob_sha(repo.resolve(), "HEAD", "pkg/mod.py")
+    decoded_mod = sw_core._decode_last_good_py(mod_raw[0], mod_sha)
+    assert decoded_mod is not None
+    assert decoded_mod[1] == "utf-8"
+    assert "return a + b + 10" in decoded_mod[0]
+
+    assert lat_raw is not None
+    lat_sha = sw_core._baseline_blob_sha(repo.resolve(), "HEAD", "pkg/latin_tracked.py")
+    decoded_lat = sw_core._decode_last_good_py(lat_raw[0], lat_sha)
+    assert decoded_lat is not None
+    assert decoded_lat[1].lower() in ("latin-1", "iso-8859-1")
+    assert "N = 2" in decoded_lat[0]
+
+    assert unt_raw is None
+
+
+def test_r02_model_db_atomic_ownership_collision_migration_busy_defer_and_serialized_alter(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = SymWALStore(tmp_path / "r02_models_store")
+    repo = tmp_path / "r02_models_repo"
+    _init_repo(repo)
+
+    # 2a. Atomic model_meta['model_id'] claim redirects racing second model cleanly without corruption
+    shared_path = store.models_dir / "race_shared.sqlite"
+    orig_model_db_path = store.model_db_path
+    monkeypatch.setattr(store, "model_db_path", lambda mid=None: (str(mid), shared_path))
+    barrier = threading.Barrier(2)
+    results: dict[str, tuple[str, Path]] = {}
+    errors: list[BaseException] = []
+
+    def _open_racer(mid: str) -> None:
+        try:
+            barrier.wait(timeout=5.0)
+            c, can, p = store._open_model_db(mid)
+            with c:
+                owner = c.execute("SELECT value FROM model_meta WHERE key = 'model_id'").fetchone()[0]
+                assert owner == mid
+            c.close()
+            results[mid] = (can, p)
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    t1 = threading.Thread(target=_open_racer, args=("race:one",))
+    t2 = threading.Thread(target=_open_racer, args=("race/one",))
+    t1.start()
+    t2.start()
+    t1.join()
+    t2.join()
+    assert errors == []
+    assert results["race:one"][1] != results["race/one"][1]
+    monkeypatch.setattr(store, "model_db_path", orig_model_db_path)
+
+    # 2b. Clean -> digest collision transition migrates previous unsuffixed <base_slug>.sqlite cleanly
+    profiles_file = tmp_path / "collision_profiles.json"
+    profiles_file.write_text(
+        json.dumps(
+            {"models": {"team:alpha": {"node": "local", "context_tokens": 16384, "role": "Alpha"}}}
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("SYMWAL_PROFILES_FILE", str(profiles_file))
+    store.remember_guardrail("team:alpha", "survives_collision_split", "Must migrate from clean slug.")
+    _, clean_alpha_db = store.model_db_path("team:alpha")
+    assert clean_alpha_db.name == "team_alpha.sqlite"
+    assert clean_alpha_db.is_file()
+
+    # Now add colliding team/alpha -> team:alpha switches to digest slug
+    profiles_file.write_text(
+        json.dumps(
+            {
+                "models": {
+                    "team:alpha": {"node": "local", "context_tokens": 16384, "role": "Alpha"},
+                    "team/alpha": {"node": "local", "context_tokens": 16384, "role": "Slash Alpha"},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    # Bump mtime so profile cache reloads cleanly
+    os.utime(profiles_file, (time.time() + 2, time.time() + 2))
+
+    # Opening team/alpha first must NOT steal team:alpha's clean DB
+    c_slash, _, p_slash = store._open_model_db("team/alpha")
+    try:
+        slash_keys = {r[0] for r in c_slash.execute("SELECT pattern_key FROM model_guardrails").fetchall()}
+        assert "survives_collision_split" not in slash_keys
+    finally:
+        c_slash.close()
+    assert clean_alpha_db.is_file()
+
+    # Opening team:alpha migrates clean team_alpha.sqlite -> digest path preserving accumulated memory
+    c_colon, _, p_colon = store._open_model_db("team:alpha")
+    try:
+        assert p_colon != clean_alpha_db
+        assert p_colon != p_slash
+        assert not clean_alpha_db.exists()
+        colon_keys = {r[0] for r in c_colon.execute("SELECT pattern_key FROM model_guardrails").fetchall()}
+        assert "survives_collision_split" in colon_keys
+    finally:
+        c_colon.close()
+
+    # 2c. Busy legacy model DB defers promotion cleanly (reuses legacy DB without creating divergent target)
+    monkeypatch.delenv("SYMWAL_PROFILES_FILE", raising=False)
+    busy_model = "BusyPromote:7B"
+    store.remember_guardrail(busy_model, "busy_keep_rule", "Must not be stranded or duplicated.")
+    _, legacy_busy_db = store.model_db_path(busy_model)
+    assert legacy_busy_db.is_file()
+
+    profiles_busy = tmp_path / "busy_profiles.json"
+    profiles_busy.write_text(
+        json.dumps({"models": {busy_model: {"node": "local", "context_tokens": 16384, "role": "Busy"}}}),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("SYMWAL_PROFILES_FILE", str(profiles_busy))
+    _, target_busy_db = store.model_db_path(busy_model)
+    assert target_busy_db != legacy_busy_db
+
+    blocker = sqlite3.connect(str(legacy_busy_db), isolation_level=None)
+    try:
+        blocker.execute("BEGIN")
+        blocker.execute("SELECT COUNT(*) FROM model_meta").fetchall()
+        writer = sqlite3.connect(str(legacy_busy_db), timeout=5.0)
+        try:
+            writer.execute("INSERT OR REPLACE INTO model_meta(key, value) VALUES ('wal_hold', '1')")
+            writer.commit()
+        finally:
+            writer.close()
+
+        c_def, _, p_def = store._open_model_db(busy_model)
+        try:
+            assert p_def == legacy_busy_db
+            assert not target_busy_db.exists()
+            def_keys = {r[0] for r in c_def.execute("SELECT pattern_key FROM model_guardrails").fetchall()}
+            assert "busy_keep_rule" in def_keys
+        finally:
+            c_def.close()
+    finally:
+        blocker.execute("ROLLBACK")
+        blocker.close()
+
+    # Once unlocked, next open promotes cleanly
+    c_prom, _, p_prom = store._open_model_db(busy_model)
+    try:
+        assert p_prom == target_busy_db
+        assert target_busy_db.is_file()
+        assert not legacy_busy_db.exists()
+        prom_keys = {r[0] for r in c_prom.execute("SELECT pattern_key FROM model_guardrails").fetchall()}
+        assert "busy_keep_rule" in prom_keys
+    finally:
+        c_prom.close()
+
+    # 2d. Serialized ALTER TABLE under concurrent opens on legacy model & repo DBs
+    monkeypatch.delenv("SYMWAL_PROFILES_FILE", raising=False)
+    legacy_mod_db = store.models_dir / "gemma4_e2b.sqlite"
+    lconn = sqlite3.connect(str(legacy_mod_db))
+    lconn.executescript(
+        """
+        CREATE TABLE model_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        INSERT INTO model_meta VALUES ('schema_ready', '1'), ('model_id', 'gemma4:e2b'), ('created_at', '1.0');
+        CREATE TABLE model_guardrails (
+            pattern_key TEXT NOT NULL, ws_scope TEXT NOT NULL DEFAULT '*',
+            category TEXT NOT NULL, rule_text TEXT NOT NULL,
+            hit_count INTEGER NOT NULL DEFAULT 1, fixed_count INTEGER NOT NULL DEFAULT 0,
+            source TEXT NOT NULL DEFAULT 'seed', updated_at REAL NOT NULL,
+            PRIMARY KEY (pattern_key, ws_scope)
+        );
+        CREATE TABLE ws_tickets (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, ws_hash TEXT NOT NULL, repo_root TEXT NOT NULL,
+            status TEXT NOT NULL, supersedes_id INTEGER, spec_text TEXT NOT NULL,
+            superseded_reason TEXT NOT NULL DEFAULT '', git_diff_stat TEXT NOT NULL DEFAULT '',
+            created_at REAL NOT NULL
+        );
+        CREATE TABLE ws_session_hud (
+            ws_hash TEXT NOT NULL, session_id TEXT NOT NULL, hl_turn_seq INTEGER NOT NULL DEFAULT 0,
+            started_at REAL NOT NULL, saved_goal TEXT NOT NULL DEFAULT '',
+            explore_calls INTEGER NOT NULL DEFAULT 0, staged_edits INTEGER NOT NULL DEFAULT 0,
+            pending_audit INTEGER NOT NULL DEFAULT 0, has_undef INTEGER NOT NULL DEFAULT 0,
+            last_audit_ok INTEGER, last_action TEXT NOT NULL DEFAULT '',
+            dirty_files_json TEXT NOT NULL DEFAULT '[]', updated_at REAL NOT NULL,
+            PRIMARY KEY (ws_hash, session_id)
+        );
+        CREATE TABLE ws_audit_meta (ws_hash TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY (ws_hash, key));
+        """
+    )
+    lconn.close()
+
+    alter_errs: list[BaseException] = []
+    b_alt = threading.Barrier(6)
+
+    def _open_legacy_mod() -> None:
+        try:
+            b_alt.wait(timeout=5.0)
+            mc, _, _ = store._open_model_db("gemma4:e2b")
+            mc.close()
+        except BaseException as exc:  # noqa: BLE001
+            alter_errs.append(exc)
+
+    th_mods = [threading.Thread(target=_open_legacy_mod) for _ in range(6)]
+    for t in th_mods:
+        t.start()
+    for t in th_mods:
+        t.join()
+    assert alter_errs == []
+
+    mc, _, _ = store._open_model_db("gemma4:e2b")
+    try:
+        hud_cols = {str(r[1]) for r in mc.execute("PRAGMA table_info(ws_session_hud)").fetchall()}
+        tkt_cols = {str(r[1]) for r in mc.execute("PRAGMA table_info(ws_tickets)").fetchall()}
+    finally:
+        mc.close()
+    assert {"sw_turn_seq", "last_audit_fp"}.issubset(hud_cols)
+    assert {"session_scope", "shared_ticket_id"}.issubset(tkt_cols)
+
+
+def test_r02_pybot_v2_namespace_atomic_init_3way_merge_and_safe_ruleout_rewrite(tmp_path: Path) -> None:
+    store_dir = tmp_path / "r02_pybot"
+    pybot_dir = store_dir / "pybot"
+    pybot_dir.mkdir(parents=True, exist_ok=True)
+
+    # 3a. Distinct pybot_v2_{slug}_{digest}.sqlite prefix never collides with legacy pybot_{slug}.sqlite
+    alice_digest = hashlib.blake2b(b"alice", digest_size=4).hexdigest()
+    legacy_collision = pybot_dir / f"pybot_alice_{alice_digest}.sqlite"
+    lconn = sqlite3.connect(str(legacy_collision))
+    lconn.execute("CREATE TABLE session_state (key TEXT PRIMARY KEY, json_val TEXT NOT NULL, updated_at REAL NOT NULL)")
+    lconn.execute(
+        "INSERT INTO session_state VALUES ('__symwal_session_id__', ?, 1.0)",
+        (json.dumps(f"alice_{alice_digest}"),),
+    )
+    lconn.commit()
+    lconn.close()
+
+    s_alice = PyBotSymWALMemory(session_id="alice", store_dir=store_dir)
+    assert s_alice.db_path.name == f"pybot_v2_alice_{alice_digest}.sqlite"
+    assert s_alice.db_path != legacy_collision
+
+    # 3b. Concurrent fresh-session constructors claim ownership atomically without IntegrityError
+    init_errs: list[BaseException] = []
+    b_init = threading.Barrier(8)
+
+    def _fresh_ctor() -> None:
+        try:
+            b_init.wait(timeout=5.0)
+            PyBotSymWALMemory(session_id="concurrent-fresh-v2", store_dir=store_dir)
+        except BaseException as exc:  # noqa: BLE001
+            init_errs.append(exc)
+
+    threads = [threading.Thread(target=_fresh_ctor) for _ in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert init_errs == []
+
+    # 3c. Recursive nested dict + append-only list 3-way merge across concurrent peers
+    seed_s = PyBotSymWALMemory(session_id="merge-3way", store_dir=store_dir)
+    seed_s.run_turn(
+        lambda _t, m: (
+            m.update(
+                {
+                    "topic": "initial",
+                    "topics": ["home"],
+                    "user": {"name": "Sam", "places": ["Leeds"], "allergies": ["dust"], "prefs": {"color": "blue"}},
+                    "facts_log": [{"key": "name", "value": "Sam", "turn": 0, "text": "seed"}],
+                }
+            ),
+            {"reply": "seeded", "module": "a"},
+        )[1],
+        "seed",
+    )
+
+    p1 = PyBotSymWALMemory(session_id="merge-3way", store_dir=store_dir)
+    p2 = PyBotSymWALMemory(session_id="merge-3way", store_dir=store_dir)
+
+    def _peer1(_t: str, m: dict) -> dict:
+        m["topics"].append("cooking")
+        m["user"]["places"].append("York")
+        m["user"]["allergies"].append("peanuts")
+        m["user"]["prefs"]["tea"] = True
+        m["facts_log"].append({"key": "city", "value": "York", "turn": 1, "text": "p1"})
+        return {"reply": "p1", "module": "a"}
+
+    def _peer2(_t: str, m: dict) -> dict:
+        m["topics"].append("gardening")
+        m["user"]["places"].append("Bath")
+        m["user"]["allergies"].append("shellfish")
+        m["user"]["prefs"]["coffee"] = False
+        m["facts_log"].append({"key": "pet", "value": "cat", "turn": 2, "text": "p2"})
+        return {"reply": "p2", "module": "a"}
+
+    p1.run_turn(_peer1, "p1 update")
+    p2.run_turn(_peer2, "p2 update")
+
+    p3 = PyBotSymWALMemory(session_id="merge-3way", store_dir=store_dir)
+    assert p3.memory["topics"] == ["home", "cooking", "gardening"]
+    assert p3.memory["user"]["places"] == ["Leeds", "York", "Bath"]
+    assert p3.memory["user"]["allergies"] == ["dust", "peanuts", "shellfish"]
+    assert p3.memory["user"]["prefs"] == {"color": "blue", "tea": True, "coffee": False}
+    assert [f["key"] for f in p3.memory["facts_log"]] == ["name", "city", "pet"]
+
+    # Explicit key pop still deletes topic across restart
+    p3.run_turn(lambda _t, m: (m.pop("topic", None), {"reply": "popped", "module": "a"})[1], "drop topic")
+    p4 = PyBotSymWALMemory(session_id="merge-3way", store_dir=store_dir)
+    assert "topic" not in p4.memory
+
+    # 3d. Rule-out live rewrite NEVER overwrites turn N-1 when callback does not append to turns
+    s_ro = PyBotSymWALMemory(session_id="ro-no-append", store_dir=store_dir)
+    s_ro.run_turn(
+        lambda t, m: (
+            m.setdefault("turns", []).append({"user": t, "bot": "prior turn answer", "module": "greet"}),
+            m.__setitem__("last_answer", "prior turn answer"),
+            {"reply": "prior turn answer", "module": "greet"},
+        )[2],
+        "hello",
+    )
+    s_ro.run_turn(lambda _t, _m: {"reply": "Noted no curry.", "module": "ruled_out"}, "not curry")
+
+    def _no_append_turn(_t: str, _m: dict) -> dict:
+        return {
+            "reply": "Try spicy curry.",
+            "module": "answers",
+            "candidates": [
+                {"module": "answers", "reply": "Try spicy curry."},
+                {"module": "answers", "reply": "Try lemon pasta."},
+            ],
+        }
+
+    res = s_ro.run_turn(_no_append_turn, "dinner?")
+    assert res["reply"] == "Try lemon pasta."
+    assert res.get("symwal_filtered_ruleout") is True
+    assert s_ro.memory["turns"][-1]["bot"] == "prior turn answer"
+    assert s_ro.memory["last_answer"] == "prior turn answer"
+
+
+def test_r02_audit_workspace_cas_expected_old_value_sync(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import symwal.store as store_mod
+
+    store = SymWALStore(tmp_path / "r02_cas_store")
+    repo = tmp_path / "r02_cas_repo"
+    _init_repo(repo)
+
+    r_conn, ws_hash, repo_db = store._open_repo_db(repo)
+    m_conn, _, model_db = store._open_model_db("gemma4:e4b")
+    try:
+        r_conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('last_good_py:pkg/mod.py', 'v1_base')")
+        r_conn.commit()
+        m_conn.execute(
+            "INSERT OR REPLACE INTO ws_audit_meta(ws_hash, key, value) VALUES (?, 'syn_streak:pkg/mod.py', '1')",
+            (ws_hash,),
+        )
+        m_conn.execute(
+            "INSERT OR REPLACE INTO ws_audit_meta(ws_hash, key, value) VALUES (?, 'del_key', 'old_del')",
+            (ws_hash,),
+        )
+        m_conn.execute(
+            "INSERT OR REPLACE INTO ws_audit_meta(ws_hash, key, value) VALUES (?, 'uncontended_key', 'u1')",
+            (ws_hash,),
+        )
+        m_conn.commit()
+    finally:
+        r_conn.close()
+        m_conn.close()
+
+    def _racy_compound_audit(rc: sqlite3.Connection, _root: Path, **_kw):
+        # Audit mutates temp.meta
+        rc.execute("INSERT OR REPLACE INTO temp.meta(key, value) VALUES ('last_good_py:pkg/mod.py', 'v1_audit')")
+        rc.execute("INSERT OR REPLACE INTO temp.meta(key, value) VALUES ('last_good_py:pkg/new.py', 'new_audit')")
+        rc.execute("INSERT OR REPLACE INTO temp.meta(key, value) VALUES ('syn_streak:pkg/mod.py', '2')")
+        rc.execute("DELETE FROM temp.meta WHERE key = 'del_key'")
+        rc.execute("INSERT OR REPLACE INTO temp.meta(key, value) VALUES ('new_meta_key', 'from_audit')")
+        rc.execute("INSERT OR REPLACE INTO temp.meta(key, value) VALUES ('uncontended_key', 'u2')")
+
+        # Meanwhile concurrent writers update main.meta and ws_audit_meta
+        ext_r = sqlite3.connect(str(repo_db), timeout=5.0)
+        try:
+            ext_r.execute(
+                "INSERT OR REPLACE INTO meta(key, value) VALUES ('last_good_py:pkg/mod.py', 'v2_concurrent')"
+            )
+            ext_r.execute(
+                "INSERT OR REPLACE INTO meta(key, value) VALUES ('last_good_py:pkg/new.py', 'new_concurrent')"
+            )
+            ext_r.commit()
+        finally:
+            ext_r.close()
+
+        ext_m = sqlite3.connect(str(model_db), timeout=5.0)
+        try:
+            ext_m.execute(
+                "INSERT OR REPLACE INTO ws_audit_meta(ws_hash, key, value) VALUES (?, 'syn_streak:pkg/mod.py', '99')",
+                (ws_hash,),
+            )
+            ext_m.execute(
+                "INSERT OR REPLACE INTO ws_audit_meta(ws_hash, key, value) VALUES (?, 'del_key', 'newer_del')",
+                (ws_hash,),
+            )
+            ext_m.execute(
+                "INSERT OR REPLACE INTO ws_audit_meta(ws_hash, key, value) VALUES (?, 'new_meta_key', 'from_concurrent')",
+                (ws_hash,),
+            )
+            ext_m.commit()
+        finally:
+            ext_m.close()
+
+        return {"ok": True, "verdict": "CLEAN_PASS", "modified_source_files": ["pkg/mod.py"]}
+
+    monkeypatch.setattr(store_mod.sw_core, "run_compound_audit", _racy_compound_audit)
+    store.audit_workspace(repo_path=repo, model_id="gemma4:e4b", session_id="s-cas", read_only=False)
+
+    r_conn, _, _ = store._open_repo_db(repo)
+    m_conn, _, _ = store._open_model_db("gemma4:e4b")
+    try:
+        lg_mod = r_conn.execute("SELECT value FROM meta WHERE key = 'last_good_py:pkg/mod.py'").fetchone()[0]
+        lg_new = r_conn.execute("SELECT value FROM meta WHERE key = 'last_good_py:pkg/new.py'").fetchone()[0]
+        amap = dict(
+            m_conn.execute("SELECT key, value FROM ws_audit_meta WHERE ws_hash = ?", (ws_hash,)).fetchall()
+        )
+    finally:
+        r_conn.close()
+        m_conn.close()
+
+    assert lg_mod == "v2_concurrent"
+    assert lg_new == "new_concurrent"
+    assert amap["syn_streak:pkg/mod.py"] == "99"
+    assert amap["del_key"] == "newer_del"
+    assert amap["new_meta_key"] == "from_concurrent"
+    assert amap["uncontended_key"] == "u2"
+
+
+def test_r02_sweep_scope_generation_binding_pipe_spec_merge_and_hud_fingerprints(tmp_path: Path) -> None:
+    from symwal.store.guardrails import _parse_spec_fields
+
+    store = SymWALStore(tmp_path / "r02_sweep_store")
+    repo = tmp_path / "r02_sweep_repo"
+    _init_repo(repo)
+
+    # 5a. Shared sweep resolution binds to (shared_ticket_id, session_scope) and returns None if no shared ticket resolved
+    store.manage_ticket(
+        repo_path=repo,
+        action="write",
+        model_id="gemma4:e4b",
+        session_id="sweep:alpha",
+        root_cause="Alpha issue",
+        work_items="pkg/mod.py:1-2",
+    )
+    store.manage_ticket(
+        repo_path=repo,
+        action="write",
+        model_id="qwen3-coder:30b",
+        session_id="sweep:beta",
+        root_cause="Beta issue",
+        work_items="pkg/mod.py:1-2",
+    )
+
+    # Stale sweep:alpha resolve must NOT resolve sweep:beta's active shared ticket and must return None (not local ID)
+    stale_res = store.manage_ticket(
+        repo_path=repo,
+        action="resolve",
+        model_id="gemma4:e4b",
+        session_id="sweep:alpha",
+        reason="Stale alpha resolve",
+    )
+    assert stale_res["resolved_ticket_id"] is None
+    assert stale_res["active_ticket"] is not None
+    assert "Beta issue" in stale_res["active_ticket"]["spec"]
+
+    # Peer with a newer generation shared_ticket_id in sweep:beta must not be clobbered when resolving older generation
+    p_conn, _, _ = store._open_model_db("gemma4:e2b")
+    _, ws_hash = store.resolve_repo_root(repo), store.repo_db_path(repo)[0]
+    try:
+        p_conn.execute(
+            "INSERT INTO ws_tickets(ws_hash, repo_root, status, spec_text, session_scope, shared_ticket_id, created_at) VALUES (?, ?, 'ACTIVE', 'root_cause: Future gen', 'sweep:beta', 99, ?)",
+            (ws_hash, str(repo), time.time()),
+        )
+        p_conn.commit()
+    finally:
+        p_conn.close()
+
+    beta_res = store.manage_ticket(
+        repo_path=repo,
+        action="resolve",
+        model_id="qwen3-coder:30b",
+        session_id="sweep:beta",
+        reason="Fixed beta",
+    )
+    assert beta_res["resolved_ticket_id"] == 2
+    # Second resolve finds no active shared ticket -> None
+    dup_res = store.manage_ticket(
+        repo_path=repo,
+        action="resolve",
+        model_id="qwen3-coder:30b",
+        session_id="sweep:beta",
+        reason="Duplicate resolve",
+    )
+    assert dup_res["resolved_ticket_id"] is None
+
+    # Peer's newer generation (99 > 2) ticket stayed ACTIVE
+    peer_read = store.manage_ticket(repo_path=repo, action="read", model_id="gemma4:e2b", session_id="ordinary")
+    assert peer_read["active_ticket"] is not None
+    assert "Future gen" in peer_read["active_ticket"]["spec"]
+
+    # 5b. Delimiter-safe field parser preserves literal pipes inside values
+    parsed = _parse_spec_fields(
+        "invariants: a | b | repro_cmd: pytest -q | tail -5 | root_cause: pipe | bug | work_items: pkg/mod.py:1-2"
+    )
+    assert parsed == {
+        "invariants": "a | b",
+        "repro_cmd": "pytest -q | tail -5",
+        "root_cause": "pipe | bug",
+        "work_items": "pkg/mod.py:1-2",
+    }
+
+    # 5c. HUD fingerprint invalidates on re-staged edits, new/modified untracked files, and legacy empty last_audit_fp
+    mod_py = repo / "pkg" / "mod.py"
+    mod_py.write_text("def add(a: int, b: int) -> int:\n    return a + b + 1\n", encoding="utf-8")
+    subprocess.run(["git", "add", "pkg/mod.py"], cwd=repo, check=True)
+    hud_ok1 = store.arbitrate_turn_scope(
+        repo_path=repo, model_id="gemma4:e4b", session_id="fp-r02", post_action="audit", audit_ok=True
+    )
+    assert hud_ok1["arbitrated_phase"] == "PHASE_4_SUBMIT_NOW"
+
+    # Re-edit AND re-stage pkg/mod.py (unstaged `git diff` is empty, `git status` still says M  pkg/mod.py!)
+    mod_py.write_text("def add(a: int, b: int) -> int:\n    return a + b + 2\n", encoding="utf-8")
+    subprocess.run(["git", "add", "pkg/mod.py"], cwd=repo, check=True)
+    hud_restaged = store.arbitrate_turn_scope(
+        repo_path=repo, model_id="gemma4:e4b", session_id="fp-r02", post_action="peek"
+    )
+    assert hud_restaged["arbitrated_phase"] != "PHASE_4_SUBMIT_NOW"
+    assert hud_restaged["pending_audit"] is True
+
+    # Audit passes -> then add untracked non-ignored source file -> invalidates PHASE_4_SUBMIT_NOW
+    hud_ok2 = store.arbitrate_turn_scope(
+        repo_path=repo, model_id="gemma4:e4b", session_id="fp-r02", post_action="audit", audit_ok=True
+    )
+    assert hud_ok2["arbitrated_phase"] == "PHASE_4_SUBMIT_NOW"
+    untracked = repo / "pkg" / "brand_new.py"
+    untracked.write_text("NEW_VAL = 1\n", encoding="utf-8")
+    hud_untracked = store.arbitrate_turn_scope(
+        repo_path=repo, model_id="gemma4:e4b", session_id="fp-r02", post_action="peek"
+    )
+    assert hud_untracked["arbitrated_phase"] != "PHASE_4_SUBMIT_NOW"
+    assert hud_untracked["pending_audit"] is True
+
+    # Audit passes -> mutate untracked file content -> invalidates PHASE_4_SUBMIT_NOW
+    hud_ok3 = store.arbitrate_turn_scope(
+        repo_path=repo, model_id="gemma4:e4b", session_id="fp-r02", post_action="audit", audit_ok=True
+    )
+    assert hud_ok3["arbitrated_phase"] == "PHASE_4_SUBMIT_NOW"
+    untracked.write_text("NEW_VAL = 2\n", encoding="utf-8")
+    hud_untracked2 = store.arbitrate_turn_scope(
+        repo_path=repo, model_id="gemma4:e4b", session_id="fp-r02", post_action="peek"
+    )
+    assert hud_untracked2["arbitrated_phase"] != "PHASE_4_SUBMIT_NOW"
+
+    # Legacy HUD row with last_audit_ok=1 and empty last_audit_fp must be invalidated
+    m_conn, _, _ = store._open_model_db("gemma4:e4b")
+    try:
+        m_conn.execute(
+            """
+            INSERT OR REPLACE INTO ws_session_hud(
+                ws_hash, session_id, sw_turn_seq, started_at, saved_goal,
+                explore_calls, staged_edits, pending_audit, has_undef,
+                last_audit_ok, last_action, dirty_files_json, last_audit_fp, updated_at
+            ) VALUES (?, 'legacy-hud', 2, ?, '', 1, 1, 0, 0, 1, 'audit', '[]', '', ?)
+            """,
+            (ws_hash, time.time(), time.time()),
+        )
+        m_conn.commit()
+    finally:
+        m_conn.close()
+    hud_legacy = store.arbitrate_turn_scope(
+        repo_path=repo, model_id="gemma4:e4b", session_id="legacy-hud", post_action="peek"
+    )
+    assert hud_legacy["arbitrated_phase"] != "PHASE_4_SUBMIT_NOW"
+
+
+def test_r02_reset_locked_peer_compact_pre_ckpt_busy_peek_paths_rollback_u2028_stale_peeks_and_hard_excludes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import symwal.store as store_mod
+
+    store = SymWALStore(tmp_path / "r02_ret_store")
+    repo = tmp_path / "r02_ret_repo"
+    _init_repo(repo)
+
+    # 6a. reset_session reports locked_peer_dbs and incomplete_reset=True on peer OperationalError
+    store.peek_spans(repo_path=repo, targets=["pkg/mod.py:1-2"], model_id="gemma4:e4b", session_id="sweep:lk")
+    store.peek_spans(repo_path=repo, targets=["pkg/mod.py:1-2"], model_id="qwen3-coder:30b", session_id="sweep:lk")
+    _, peer_db = store.model_db_path("qwen3-coder:30b")
+    locker = sqlite3.connect(str(peer_db), isolation_level=None)
+    try:
+        locker.execute("BEGIN EXCLUSIVE")
+        reset_res = store.reset_session(model_id="gemma4:e4b", repo_path=repo, session_id="sweep:lk")
+        assert reset_res["incomplete_reset"] is True
+        assert peer_db.name in reset_res["locked_peer_dbs"]
+    finally:
+        locker.execute("ROLLBACK")
+        locker.close()
+
+    # 6b. compact_stores catches pre-checkpoint OperationalError (e.g. locked during JIT-cache cleanup)
+    r_conn, ws_hash, repo_db = store._open_repo_db(repo)
+    try:
+        r_conn.execute(
+            "INSERT OR REPLACE INTO repo_jit_cache(cache_key, kind, payload_json, updated_at) VALUES ('old_k', 'doc', '[]', 1.0)"
+        )
+        r_conn.commit()
+    finally:
+        r_conn.close()
+    repo_locker = sqlite3.connect(str(repo_db), isolation_level=None)
+    try:
+        repo_locker.execute("BEGIN IMMEDIATE")
+        comp = store.compact_stores(dry_run=False)
+        assert comp["checkpoint_incomplete"] is True
+        assert repo_db.name in comp["busy_dbs"]
+    finally:
+        repo_locker.execute("ROLLBACK")
+        repo_locker.close()
+
+    # 6c. peek_spans normalizes /pkg/mod.py and /workspace/pkg/mod.py, splits LF-only (\u2028 safe),
+    #     and defers ws_seen_peeks + repo_seen_peeks commits until after extract_jit_ast_playbook succeeds
+    u2028_py = repo / "pkg" / "u2028_mod.py"
+    u2028_py.write_text('MSG = "head\u2028999: fake_line"\nTAIL = 2\n', encoding="utf-8")
+    pk_norm = store.peek_spans(
+        repo_path=repo,
+        targets=["/pkg/mod.py:1-2", "/workspace/pkg/u2028_mod.py:1-2", "/etc/passwd:1-2"],
+        model_id="gemma4:e4b",
+        session_id="sweep:norm",
+    )
+    assert "pkg/mod.py:1-2" in pk_norm["peeks"]
+    assert "pkg/u2028_mod.py:1-2" in pk_norm["peeks"]
+    assert not any("passwd" in k for k in pk_norm["peeks"])
+    m_conn, _, _ = store._open_model_db("gemma4:e4b")
+    try:
+        norm_seen = {
+            r[0]
+            for r in m_conn.execute(
+                "SELECT span_key FROM ws_seen_peeks WHERE session_id = 'sweep:norm'"
+            ).fetchall()
+        }
+    finally:
+        m_conn.close()
+    assert "pkg/u2028_mod.py:1-2" in norm_seen
+    assert not any("999" in s for s in norm_seen)
+
+    orig_jit = store_mod.sw_core.extract_jit_ast_playbook
+
+    def _boom_jit(_root: Path, _targets: list[str]):
+        raise RuntimeError("jit exploded")
+
+    monkeypatch.setattr(store_mod.sw_core, "extract_jit_ast_playbook", _boom_jit)
+    with pytest.raises(RuntimeError, match="jit exploded"):
+        store.peek_spans(
+            repo_path=repo,
+            targets=["pkg/mod.py:1-2"],
+            model_id="gemma4:e4b",
+            session_id="sweep:defer-rb",
+        )
+    monkeypatch.setattr(store_mod.sw_core, "extract_jit_ast_playbook", orig_jit)
+
+    m_conn, _, _ = store._open_model_db("gemma4:e4b")
+    r_conn, _, _ = store._open_repo_db(repo)
+    try:
+        ws_cnt = m_conn.execute(
+            "SELECT COUNT(*) FROM ws_seen_peeks WHERE session_id = 'sweep:defer-rb'"
+        ).fetchone()[0]
+        repo_cnt = r_conn.execute(
+            "SELECT COUNT(*) FROM repo_seen_peeks WHERE session_id = 'sweep:defer-rb'"
+        ).fetchone()[0]
+    finally:
+        m_conn.close()
+        r_conn.close()
+    assert ws_cnt == 0
+    assert repo_cnt == 0
+
+    # 6d. Stale model-local ws_seen_peeks are invalidated when files.(mtime_ns, size) changes during ensure_repo_indexed
+    b1 = store.query_bundle(repo_path=repo, query="add", model_id="gemma4:e4b", session_id="stale-inval")
+    assert any(k.startswith("pkg/mod.py:") for k in b1["auto_peek"])
+    b2 = store.query_bundle(repo_path=repo, query="add", model_id="gemma4:e4b", session_id="stale-inval")
+    assert b2.get("already_shown_in_prior_init")
+
+    mod_py = repo / "pkg" / "mod.py"
+    mod_py.write_text(
+        "def add(a: int, b: int) -> int:\n    # updated body marker\n    return a + b + 42\n",
+        encoding="utf-8",
+    )
+    os.utime(mod_py, (time.time() + 5, time.time() + 5))
+    b3 = store.query_bundle(repo_path=repo, query="add", model_id="gemma4:e4b", session_id="stale-inval")
+    assert any(k.startswith("pkg/mod.py:") for k in b3["auto_peek"])
+    assert any("updated body marker" in v for v in b3["auto_peek"].values())
+
+    # 6e. Hard --exclude filters fallback literal grep, sweep backfill, and _prioritize_sweep_production_bundle;
+    #     sweep backfill uses complete-line delivered bounds (and skips seen on partial single-line truncation)
+    (repo / "legacy").mkdir(exist_ok=True)
+    (repo / "legacy" / "old_mod.py").write_text(
+        "def legacy_fn() -> str:\n    return 'uniq_exclude_tok_777'\n",
+        encoding="utf-8",
+    )
+    (repo / "pkg" / "active_mod.py").write_text(
+        "def active_fn() -> str:\n    return 'uniq_exclude_tok_777'\n",
+        encoding="utf-8",
+    )
+    b_ex = store.query_bundle(
+        repo_path=repo,
+        query="uniq_exclude_tok_777 --exclude=legacy",
+        model_id="qwen3-coder:30b",
+        session_id="sweep:hard-ex",
+    )
+    for key in ("source_matches", "ppr_bridge_symbols", "literal_grep_matches"):
+        assert not any("legacy/" in str(item) for item in (b_ex.get(key) or []))
+    assert not any(k.startswith("legacy/") for k in (b_ex.get("auto_peek") or {}))
+
+    # Sweep backfill partial single-line truncation does NOT consume ws_seen_peeks / repo_seen_peeks
+    multi_line = repo / "pkg" / "backfill_trunc.py"
+    multi_line.write_text(
+        "def backfill_target_fn() -> int:\n" + "".join(f"    v_{i} = {i} * 12345\n" for i in range(1, 20)) + "    return v_1\n",
+        encoding="utf-8",
+    )
+    orig_qcb = store_mod.sw_core.query_compound_bundle
+    monkeypatch.setattr(
+        store_mod.sw_core,
+        "query_compound_bundle",
+        lambda *_a, **_kw: {
+            "source_matches": ["pkg/backfill_trunc.py:1-21 | backfill_target_fn -> def backfill_target_fn()"],
+            "ppr_bridge_symbols": [],
+            "inbound_callers": [],
+            "test_matches": [],
+            "literal_grep_matches": [],
+            "auto_peek": {},
+        },
+    )
+    # 12 chars cuts line 1 mid-line -> must NOT mark seen!
+    store.query_bundle(
+        repo_path=repo,
+        query="backfill_target_fn",
+        model_id="qwen3-coder:30b",
+        session_id="sweep:bf-tiny",
+        max_peek_chars=12,
+    )
+    # 90 chars delivers first ~3 lines completely and cuts next line mid-line -> records ONLY delivered complete lines!
+    b_bf_part = store.query_bundle(
+        repo_path=repo,
+        query="backfill_target_fn",
+        model_id="qwen3-coder:30b",
+        session_id="sweep:bf-part",
+        max_peek_chars=90,
+    )
+    monkeypatch.setattr(store_mod.sw_core, "query_compound_bundle", orig_qcb)
+
+    m_conn, _, _ = store._open_model_db("qwen3-coder:30b")
+    r_conn, _, _ = store._open_repo_db(repo)
+    try:
+        tiny_ws = m_conn.execute(
+            "SELECT span_key FROM ws_seen_peeks WHERE session_id = 'sweep:bf-tiny'"
+        ).fetchall()
+        tiny_repo = r_conn.execute(
+            "SELECT span_key FROM repo_seen_peeks WHERE session_id = 'sweep:bf-tiny'"
+        ).fetchall()
+        part_ws = [
+            r[0]
+            for r in m_conn.execute(
+                "SELECT span_key FROM ws_seen_peeks WHERE session_id = 'sweep:bf-part'"
+            ).fetchall()
+        ]
+    finally:
+        m_conn.close()
+        r_conn.close()
+
+    assert tiny_ws == []
+    assert tiny_repo == []
+    assert part_ws and all(k.startswith("pkg/backfill_trunc.py:1-") and not k.endswith("-21") for k in part_ws)
+    assert any(k in b_bf_part["auto_peek"] for k in part_ws)
