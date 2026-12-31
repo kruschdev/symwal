@@ -11,10 +11,9 @@ from pathlib import Path
 from symwal.config import _baseline_ref, _run_git, _run_git_bytes
 from symwal.db import _VALID_MEMORY_CATEGORIES, _ensure_memories_table, _has_fts5
 from symwal.text import (
-    _SURR_PREFIX,
     _compute_span_sha256,
     _parse_anchor_spec,
-    decode_sqlite_safe_text,
+    is_canonical_sqlite_safe_path,
     split_identifier_tokens,
     sqlite_safe_text,
 )
@@ -333,38 +332,7 @@ def hl_shift_span_memories(
 ) -> int:
     """Auto-supersede anchored `span` memories in `rel_path` when `replace_span` shifts line numbers (`ARCH-SW-231b`)."""
     _ensure_memories_table(conn)
-    if rel_path.startswith(_SURR_PREFIX):
-        decoded = decode_sqlite_safe_text(rel_path)
-        try:
-            root_resolved = Path(repo_root).resolve()
-            dec_exists = (
-                decoded != rel_path
-                and "\x00" not in decoded
-                and not Path(decoded).is_absolute()
-                and (root_resolved / decoded).resolve().is_relative_to(root_resolved)
-                and (root_resolved / decoded).resolve().exists()
-            )
-            lit_exists = (
-                "\x00" not in rel_path
-                and not Path(rel_path).is_absolute()
-                and (root_resolved / rel_path).resolve().is_relative_to(root_resolved)
-                and (root_resolved / rel_path).resolve().exists()
-            )
-        except (OSError, ValueError):
-            dec_exists = False
-            lit_exists = False
-        if dec_exists:
-            db_rel = rel_path
-        elif lit_exists:
-            db_rel = sqlite_safe_text(rel_path)
-        else:
-            try:
-                rel_path.encode("utf-8")
-                db_rel = rel_path
-            except UnicodeEncodeError:
-                db_rel = sqlite_safe_text(rel_path)
-    else:
-        db_rel = sqlite_safe_text(rel_path)
+    db_rel = rel_path if is_canonical_sqlite_safe_path(rel_path) else sqlite_safe_text(rel_path)
     was_in_tx = conn.in_transaction
     started_tx = False
     try:
@@ -581,6 +549,7 @@ def hl_context_nudge(
         else:
             git_failed = True
     added_by_file, touched_in_diff = _parse_diff_added_by_file(diff_text)
+    caller_supplied_modified = modified_files is not None
     if modified_files is None:
         if explicit_diff:
             modified_files = sorted(touched_in_diff)
@@ -610,11 +579,13 @@ def hl_context_nudge(
         if diff_text.strip()
         else ""
     )
-    modified_set = set(modified_files) | {sqlite_safe_text(f) for f in modified_files}
-    touched_set = set(touched_in_diff) | {sqlite_safe_text(f) for f in touched_in_diff}
+    modified_set = (
+        {f if is_canonical_sqlite_safe_path(f) else sqlite_safe_text(f) for f in modified_files}
+        if caller_supplied_modified
+        else {sqlite_safe_text(f) for f in modified_files}
+    )
+    touched_set = {sqlite_safe_text(f) for f in touched_in_diff}
     added_lookup: dict[str, str] = {sqlite_safe_text(k): v for k, v in added_by_file.items()}
-    for k, v in added_by_file.items():
-        added_lookup.setdefault(k, v)
     findings: list[str] = []
 
     def _push_finding(msg: str) -> None:
@@ -638,7 +609,8 @@ def hl_context_nudge(
             )
         if "MUST_TOUCH:" in txt_s and modified_files:
             for req_p in re.findall(r"MUST_TOUCH:([A-Za-z0-9_./-]+)", txt_s):
-                if req_p not in modified_set and sqlite_safe_text(req_p) not in modified_set:
+                req_key = req_p if is_canonical_sqlite_safe_path(req_p) else sqlite_safe_text(req_p)
+                if req_key not in modified_set:
                     _push_finding(
                         f"ContextNudgeWarning: Active invariant requires touching '{req_p}', which is absent from modified files {modified_files[:4]}."
                     )

@@ -9,7 +9,13 @@ import time
 from pathlib import Path
 
 from symwal.config import _baseline_ref, _run_git
-from symwal.text import _hash_file_span, _resolve_repo_path, _split_physical_lines, sqlite_safe_text
+from symwal.text import (
+    _hash_file_span,
+    _resolve_repo_path,
+    _split_physical_lines,
+    is_canonical_sqlite_safe_path,
+    sqlite_safe_text,
+)
 
 
 def write_ticket_superseding(
@@ -187,13 +193,24 @@ def certify_span(conn: sqlite3.Connection, repo_root: Path, target_spec: str, no
         else:
             rel_raw, sep, span = raw, "", ""
 
-    rel_raw = rel_raw.strip()
+    if not is_canonical_sqlite_safe_path(rel_raw):
+        rel_raw = rel_raw.strip()
     if not rel_raw:
         return {"ok": False, "error": "Target path must be non-empty"}
-    resolved = _resolve_repo_path(root_resolved, rel_raw)
-    if resolved is None:
+    if "\x00" in rel_raw:
         return {"ok": False, "error": f"Path outside workspace: {rel_raw}"}
-    _, p = resolved
+    if Path(rel_raw).is_absolute():
+        try:
+            p = Path(rel_raw).resolve()
+        except (OSError, ValueError):
+            return {"ok": False, "error": f"Path outside workspace: {rel_raw}"}
+        if not p.is_relative_to(root_resolved) or p == root_resolved:
+            return {"ok": False, "error": f"Path outside workspace: {rel_raw}"}
+    else:
+        resolved = _resolve_repo_path(root_resolved, rel_raw)
+        if resolved is None:
+            return {"ok": False, "error": f"Path outside workspace: {rel_raw}"}
+        _, p = resolved
     if not p.is_file():
         return {"ok": False, "error": f"File not found: {rel_raw}"}
     try:

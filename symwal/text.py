@@ -215,8 +215,8 @@ def _unescape_llm_code_candidates(text: str) -> list[str]:
 
 def _resolve_repo_path(root_resolved: Path, rel_path: str) -> tuple[str, Path] | None:
     """Resolve a repo-relative (possibly canonical `_SURR_PREFIX`-encoded) path safely inside `root_resolved`."""
-    rel_clean = str(rel_path or "").strip()
-    if not rel_clean or "\x00" in rel_clean or Path(rel_clean).is_absolute():
+    rel_clean = str(rel_path or "")
+    if not rel_clean or not rel_clean.strip() or "\x00" in rel_clean or Path(rel_clean).is_absolute():
         return None
     try:
         if is_canonical_sqlite_safe_path(rel_clean):
@@ -263,7 +263,8 @@ def _parse_anchor_spec(repo_root: Path, anchor_spec: str) -> tuple[str, int, int
         return ("", 0, 0, "")
     m = re.match(r"^(.*?)[:#]L?(\d+)(?:-L?(\d+))?$", raw)
     if m:
-        rel_p = m.group(1).strip().lstrip("/")
+        cand_g1 = m.group(1)
+        rel_p = cand_g1 if is_canonical_sqlite_safe_path(cand_g1) else cand_g1.strip().lstrip("/")
         s_ln = int(m.group(2))
         e_ln = int(m.group(3)) if m.group(3) else s_ln
     else:
@@ -323,9 +324,12 @@ def _is_secondary_sweep_entry(entry: str) -> bool:
 
 def _strip_span_key(entry: str) -> str:
     head = str(entry or "").partition(" | ")[0].strip()
-    m = re.match(r"^(.+?:\d+(?:-\d+)?)(?=\s|$)", head)
+    m = re.match(r"^(.+:\d+(?:-\d+)?)(?:\s+\([^)]*\))*$", head)
     if m:
         return m.group(1).strip()
+    m_any = re.match(r"^(.+:\d+(?:-\d+)?)(?=\s|$)", head)
+    if m_any:
+        return m_any.group(1).strip()
     return head
 
 
