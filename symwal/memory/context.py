@@ -10,7 +10,14 @@ from pathlib import Path
 
 from symwal.config import _baseline_ref, _run_git, _run_git_bytes
 from symwal.db import _VALID_MEMORY_CATEGORIES, _ensure_memories_table, _has_fts5
-from symwal.text import _compute_span_sha256, _parse_anchor_spec, split_identifier_tokens
+from symwal.text import (
+    _SURR_PREFIX,
+    _compute_span_sha256,
+    _parse_anchor_spec,
+    decode_sqlite_safe_text,
+    split_identifier_tokens,
+    sqlite_safe_text,
+)
 
 
 def _delete_memory_fts(conn: sqlite3.Connection, mem_id: int) -> None:
@@ -326,6 +333,38 @@ def hl_shift_span_memories(
 ) -> int:
     """Auto-supersede anchored `span` memories in `rel_path` when `replace_span` shifts line numbers (`ARCH-SW-231b`)."""
     _ensure_memories_table(conn)
+    if rel_path.startswith(_SURR_PREFIX):
+        decoded = decode_sqlite_safe_text(rel_path)
+        try:
+            root_resolved = Path(repo_root).resolve()
+            dec_exists = (
+                decoded != rel_path
+                and "\x00" not in decoded
+                and not Path(decoded).is_absolute()
+                and (root_resolved / decoded).resolve().is_relative_to(root_resolved)
+                and (root_resolved / decoded).resolve().exists()
+            )
+            lit_exists = (
+                "\x00" not in rel_path
+                and not Path(rel_path).is_absolute()
+                and (root_resolved / rel_path).resolve().is_relative_to(root_resolved)
+                and (root_resolved / rel_path).resolve().exists()
+            )
+        except (OSError, ValueError):
+            dec_exists = False
+            lit_exists = False
+        if dec_exists:
+            db_rel = rel_path
+        elif lit_exists:
+            db_rel = sqlite_safe_text(rel_path)
+        else:
+            try:
+                rel_path.encode("utf-8")
+                db_rel = rel_path
+            except UnicodeEncodeError:
+                db_rel = sqlite_safe_text(rel_path)
+    else:
+        db_rel = sqlite_safe_text(rel_path)
     was_in_tx = conn.in_transaction
     started_tx = False
     try:
@@ -334,15 +373,15 @@ def hl_shift_span_memories(
             started_tx = True
         rows = conn.execute(
             "SELECT id, category, content, start_line, end_line FROM memories WHERE status='ACTIVE' AND anchor_path=? AND start_line > 0",
-            (rel_path,),
+            (db_rel,),
         ).fetchall()
         shifted = 0
         for mid, cat, c_txt, sl, el in rows:
             mid_i, cat_s, sl_i, el_i = int(mid), str(cat), int(sl), int(el)
             if sl_i > edit_end and line_delta != 0:
                 ns, ne = max(1, sl_i + line_delta), max(1, el_i + line_delta)
-                new_spec = f"{rel_path}:{ns}-{ne}"
-                upd_txt = _replace_exact_anchor_ref(str(c_txt), rel_path, sl_i, el_i, new_spec)
+                new_spec = f"{db_rel}:{ns}-{ne}"
+                upd_txt = _replace_exact_anchor_ref(str(c_txt), db_rel, sl_i, el_i, new_spec)
                 rev = hl_context_revise(
                     conn,
                     repo_root,
@@ -357,15 +396,15 @@ def hl_shift_span_memories(
             elif not (el_i < edit_start or sl_i > edit_end):
                 ns = sl_i if sl_i < edit_start else edit_start
                 ne = max(ns, (el_i + line_delta) if el_i > edit_end else max(edit_start, edit_end + line_delta))
-                new_spec = f"{rel_path}:{ns}-{ne}"
-                upd_txt = _replace_exact_anchor_ref(str(c_txt), rel_path, sl_i, el_i, new_spec)
-                sh_now = _compute_span_sha256(repo_root, rel_path, ns, ne)
+                new_spec = f"{db_rel}:{ns}-{ne}"
+                upd_txt = _replace_exact_anchor_ref(str(c_txt), db_rel, sl_i, el_i, new_spec)
+                sh_now = _compute_span_sha256(repo_root, db_rel, ns, ne)
                 cur = conn.execute(
                     "UPDATE memories SET content=?, start_line=?, end_line=?, span_hash=?, created_at=? WHERE id=? AND status='ACTIVE'",
                     (upd_txt, ns, ne, sh_now, time.time(), mid_i),
                 )
                 if cur.rowcount == 1:
-                    _upsert_memory_fts(conn, mid_i, cat_s, upd_txt, rel_path)
+                    _upsert_memory_fts(conn, mid_i, cat_s, upd_txt, db_rel)
         if started_tx:
             conn.commit()
         return shifted

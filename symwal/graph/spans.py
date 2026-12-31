@@ -28,10 +28,12 @@ from symwal.graph.indexer import (
     _format_args_sig,
 )
 from symwal.text import (
+    _SURR_PREFIX,
     _is_secondary_sweep_entry,
     _is_test_filepath,
     _split_physical_lines,
     decode_sqlite_safe_text,
+    sqlite_safe_text,
 )
 
 _cached_ast = _CachedAstProxy()
@@ -193,12 +195,20 @@ def _find_large_docstring_ranges(raw_text: str, min_doc_lines: int = 12) -> list
 
 def _resolve_repo_rel(root_resolved: Path, rel_path: str) -> tuple[str, Path] | None:
     rel_clean = rel_path.strip()
+    if not rel_clean or "\x00" in rel_clean or Path(rel_clean).is_absolute():
+        return None
     try:
-        cand = root_resolved / rel_clean
-        if rel_clean.startswith("surr:") and not cand.exists():
-            rel_clean = decode_sqlite_safe_text(rel_clean)
-            cand = root_resolved / rel_clean
-        target = cand.resolve()
+        if rel_clean.startswith(_SURR_PREFIX):
+            decoded = decode_sqlite_safe_text(rel_clean)
+            if decoded != rel_clean:
+                if not decoded or "\x00" in decoded or Path(decoded).is_absolute():
+                    return None
+                dec_target = (root_resolved / decoded).resolve()
+                if not dec_target.is_relative_to(root_resolved):
+                    return None
+                if dec_target.exists():
+                    return decoded, dec_target
+        target = (root_resolved / rel_clean).resolve()
         if not target.is_relative_to(root_resolved):
             return None
         return rel_clean, target
@@ -485,13 +495,14 @@ def fast_literal_grep(
             t_low = text.lower()
             if not any(lp in t_low for lp in low_pats):
                 continue
+            safe_rel = sqlite_safe_text(rel)
             for lno, raw_ln in enumerate(_split_physical_lines(text), 1):
                 ln_low = raw_ln.lower()
                 if any(lp in ln_low for lp in low_pats):
                     snippet = raw_ln.strip()
                     if len(snippet) > 150:
                         snippet = snippet[:147] + "..."
-                    tier_bucket.append(f"{rel}:{lno}: {snippet}")
+                    tier_bucket.append(f"{safe_rel}:{lno}: {snippet}")
                     if len(tier_bucket) >= limit:
                         break
 
@@ -622,13 +633,14 @@ def _polyglot_literal_grep(
         if not any(lp in t_low for lp in low_pats):
             continue
         is_test_file = int(_is_test_filepath(rel))
+        safe_rel = sqlite_safe_text(rel)
         for lno, raw_ln in enumerate(_split_physical_lines(text), 1):
             if any(lp in raw_ln.lower() for lp in low_pats):
                 snippet = raw_ln.strip()
                 if len(snippet) > 150:
                     snippet = snippet[:147] + "..."
                 if is_test_file == 0 or len(buckets[1]) < limit:
-                    buckets[is_test_file].append(f"{rel}:{lno}: {snippet}")
+                    buckets[is_test_file].append(f"{safe_rel}:{lno}: {snippet}")
                 if len(buckets[0]) >= limit:
                     return buckets[0][:limit]
     return (buckets[0] + buckets[1])[:limit]

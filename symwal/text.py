@@ -26,6 +26,7 @@ SCRATCH_NAME_RE = re.compile(
 IDENT_SPLIT_RE = re.compile(r"[A-Z]?[a-z0-9]+|[A-Z]+(?=[A-Z][a-z]|\b)")
 
 _SWEEP_SECONDARY_PREFIXES = ("benchmark/", "benchmarks/", "examples/", "fixtures/", "docs/")
+_SURR_PREFIX = "__symwal_surr__/"
 _GUTTER_STMT_RE = re.compile(
     r"^(?:def |async def |class |return\b|raise\b|if |elif |else:|for |async for |while |with |async with |try:|except\b|finally:|match |case |import |from |@|pass\b|break\b|continue\b|assert\b|del\b|yield\b|global\b|nonlocal\b)"
 )
@@ -212,13 +213,40 @@ def _unescape_llm_code_candidates(text: str) -> list[str]:
     return out
 
 
+def _resolve_repo_path(root_resolved: Path, rel_path: str) -> tuple[str, Path] | None:
+    """Resolve a repo-relative (possibly `_SURR_PREFIX`-encoded) path safely inside `root_resolved`."""
+    rel_clean = rel_path.strip()
+    if not rel_clean or "\x00" in rel_clean or Path(rel_clean).is_absolute():
+        return None
+    try:
+        if rel_clean.startswith(_SURR_PREFIX):
+            decoded = decode_sqlite_safe_text(rel_clean)
+            if decoded != rel_clean:
+                if not decoded or "\x00" in decoded or Path(decoded).is_absolute():
+                    return None
+                dec_target = (root_resolved / decoded).resolve()
+                if not dec_target.is_relative_to(root_resolved):
+                    return None
+                if dec_target.exists():
+                    return decoded, dec_target
+        target = (root_resolved / rel_clean).resolve()
+        if not target.is_relative_to(root_resolved):
+            return None
+        return rel_clean, target
+    except (OSError, ValueError):
+        return None
+
+
 def _compute_span_sha256(repo_root: Path, rel_path: str, start_line: int, end_line: int) -> str:
     if not rel_path or start_line <= 0:
         return ""
     try:
         root_resolved = Path(repo_root).resolve()
-        p = (root_resolved / rel_path).resolve()
-        if not p.is_relative_to(root_resolved) or not p.is_file():
+        resolved = _resolve_repo_path(root_resolved, rel_path)
+        if resolved is None:
+            return ""
+        _, p = resolved
+        if not p.is_file():
             return ""
         lines = _split_physical_lines(p.read_text(encoding="utf-8", errors="replace"))
         if start_line > len(lines):
@@ -239,28 +267,50 @@ def _parse_anchor_spec(repo_root: Path, anchor_spec: str) -> tuple[str, int, int
     if not m:
         return ("", 0, 0, "")
     rel_p = m.group(1).strip().lstrip("/")
-    if not rel_p:
+    if not rel_p or "\x00" in rel_p:
         return ("", 0, 0, "")
     try:
         root_resolved = Path(repo_root).resolve()
-        cand = root_resolved / rel_p
-        if rel_p.startswith("workspace/") and not cand.exists():
-            rel_p = rel_p[len("workspace/") :]
+        if rel_p.startswith(_SURR_PREFIX):
+            dec_p = decode_sqlite_safe_text(rel_p)
+            if dec_p != rel_p:
+                if not dec_p or "\x00" in dec_p or Path(dec_p).is_absolute():
+                    return ("", 0, 0, "")
+                dec_resolved = (root_resolved / dec_p).resolve()
+                if not dec_resolved.is_relative_to(root_resolved):
+                    return ("", 0, 0, "")
+                if dec_resolved.exists() or not (root_resolved / rel_p).exists():
+                    rel_p = dec_resolved.relative_to(root_resolved).as_posix()
+                else:
+                    lit_resolved = (root_resolved / rel_p).resolve()
+                    if not lit_resolved.is_relative_to(root_resolved):
+                        return ("", 0, 0, "")
+                    rel_p = lit_resolved.relative_to(root_resolved).as_posix()
+            else:
+                resolved = (root_resolved / rel_p).resolve()
+                if not resolved.is_relative_to(root_resolved):
+                    return ("", 0, 0, "")
+                rel_p = resolved.relative_to(root_resolved).as_posix()
+        else:
             cand = root_resolved / rel_p
-        resolved = cand.resolve()
-        if not resolved.is_relative_to(root_resolved):
-            return ("", 0, 0, "")
-        rel_p = resolved.relative_to(root_resolved).as_posix()
+            if rel_p.startswith("workspace/") and not cand.exists():
+                rel_p = rel_p[len("workspace/") :]
+                cand = root_resolved / rel_p
+            resolved = cand.resolve()
+            if not resolved.is_relative_to(root_resolved):
+                return ("", 0, 0, "")
+            rel_p = resolved.relative_to(root_resolved).as_posix()
     except (OSError, ValueError):
         return ("", 0, 0, "")
     if not rel_p or rel_p == ".":
         return ("", 0, 0, "")
+    db_rel_p = sqlite_safe_text(rel_p)
     s_ln = int(m.group(2)) if m.group(2) else 0
     e_ln = int(m.group(3)) if m.group(3) else s_ln
     if s_ln > 0 and e_ln < s_ln:
         e_ln = s_ln
-    sh = _compute_span_sha256(root_resolved, rel_p, s_ln, e_ln) if s_ln > 0 else ""
-    return (rel_p, s_ln, e_ln, sh)
+    sh = _compute_span_sha256(root_resolved, db_rel_p, s_ln, e_ln) if s_ln > 0 else ""
+    return (db_rel_p, s_ln, e_ln, sh)
 
 
 def _hash_file_span(repo_root: Path, rel: str, s_ln: int, e_ln: int) -> str:
@@ -268,8 +318,11 @@ def _hash_file_span(repo_root: Path, rel: str, s_ln: int, e_ln: int) -> str:
         return ""
     try:
         root_resolved = Path(repo_root).resolve()
-        p = (root_resolved / rel).resolve()
-        if not p.is_relative_to(root_resolved) or not p.is_file():
+        resolved = _resolve_repo_path(root_resolved, rel)
+        if resolved is None:
+            return ""
+        _, p = resolved
+        if not p.is_file():
             return ""
         lines = _split_physical_lines(p.read_text(encoding="utf-8", errors="replace"))
         s_idx = max(0, s_ln - 1)
@@ -309,27 +362,36 @@ def _is_test_filepath(rel: str) -> bool:
     )
 
 
+def span_key_filepath(span_key: str) -> str:
+    """Extract the filepath prefix from `<filepath>[:<start>[-<end>]]`, preserving colons inside filenames."""
+    s = str(span_key or "").strip()
+    m = re.match(r"^(.*):\d+(?:-\d+)?$", s)
+    return m.group(1) if m else s
+
+
 def sqlite_safe_text(s: str) -> str:
-    """Return `s` unchanged if valid UTF-8; otherwise encode raw OS bytes deterministically into reversible ASCII-safe text."""
-    try:
-        s.encode("utf-8")
-        return s
-    except UnicodeEncodeError:
-        raw = os.fsencode(s)
-        parts: list[str] = []
-        for b in raw:
-            if 0x20 <= b <= 0x7E and b != 0x25:
-                parts.append(chr(b))
-            else:
-                parts.append(f"%{b:02X}")
-        return "surr:" + "".join(parts)
+    """Return `s` unchanged if valid UTF-8 and not prefixed with `_SURR_PREFIX`; otherwise injectively encode raw OS bytes into colon-free reversible ASCII-safe text."""
+    if not s.startswith(_SURR_PREFIX):
+        try:
+            s.encode("utf-8")
+            return s
+        except UnicodeEncodeError:
+            pass
+    raw = os.fsencode(s)
+    parts: list[str] = []
+    for b in raw:
+        if 0x20 <= b <= 0x7E and b not in (0x25, 0x3A):
+            parts.append(chr(b))
+        else:
+            parts.append(f"%{b:02X}")
+    return _SURR_PREFIX + "".join(parts)
 
 
 def decode_sqlite_safe_text(s: str) -> str:
     """Reverse `sqlite_safe_text` encoding back to OS path text; fall back to `s` if malformed."""
-    if not s.startswith("surr:"):
+    if not s.startswith(_SURR_PREFIX):
         return s
-    body = s[5:]
+    body = s[len(_SURR_PREFIX) :]
     buf = bytearray()
     i = 0
     n = len(body)

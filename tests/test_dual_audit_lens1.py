@@ -26,11 +26,12 @@ from symwal.graph import bundle as bundle_mod
 from symwal.graph.indexer import (
     _ensure_symwal_repo_indexed,
     _find_js_body_end_line,
+    _invalidate_stale_seen_peeks,
     _parse_js_ts_index_rows,
     ensure_indexed,
 )
 from symwal.graph.ppr import compute_ppr_bridges
-from symwal.graph.spans import fast_literal_grep, read_span
+from symwal.graph.spans import _polyglot_literal_grep, fast_literal_grep, read_span
 from symwal.memory.context import (
     _parse_diff_added_by_file,
     _replace_exact_anchor_ref,
@@ -52,6 +53,7 @@ from symwal.text import (
     _strip_gutter_line_numbers,
     _strip_span_key,
     decode_sqlite_safe_text,
+    span_key_filepath,
     sqlite_safe_text,
 )
 
@@ -981,7 +983,7 @@ def test_r02_04_fts5_incremental_backfill_and_format_version_upgrade(
     conn, _ = open_db(repo)
     with contextlib.closing(conn):
         ensure_indexed(conn, repo, force=True)
-        assert conn.execute("SELECT value FROM main.meta WHERE key='index_format_v'").fetchone() == ("2",)
+        assert conn.execute("SELECT value FROM main.meta WHERE key='index_format_v'").fetchone() == ("3",)
 
         # 1. Wipe symbols_fts (or leave it partial), add 1 new file, run incremental ensure_indexed:
         # adding the 1 new file must NOT suppress backfilling alpha_old & beta_old!
@@ -1020,19 +1022,19 @@ def test_r02_04_fts5_incremental_backfill_and_format_version_upgrade(
         conn.commit()
         # Without force=True, ensure_indexed detects missing index_format_v and performs clean one-time rebuild
         ensure_indexed(conn, repo, force=False)
-        assert conn.execute("SELECT value FROM main.meta WHERE key='index_format_v'").fetchone() == ("2",)
+        assert conn.execute("SELECT value FROM main.meta WHERE key='index_format_v'").fetchone() == ("3",)
         assert (
             conn.execute("SELECT 1 FROM symbols WHERE qualname='upgraded_match_fn'").fetchone()
             is not None
         )
 
-        # Same upgrade trigger for _ensure_symwal_repo_indexed when index_format_v == '1'
-        conn.execute("INSERT OR REPLACE INTO main.meta(key, value) VALUES ('index_format_v', '1')")
+        # Same upgrade trigger for _ensure_symwal_repo_indexed when index_format_v == '2'
+        conn.execute("INSERT OR REPLACE INTO main.meta(key, value) VALUES ('index_format_v', '2')")
         conn.execute("DELETE FROM symbols WHERE qualname='upgraded_match_fn'")
         conn.commit()
         _, _, parsed_n = _ensure_symwal_repo_indexed(conn, repo, force=False)
         assert parsed_n >= 1
-        assert conn.execute("SELECT value FROM main.meta WHERE key='index_format_v'").fetchone() == ("2",)
+        assert conn.execute("SELECT value FROM main.meta WHERE key='index_format_v'").fetchone() == ("3",)
         assert (
             conn.execute("SELECT 1 FROM symbols WHERE qualname='upgraded_match_fn'").fetchone()
             is not None
@@ -1488,17 +1490,17 @@ def test_r03_l1a_non_utf8_posix_filenames_indexing_and_read_span(
     enc_fe = sqlite_safe_text(raw_fe)
     enc_pct = sqlite_safe_text(raw_pct)
     assert enc_ff != enc_fe
-    assert enc_ff == "surr:pkg/mod_%FF.py"
-    assert enc_fe == "surr:pkg/mod_%FE.py"
-    assert enc_pct == "surr:pkg/mod_100%25_%FF.py"
+    assert enc_ff == "__symwal_surr__/pkg/mod_%FF.py"
+    assert enc_fe == "__symwal_surr__/pkg/mod_%FE.py"
+    assert enc_pct == "__symwal_surr__/pkg/mod_100%25_%FF.py"
     assert decode_sqlite_safe_text(enc_ff) == raw_ff
     assert decode_sqlite_safe_text(enc_fe) == raw_fe
     assert decode_sqlite_safe_text(enc_pct) == raw_pct
     assert sqlite_safe_text("pkg/plain_utf8_café.py") == "pkg/plain_utf8_café.py"
     assert decode_sqlite_safe_text("pkg/plain_utf8_café.py") == "pkg/plain_utf8_café.py"
-    # Malformed surr: strings fall back unchanged
-    assert decode_sqlite_safe_text("surr:pkg/bad%ZZ.py") == "surr:pkg/bad%ZZ.py"
-    assert decode_sqlite_safe_text("surr:pkg/trunc%F") == "surr:pkg/trunc%F"
+    # Malformed __symwal_surr__/ strings fall back unchanged
+    assert decode_sqlite_safe_text("__symwal_surr__/pkg/bad%ZZ.py") == "__symwal_surr__/pkg/bad%ZZ.py"
+    assert decode_sqlite_safe_text("__symwal_surr__/pkg/trunc%F") == "__symwal_surr__/pkg/trunc%F"
 
     # 2. Create real non-UTF-8 POSIX filename on disk
     ws = tmp_path / "ws_r03_l1a"
@@ -1512,7 +1514,7 @@ def test_r03_l1a_non_utf8_posix_filenames_indexing_and_read_span(
         pytest.skip(f"OS does not support non-UTF-8 POSIX filenames: {exc}")
 
     db_rel = sqlite_safe_text("pkg/" + bad_name)
-    assert db_rel == "surr:pkg/mod_%FF.py"
+    assert db_rel == "__symwal_surr__/pkg/mod_%FF.py"
 
     # 3. ensure_indexed on open_db connection handles non-UTF-8 filename without UnicodeEncodeError
     iso_tmp_1 = tmp_path / "tmp_r03_l1a_1"
@@ -1558,10 +1560,10 @@ def test_r03_l1a_non_utf8_posix_filenames_indexing_and_read_span(
     ast_cache._install_sw_core_ast_caches(fake_span_mod)
     ast_cache._READ_SPAN_CACHE.clear()
     assert fake_span_mod.read_span(ws, db_rel, 1, 2) == "1: def surr_helper():\n2:     return 42"
-    # Containment guard still blocks traversal through surr: decoding
-    assert read_span(ws, "surr:../../etc/passwd", 1, 2) == ""
-    assert read_span(ws, "surr:/etc/passwd", 1, 2) == ""
-    assert read_span(ws, "surr:pkg/null%00.py", 1, 2) == ""
+    # Containment guard still blocks traversal through __symwal_surr__/ decoding
+    assert read_span(ws, "__symwal_surr__/../../etc/passwd", 1, 2) == ""
+    assert read_span(ws, "__symwal_surr__//etc/passwd", 1, 2) == ""
+    assert read_span(ws, "__symwal_surr__/pkg/null%00.py", 1, 2) == ""
 
 
 def test_r03_l1b_jit_playbook_cache_skips_wildcard_imports(tmp_path: Path) -> None:
@@ -1624,3 +1626,252 @@ def test_r03_l1b_jit_playbook_cache_skips_wildcard_imports(tmp_path: Path) -> No
 
     pb_root_after = fake_mod.extract_jit_ast_playbook(ws, ["use_root_wild.py"])
     assert "DROP_ME" in str(pb_root_after)
+
+
+# ---------------------------------------------------------------------------
+# R04 P1 Regression Tests (Lens 1: L1-1 through L1-4)
+# ---------------------------------------------------------------------------
+
+
+def test_r04_l1_1_injective_surr_prefix_zero_collision_and_span_key_filepath(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 1. Injectivity & colon-free encoding
+    assert sqlite_safe_text("pkg/app.py") == "pkg/app.py"
+    raw_surr = os.fsdecode(b"mod_\xff.py")
+    enc_surr = sqlite_safe_text(raw_surr)
+    assert enc_surr == "__symwal_surr__/mod_%FF.py"
+    assert ":" not in enc_surr
+
+    lit_prefixed = "__symwal_surr__/mod_%FF.py"
+    enc_lit = sqlite_safe_text(lit_prefixed)
+    assert enc_lit == "__symwal_surr__/__symwal_surr__/mod_%25FF.py"
+    assert enc_lit != enc_surr
+    assert ":" not in enc_lit
+    assert decode_sqlite_safe_text(enc_surr) == raw_surr
+    assert decode_sqlite_safe_text(enc_lit) == lit_prefixed
+
+    raw_colon_surr = os.fsdecode(b"pkg/a:b_\xff.py")
+    enc_colon_surr = sqlite_safe_text(raw_colon_surr)
+    assert enc_colon_surr == "__symwal_surr__/pkg/a%3Ab_%FF.py"
+    assert ":" not in enc_colon_surr
+    assert decode_sqlite_safe_text(enc_colon_surr) == raw_colon_surr
+
+    # 2. span_key_filepath preserves colons in filenames & handles __symwal_surr__/
+    assert span_key_filepath("pkg/a:b.py:1-5") == "pkg/a:b.py"
+    assert span_key_filepath("pkg/a:b.py") == "pkg/a:b.py"
+    assert span_key_filepath("__symwal_surr__/pkg/mod_%FF.py:1-5") == "__symwal_surr__/pkg/mod_%FF.py"
+    assert span_key_filepath("__symwal_surr__/pkg/mod_%FF.py") == "__symwal_surr__/pkg/mod_%FF.py"
+
+    # 3. _invalidate_stale_seen_peeks evicts both colon-containing and __symwal_surr__/ paths
+    iso_tmp_peek = tmp_path / "tmp_r04_peek"
+    iso_tmp_peek.mkdir()
+    monkeypatch.setattr("symwal.db.tempfile.gettempdir", lambda: str(iso_tmp_peek))
+    peek_ws = tmp_path / "ws_r04_peek"
+    peek_ws.mkdir()
+    p_conn, _ = open_db(peek_ws)
+    with contextlib.closing(p_conn):
+        p_conn.execute(
+            "INSERT OR REPLACE INTO meta(key, value) VALUES ('seen_auto_peeks', ?)",
+            (
+                json.dumps(
+                    [
+                        "pkg/a:b.py:1-5",
+                        "__symwal_surr__/pkg/mod_%FF.py:1-5",
+                        "pkg/keep.py:1-5",
+                    ]
+                ),
+            ),
+        )
+        p_conn.commit()
+        _invalidate_stale_seen_peeks(p_conn, {"pkg/a:b.py", "__symwal_surr__/pkg/mod_%FF.py"})
+        rem = json.loads(p_conn.execute("SELECT value FROM meta WHERE key='seen_auto_peeks'").fetchone()[0])
+        assert rem == ["pkg/keep.py:1-5"]
+
+    # 4. Zero-collision disk test: BOTH b"mod_\xff.py" AND b"__symwal_surr__/mod_%FF.py" on disk
+    ws = tmp_path / "ws_r04_collide"
+    ws.mkdir()
+    try:
+        (ws / raw_surr).write_text("def from_bytes():\n    return 1\n", encoding="utf-8")
+    except OSError as exc:
+        pytest.skip(f"OS does not support non-UTF-8 POSIX filenames: {exc}")
+    lit_file = ws / "__symwal_surr__" / "mod_%FF.py"
+    lit_file.parent.mkdir(parents=True, exist_ok=True)
+    lit_file.write_text("def from_literal():\n    return 2\n", encoding="utf-8")
+
+    iso_tmp_idx = tmp_path / "tmp_r04_collide"
+    iso_tmp_idx.mkdir()
+    monkeypatch.setattr("symwal.db.tempfile.gettempdir", lambda: str(iso_tmp_idx))
+    conn, _ = open_db(ws)
+    with contextlib.closing(conn):
+        ensure_indexed(conn, ws, force=True)
+        file_keys = {r[0] for r in conn.execute("SELECT filepath FROM files").fetchall()}
+        assert enc_surr in file_keys
+        assert enc_lit in file_keys
+        assert len(file_keys) == 2
+
+        sym_map = {
+            r[0]: r[1] for r in conn.execute("SELECT filepath, qualname FROM symbols").fetchall()
+        }
+        assert sym_map[enc_surr] == "from_bytes"
+        assert sym_map[enc_lit] == "from_literal"
+
+    # Direct read_span + cached read_span + _hash_file_span each read the exact right file
+    ast_cache._READ_SPAN_CACHE.clear()
+    assert read_span(ws, enc_surr, 1, 2) == "1: def from_bytes():\n2:     return 1"
+    assert read_span(ws, enc_lit, 1, 2) == "1: def from_literal():\n2:     return 2"
+
+    fake_span_mod = types.SimpleNamespace(read_span=read_span)
+    ast_cache._install_sw_core_ast_caches(fake_span_mod)
+    ast_cache._READ_SPAN_CACHE.clear()
+    assert fake_span_mod.read_span(ws, enc_surr, 1, 2) == "1: def from_bytes():\n2:     return 1"
+    assert fake_span_mod.read_span(ws, enc_lit, 1, 2) == "1: def from_literal():\n2:     return 2"
+
+    h_bytes = _hash_file_span(ws, enc_surr, 1, 2)
+    h_lit = _hash_file_span(ws, enc_lit, 1, 2)
+    assert h_bytes and h_lit and h_bytes != h_lit
+
+
+def test_r04_l1_2_literal_greps_encode_non_utf8_paths(tmp_path: Path) -> None:
+    ws = tmp_path / "ws_r04_grep"
+    pkg = ws / "pkg"
+    pkg.mkdir(parents=True)
+    py_name = os.fsdecode(b"mod_\xff.py")
+    js_name = os.fsdecode(b"mod_\xff.js")
+    try:
+        (pkg / py_name).write_text("GREP_SURR_NEEDLE_PY = 1\n", encoding="utf-8")
+        (pkg / js_name).write_text("const GREP_SURR_NEEDLE_JS = 2;\n", encoding="utf-8")
+    except OSError as exc:
+        pytest.skip(f"OS does not support non-UTF-8 POSIX filenames: {exc}")
+
+    fast_hits = fast_literal_grep(ws, ["GREP_SURR_NEEDLE_PY", "GREP_SURR_NEEDLE_JS"], limit=10)
+    assert len(fast_hits) == 2
+    for hit in fast_hits:
+        hit.encode("utf-8")  # must be valid UTF-8 (no lone surrogates)
+    assert any(h.startswith("__symwal_surr__/pkg/mod_%FF.py:1:") for h in fast_hits)
+    assert any(h.startswith("__symwal_surr__/pkg/mod_%FF.js:1:") for h in fast_hits)
+
+    # Single-file path_prefix in fast_literal_grep also emits valid UTF-8 __symwal_surr__/
+    single_hits = fast_literal_grep(
+        ws, ["GREP_SURR_NEEDLE_PY"], path_prefix="__symwal_surr__/pkg/mod_%FF.py", limit=5
+    )
+    assert single_hits == ["__symwal_surr__/pkg/mod_%FF.py:1: GREP_SURR_NEEDLE_PY = 1"]
+
+    poly_hits = _polyglot_literal_grep(ws, ["GREP_SURR_NEEDLE_PY", "GREP_SURR_NEEDLE_JS"], limit=10)
+    assert len(poly_hits) == 2
+    for hit in poly_hits:
+        hit.encode("utf-8")
+    assert any(h.startswith("__symwal_surr__/pkg/mod_%FF.py:1:") for h in poly_hits)
+    assert any(h.startswith("__symwal_surr__/pkg/mod_%FF.js:1:") for h in poly_hits)
+
+
+def test_r04_l1_3_hl_shift_span_memories_handles_surrogate_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    iso_tmp = tmp_path / "tmp_r04_shift"
+    iso_tmp.mkdir()
+    monkeypatch.setattr("symwal.db.tempfile.gettempdir", lambda: str(iso_tmp))
+
+    ws = tmp_path / "ws_r04_shift"
+    pkg = ws / "pkg"
+    pkg.mkdir(parents=True)
+    raw_name = os.fsdecode(b"mod_\xff.py")
+    raw_rel = f"pkg/{raw_name}"
+    enc_rel = sqlite_safe_text(raw_rel)
+    assert enc_rel == "__symwal_surr__/pkg/mod_%FF.py"
+    try:
+        (pkg / raw_name).write_text(
+            "\n".join(f"line_{i} = {i}" for i in range(1, 21)) + "\n",
+            encoding="utf-8",
+        )
+    except OSError as exc:
+        pytest.skip(f"OS does not support non-UTF-8 POSIX filenames: {exc}")
+
+    conn, _ = open_db(ws)
+    with contextlib.closing(conn):
+        # Remember anchored span using raw surrogate path (stored safely as enc_rel)
+        m_overlap = hl_context_remember(
+            conn, ws, category="span", content=f"overlap {enc_rel}:2-4", anchor_spec=f"{raw_rel}:2-4"
+        )
+        m_below = hl_context_remember(
+            conn, ws, category="span", content=f"below {enc_rel}:10-12", anchor_spec=f"{enc_rel}:10-12"
+        )
+        assert m_overlap["ok"] is True and m_overlap["span_hash"]
+        assert m_below["ok"] is True and m_below["span_hash"]
+
+        # Shift using RAW os.fsdecode(b"pkg/mod_\xff.py") -> zero UnicodeEncodeError
+        shifted_raw = hl_shift_span_memories(conn, ws, raw_rel, edit_start=3, edit_end=3, line_delta=2)
+        assert shifted_raw == 1
+        row_ov = conn.execute(
+            "SELECT content, start_line, end_line, span_hash FROM memories WHERE id = ?",
+            (m_overlap["id"],),
+        ).fetchone()
+        assert row_ov is not None and row_ov[1] == 2 and row_ov[2] == 6 and row_ov[3]
+        assert f"{enc_rel}:2-6" in row_ov[0]
+
+        active_below = conn.execute(
+            "SELECT content, anchor_path, start_line, end_line, span_hash FROM memories "
+            "WHERE status='ACTIVE' AND anchor_path=? AND start_line=12",
+            (enc_rel,),
+        ).fetchone()
+        assert active_below is not None
+        assert active_below[1] == enc_rel and active_below[2] == 12 and active_below[3] == 14
+        assert active_below[4]
+        assert f"{enc_rel}:12-14" in active_below[0]
+
+        # Shift again using ENCODED "__symwal_surr__/pkg/mod_%FF.py" -> also works with zero collision/error
+        shifted_enc = hl_shift_span_memories(conn, ws, enc_rel, edit_start=1, edit_end=1, line_delta=1)
+        assert shifted_enc >= 1
+
+
+def test_r04_l1_4_jit_playbook_cache_scans_beyond_first_12_and_colon_paths(tmp_path: Path) -> None:
+    from symwal.audit.jit_playbook import extract_jit_ast_playbook
+
+    ws = tmp_path / "ws_r04_l1_4"
+    ws.mkdir()
+    helper = ws / "helper.py"
+    helper.write_text("DROP_ME = 1\nKEEP_ME = 2\n", encoding="utf-8")
+
+    variant_rels: list[str] = []
+    for i in range(12):
+        v_rel = f"v_py3{i}.py"
+        (ws / v_rel).write_text(f"def v_{i}():\n    return {i}\n", encoding="utf-8")
+        variant_rels.append(v_rel)
+
+    use_file = ws / "use.py"
+    use_file.write_text("from helper import *\n\ndef run():\n    return DROP_ME\n", encoding="utf-8")
+
+    fake_mod = types.SimpleNamespace(extract_jit_ast_playbook=extract_jit_ast_playbook)
+    ast_cache._install_sw_core_ast_caches(fake_mod)
+    ast_cache._JIT_PLAYBOOK_CACHE.clear()
+    ast_cache._JIT_FILE_SUMMARY_CACHE.clear()
+
+    all_13 = [*variant_rels, "use.py"]
+    pb_before = fake_mod.extract_jit_ast_playbook(ws, all_13)
+    assert pb_before == {}
+    assert len(ast_cache._JIT_PLAYBOOK_CACHE) == 0
+
+    # Remove DROP_ME from helper.py WITHOUT touching use.py -> must surface immediately
+    helper.write_text("KEEP_ME = 2\n", encoding="utf-8")
+    pb_after = fake_mod.extract_jit_ast_playbook(ws, all_13)
+    assert "DROP_ME" in str(pb_after)
+
+    # >48 .py files bypasses _JIT_PLAYBOOK_CACHE completely
+    many_rels: list[str] = []
+    for i in range(50):
+        m_rel = f"many_{i:02d}.py"
+        (ws / m_rel).write_text(f"X_{i} = {i}\n", encoding="utf-8")
+        many_rels.append(m_rel)
+    ast_cache._JIT_PLAYBOOK_CACHE.clear()
+    fake_mod.extract_jit_ast_playbook(ws, many_rels)
+    assert len(ast_cache._JIT_PLAYBOOK_CACHE) == 0
+
+    # Colon-containing filename with trailing span parses without breaking filepath
+    colon_file = ws / "a:b.py"
+    try:
+        colon_file.write_text("def ok_colon():\n    return 1\n", encoding="utf-8")
+    except OSError:
+        return
+    ast_cache._JIT_PLAYBOOK_CACHE.clear()
+    assert fake_mod.extract_jit_ast_playbook(ws, ["a:b.py:1-2"]) == {}
+    assert len(ast_cache._JIT_PLAYBOOK_CACHE) == 1

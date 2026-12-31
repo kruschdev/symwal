@@ -15,11 +15,12 @@ from symwal.db import _has_fts5, _rebuild_symbols_fts_if_needed
 from symwal.text import (
     _is_test_filepath,
     _split_physical_lines,
+    span_key_filepath,
     split_identifier_tokens,
     sqlite_safe_text,
 )
 
-_INDEX_FORMAT_VERSION = "2"
+_INDEX_FORMAT_VERSION = "3"
 
 _JS_EXTS = (".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx")
 _POLYGLOT_TEXT_EXTS = (
@@ -301,7 +302,7 @@ def _invalidate_stale_seen_peeks(conn: sqlite3.Connection, dirty_files: set[str]
         if seen_row and seen_row[0]:
             raw_seen = json.loads(seen_row[0])
             if isinstance(raw_seen, list):
-                kept_peeks = [k for k in raw_seen if str(k).split(":", 1)[0] not in dirty_files]
+                kept_peeks = [k for k in raw_seen if span_key_filepath(str(k)) not in dirty_files]
                 if len(kept_peeks) != len(raw_seen):
                     conn.execute(
                         "INSERT OR REPLACE INTO meta(key, value) VALUES ('seen_auto_peeks', ?)",

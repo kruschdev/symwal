@@ -15,7 +15,7 @@ from collections import OrderedDict
 from pathlib import Path
 from typing import Any
 
-from symwal.text import decode_sqlite_safe_text
+from symwal.text import _SURR_PREFIX, decode_sqlite_safe_text, span_key_filepath
 
 _AST_PARSE_CACHE_MAX = 512
 _AST_WALK_CACHE_MAX = 512
@@ -195,6 +195,29 @@ class _CachedAstProxy:
         return getattr(_std_ast, name)
 
 
+def _resolve_rel_in_root(root_resolved: Path, rel_path: str) -> tuple[str, Path] | None:
+    rel_clean = str(rel_path or "").strip()
+    if not rel_clean or "\x00" in rel_clean or Path(rel_clean).is_absolute():
+        return None
+    try:
+        if rel_clean.startswith(_SURR_PREFIX):
+            decoded = decode_sqlite_safe_text(rel_clean)
+            if decoded != rel_clean:
+                if not decoded or "\x00" in decoded or Path(decoded).is_absolute():
+                    return None
+                dec_target = (root_resolved / decoded).resolve()
+                if not dec_target.is_relative_to(root_resolved):
+                    return None
+                if dec_target.exists():
+                    return decoded, dec_target
+        target = (root_resolved / rel_clean).resolve()
+        if not target.is_relative_to(root_resolved):
+            return None
+        return rel_clean, target
+    except (OSError, ValueError):
+        return None
+
+
 def _install_sw_core_ast_caches(sw_core_mod: Any, ensure_indexed_fn: Any = None) -> None:
     """Memoize expensive pure Python AST scans inside `sw_core` without mutating `symwal/core/scripts/symwal.py`."""
     if not getattr(getattr(sw_core_mod, "ast", None), "_symwal_cached", False):
@@ -253,7 +276,11 @@ def _install_sw_core_ast_caches(sw_core_mod: Any, ensure_indexed_fn: Any = None)
             py_rels: list[str] = []
             norm_py_entries: list[str] = []
             for rp in norm_paths:
-                raw_rel, sep, span = rp.partition(":")
+                raw_rel = span_key_filepath(rp)
+                if raw_rel != rp and rp.startswith(raw_rel + ":"):
+                    sep, span = ":", rp[len(raw_rel) + 1 :]
+                else:
+                    sep, span = "", ""
                 rel = raw_rel.strip().lstrip("/")
                 if rel.startswith("docs_src/"):
                     return orig_jit(repo_root, rel_paths, for_implementer=for_implementer)
@@ -266,17 +293,24 @@ def _install_sw_core_ast_caches(sw_core_mod: Any, ensure_indexed_fn: Any = None)
             if not py_rels:
                 return orig_jit(repo_root, rel_paths, for_implementer=for_implementer)
             sweep_mode = _SWEEP_NORMALIZE_JIT_PATHS.get()
-            unique_py_rels = tuple(sorted(py_rels[:12])) if sweep_mode else tuple(py_rels[:12])
+            if not sweep_mode and len(py_rels) > 48:
+                return orig_jit(repo_root, rel_paths, for_implementer=for_implementer)
+            unique_py_rels = tuple(sorted(py_rels[:12])) if sweep_mode else tuple(py_rels)
             sweep_entries = tuple(sorted(norm_py_entries[:12]))
             root_resolved = Path(repo_root).resolve()
             stat_sig: list[tuple[str, int, int]] = []
+            resolved_paths: dict[str, tuple[str, Path]] = {}
             for rel in unique_py_rels:
+                res_p = _resolve_rel_in_root(root_resolved, rel)
+                if res_p is None:
+                    stat_sig.append((rel, -1, -1))
+                    continue
+                fs_rel, p = res_p
                 try:
-                    p = (root_resolved / rel).resolve()
-                    p.relative_to(root_resolved)
                     st = p.stat()
                     stat_sig.append((rel, int(st.st_mtime_ns), int(st.st_size)))
-                except (ValueError, OSError):
+                    resolved_paths[rel] = (fs_rel, p)
+                except OSError:
                     stat_sig.append((rel, -1, -1))
             cache_paths = sweep_entries if sweep_mode else norm_paths
             call_paths = list(sweep_entries) if sweep_mode else rel_paths
@@ -295,23 +329,27 @@ def _install_sw_core_ast_caches(sw_core_mod: Any, ensure_indexed_fn: Any = None)
                 for rel in unique_py_rels:
                     raw_bytes: bytes | None = None
                     file_digest: bytes | None = None
-                    with contextlib.suppress(OSError, ValueError):
-                        p = (root_resolved / rel).resolve()
-                        if p.is_relative_to(root_resolved) and p.is_file():
-                            raw_bytes = p.read_bytes()
-                            file_digest = hashlib.blake2b(raw_bytes, digest_size=16).digest()
+                    fs_rel = rel
+                    res_p = resolved_paths.get(rel) or _resolve_rel_in_root(root_resolved, rel)
+                    if res_p is not None:
+                        fs_rel, p = res_p
+                        with contextlib.suppress(OSError, ValueError):
+                            if p.is_file():
+                                raw_bytes = p.read_bytes()
+                                file_digest = hashlib.blake2b(raw_bytes, digest_size=16).digest()
                     if raw_bytes is None or file_digest is None:
                         continue
                     txt = raw_bytes.decode("utf-8", errors="replace")
                     if _WILDCARD_IMPORT_RE.search(txt):
                         skip_cache = True
                         break
-                    if len(Path(rel).parts) >= 2:
+                    if len(Path(fs_rel).parts) >= 2:
                         matched_summary = next(
                             (
                                 v
                                 for (d, r), v in reversed(_JIT_FILE_SUMMARY_CACHE.items())
-                                if d == file_digest and (r == rel or r.endswith(f":{rel}"))
+                                if d == file_digest
+                                and (r in (rel, fs_rel) or r.endswith((f":{rel}", f":{fs_rel}")))
                             ),
                             None,
                         )
@@ -341,8 +379,8 @@ def _install_sw_core_ast_caches(sw_core_mod: Any, ensure_indexed_fn: Any = None)
             max_line_chars: int = 190,
             fold_docstrings: bool = True,
         ) -> str:
-            rel_clean = str(rel_path or "").strip()
-            if not fold_docstrings or not rel_clean.endswith(".py"):
+            orig_rel_clean = str(rel_path or "").strip()
+            if not fold_docstrings or not orig_rel_clean.endswith(".py"):
                 return orig_read_span(
                     repo_root,
                     rel_path,
@@ -354,12 +392,10 @@ def _install_sw_core_ast_caches(sw_core_mod: Any, ensure_indexed_fn: Any = None)
                 )
             try:
                 root_resolved = Path(repo_root).resolve()
-                cand = root_resolved / rel_clean
-                if rel_clean.startswith("surr:") and not cand.exists():
-                    rel_clean = decode_sqlite_safe_text(rel_clean)
-                    cand = root_resolved / rel_clean
-                target = cand.resolve()
-                target.relative_to(root_resolved)
+                resolved = _resolve_rel_in_root(root_resolved, orig_rel_clean)
+                if resolved is None:
+                    return ""
+                rel_clean, target = resolved
             except (OSError, ValueError):
                 return ""
             try:
@@ -369,7 +405,7 @@ def _install_sw_core_ast_caches(sw_core_mod: Any, ensure_indexed_fn: Any = None)
             except OSError:
                 return orig_read_span(
                     repo_root,
-                    rel_clean,
+                    orig_rel_clean,
                     s_ln,
                     e_ln,
                     max_lines=max_lines,
@@ -392,7 +428,7 @@ def _install_sw_core_ast_caches(sw_core_mod: Any, ensure_indexed_fn: Any = None)
             res = str(
                 orig_read_span(
                     repo_root,
-                    rel_clean,
+                    orig_rel_clean,
                     s_i,
                     e_i,
                     max_lines=ml_i,
