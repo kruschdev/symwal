@@ -6019,7 +6019,19 @@ def main(argv: list[str] | None = None) -> int:
                     _cur_sec_buf.append(_pl)
             if _cur_sec_hdr is not None:
                 _pt_sections.append((_cur_sec_hdr, "\n".join(_cur_sec_buf)))
-            _NON_ASSERT_E_RE = re.compile(r"^E\s+((?:[A-Za-z_][A-Za-z0-9_]*\.)*[A-Z][A-Za-z0-9_]*)(?::|\s*$)")
+            _NON_ASSERT_E_RE = re.compile(r"^E\s+((?:[A-Za-z_][A-Za-z0-9_]*\.)*[A-Za-z_][A-Za-z0-9_]*)(?::|\s*$)")
+
+            def _leading_e_lines(lines: list[str]) -> list[str]:
+                out: list[str] = []
+                in_e_block = False
+                for ln in lines:
+                    if re.match(r"^E(?:\s|$)", ln):
+                        if not in_e_block:
+                            out.append(ln)
+                            in_e_block = True
+                    else:
+                        in_e_block = False
+                return out
 
             def _node_qualifies_for_snapshot_ack(node_id: str) -> bool:
                 file_part = node_id.split("::", 1)[0]
@@ -6044,6 +6056,7 @@ def main(argv: list[str] | None = None) -> int:
                 ]
                 node_block = "\n".join([*matched_secs, *summary_lines]).strip()
                 e_lines = [ln for sec in matched_secs for ln in sec.splitlines() if re.match(r"^E(?:\s|$)", ln)]
+                leading_e_lines = [ln for sec in matched_secs for ln in _leading_e_lines(sec.splitlines())]
                 footer_excs = [
                     m.group(1).rsplit(".", 1)[-1]
                     for sec in matched_secs
@@ -6069,8 +6082,9 @@ def main(argv: list[str] | None = None) -> int:
                     any(exc != "AssertionError" for exc in footer_excs)
                     or any(not r.startswith(("AssertionError", "assert ")) for r in summary_reasons)
                     or any(
-                        (m := _NON_ASSERT_E_RE.match(ln)) and m.group(1).rsplit(".", 1)[-1] != "AssertionError"
-                        for ln in e_lines
+                        (m := _NON_ASSERT_E_RE.match(ln))
+                        and m.group(1).rsplit(".", 1)[-1] not in {"AssertionError", "assert"}
+                        for ln in leading_e_lines
                     )
                     or any(ek in node_block for ek in _forbidden_exc_tokens)
                 )
@@ -6104,11 +6118,11 @@ def main(argv: list[str] | None = None) -> int:
                     (m := re.match(r"^.+:\d+:\s+([A-Za-z_][A-Za-z0-9_.]*)\s*$", _pl.strip()))
                     and m.group(1).rsplit(".", 1)[-1] != "AssertionError"
                 )
-                or (
-                    (m := _NON_ASSERT_E_RE.match(_pl))
-                    and m.group(1).rsplit(".", 1)[-1] != "AssertionError"
-                )
                 for _pl in _pt_lines
+            ) or any(
+                (m := _NON_ASSERT_E_RE.match(_pl))
+                and m.group(1).rsplit(".", 1)[-1] not in {"AssertionError", "assert"}
+                for _pl in _leading_e_lines(_pt_lines)
             )
             has_markup_snapshot_sig = (
                 any(m_tok in pt_tail_chk for m_tok in _markup_tokens)

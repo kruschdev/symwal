@@ -2821,3 +2821,105 @@ def test_r07_l4_1_ack_snapshot_fails_closed_on_empty_nodes_param_markup_id_and_s
     assert good_ack["ok"] is True, good_ack
     assert good_ack["verdict"] == "READY_TO_SUBMIT", good_ack
     assert good_ack.get("pytest_result", {}).get("acknowledged_pre_pr_snapshot_drift") is True, good_ack
+
+
+# =============================================================================
+# R08 Lens 4 Regression Tests (L4-1)
+# =============================================================================
+
+
+def test_r08_l4_1_ack_snapshot_allows_multiline_html_ndiff_and_rejects_private_chained_exc(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """L4-1: `--ack-snapshot` allows multiline HTML ndiff context & multiline AssertionError messages, and rejects private chained exceptions."""
+    hl = _load_symwal()
+
+    # (a) Multiline HTML snapshot diff containing `Welcome` and `Title: My Page` as unchanged `ndiff` context lines
+    #     -> `--ack-snapshot` returns ok=True, verdict="READY_TO_SUBMIT", acknowledged_pre_pr_snapshot_drift=True.
+    old_html = "<html>\nWelcome\nTitle: My Page\n<body>old</body>\n</html>\n"
+    new_html = "<html>\nWelcome\nTitle: My Page\n<body>new</body>\n</html>\n"
+    ws_ndiff = _setup_workspace(
+        tmp_path,
+        monkeypatch,
+        "repo_r08_l4_1_ndiff",
+        {
+            "pkg/__init__.py": "",
+            "pkg/page.py": f"HTML = {old_html!r}\n",
+            "tests/test_page.py": (
+                "from pkg.page import HTML\n"
+                f"EXPECTED = {old_html!r}\n"
+                "def test_page_snapshot():\n"
+                "    assert HTML == EXPECTED\n"
+            ),
+        },
+    )
+    (ws_ndiff / "pkg" / "page.py").write_text(f"HTML = {new_html!r}\n", encoding="utf-8")
+
+    hl.main(["--", "audit", "tests/test_page.py", "--ack-snapshot"])
+    ndiff_ack = json.loads(capsys.readouterr().out)
+    assert ndiff_ack["ok"] is True, ndiff_ack
+    assert ndiff_ack["verdict"] == "READY_TO_SUBMIT", ndiff_ack
+    assert ndiff_ack.get("pytest_result", {}).get("acknowledged_pre_pr_snapshot_drift") is True, ndiff_ack
+    ndiff_tail = str(ndiff_ack.get("pytest_result", {}).get("tail") or "")
+    assert "Welcome" in ndiff_tail and "Title: My Page" in ndiff_tail, ndiff_ack
+
+    # (b) Multiline `AssertionError` message (`"Snapshot mismatch\nExpected:\n<html><body>old</body></html>"`)
+    #     -> `--ack-snapshot` returns ok=True, verdict="READY_TO_SUBMIT".
+    ws_multi_msg = _setup_workspace(
+        tmp_path,
+        monkeypatch,
+        "repo_r08_l4_1_multi_msg",
+        {
+            "pkg/__init__.py": "",
+            "pkg/render.py": 'BODY = "old"\n',
+            "tests/test_render.py": (
+                "from pkg.render import BODY\n"
+                "def test_render_snapshot():\n"
+                '    if BODY != "old":\n'
+                '        raise AssertionError("Snapshot mismatch\\nExpected:\\n<html><body>old</body></html>")\n'
+            ),
+        },
+    )
+    (ws_multi_msg / "pkg" / "render.py").write_text('BODY = "new"\n', encoding="utf-8")
+
+    hl.main(["--", "audit", "tests/test_render.py", "--ack-snapshot"])
+    multi_ack = json.loads(capsys.readouterr().out)
+    assert multi_ack["ok"] is True, multi_ack
+    assert multi_ack["verdict"] == "READY_TO_SUBMIT", multi_ack
+    assert multi_ack.get("pytest_result", {}).get("acknowledged_pre_pr_snapshot_drift") is True, multi_ack
+
+    # (c) Chained private exception `class _ParseError(Exception): pass` raised before
+    #     `AssertionError("<html> fallback failed")` -> `--ack-snapshot` stays ok=False and MUST NOT advertise `--ack-snapshot`.
+    ws_priv = _setup_workspace(
+        tmp_path,
+        monkeypatch,
+        "repo_r08_l4_1_priv_exc",
+        {
+            "pkg/__init__.py": "",
+            "pkg/parser.py": "RAW = 'ok'\n",
+            "tests/test_parser.py": (
+                "from pkg.parser import RAW\n"
+                "class _ParseError(Exception):\n"
+                "    pass\n"
+                "def test_parse_chain():\n"
+                "    try:\n"
+                "        if RAW != 'ok':\n"
+                "            raise _ParseError('bad token')\n"
+                "    except _ParseError:\n"
+                '        raise AssertionError("<html> fallback failed")\n'
+            ),
+        },
+    )
+    (ws_priv / "pkg" / "parser.py").write_text("RAW = 'broken'\n", encoding="utf-8")
+
+    hl.main(["--", "audit", "tests/test_parser.py"])
+    priv_no_ack = json.loads(capsys.readouterr().out)
+    assert priv_no_ack["ok"] is False, priv_no_ack
+    assert "--ack-snapshot" not in json.dumps(priv_no_ack), priv_no_ack
+
+    hl.main(["--", "audit", "tests/test_parser.py", "--ack-snapshot"])
+    priv_ack = json.loads(capsys.readouterr().out)
+    assert priv_ack["ok"] is False, priv_ack
+    assert priv_ack["verdict"] != "READY_TO_SUBMIT", priv_ack
+    assert not priv_ack.get("pytest_result", {}).get("acknowledged_pre_pr_snapshot_drift"), priv_ack
+    assert "--ack-snapshot" not in json.dumps(priv_ack), priv_ack
