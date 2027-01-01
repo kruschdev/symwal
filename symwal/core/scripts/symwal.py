@@ -6019,6 +6019,8 @@ def main(argv: list[str] | None = None) -> int:
                     _cur_sec_buf.append(_pl)
             if _cur_sec_hdr is not None:
                 _pt_sections.append((_cur_sec_hdr, "\n".join(_cur_sec_buf)))
+            _NON_ASSERT_E_RE = re.compile(r"^E\s+((?:[A-Za-z_][A-Za-z0-9_]*\.)*[A-Z][A-Za-z0-9_]*)(?::|\s*$)")
+
             def _node_qualifies_for_snapshot_ack(node_id: str) -> bool:
                 file_part = node_id.split("::", 1)[0]
                 node_parts = node_id.split("::")
@@ -6048,11 +6050,16 @@ def main(argv: list[str] | None = None) -> int:
                     for ln in sec.splitlines()
                     if (m := re.match(r"^.+:\d+:\s+([A-Za-z_][A-Za-z0-9_.]*)\s*$", ln.strip()))
                 ]
-                summary_reasons = [
-                    m.group(1).strip()
-                    for ln in summary_lines
-                    if (m := re.match(r"^FAILED\s+\S+\s+-\s+(.+)$", ln.strip()))
-                ]
+                prefix_f = f"FAILED {node_id}"
+                summary_reasons: list[str] = []
+                for ln in summary_lines:
+                    st_ln = ln.strip()
+                    if st_ln.startswith(prefix_f):
+                        rest_f = st_ln[len(prefix_f) :].strip()
+                        if rest_f.startswith("- "):
+                            summary_reasons.append(rest_f[2:].strip())
+                        elif rest_f == "-":
+                            summary_reasons.append("")
                 has_assertion_proof = (
                     any(re.match(r"^E\s+(?:AssertionError(?::|\s|$)|assert\s)", ln) for ln in e_lines)
                     or ("AssertionError" in footer_excs)
@@ -6062,43 +6069,43 @@ def main(argv: list[str] | None = None) -> int:
                     any(exc != "AssertionError" for exc in footer_excs)
                     or any(not r.startswith(("AssertionError", "assert ")) for r in summary_reasons)
                     or any(
-                        (
-                            m := re.match(
-                                r"^E\s+([A-Za-z_][A-Za-z0-9_.]*(?:Error|Exception|Warning|Exit|Interrupt|Failure))(?::|\s|$)",
-                                ln,
-                            )
-                        )
-                        and m.group(1).rsplit(".", 1)[-1] != "AssertionError"
+                        (m := _NON_ASSERT_E_RE.match(ln)) and m.group(1).rsplit(".", 1)[-1] != "AssertionError"
                         for ln in e_lines
                     )
                     or any(ek in node_block for ek in _forbidden_exc_tokens)
                 )
                 gt_lines = [ln for sec in matched_secs for ln in sec.splitlines() if re.match(r"^>\s+", ln)]
-                evidence_text = "\n".join([*e_lines, *gt_lines, *summary_lines])
+                evidence_text = "\n".join([*e_lines, *gt_lines, *summary_reasons])
                 has_markup_evidence = any(mt in evidence_text for mt in _markup_tokens)
                 return bool(node_block) and has_assertion_proof and not has_non_assertion_exc and has_markup_evidence
 
-            all_nodes_qualify_snap = (
-                all(_node_qualifies_for_snapshot_ack(fn) for fn in all_fail_nodes)
-                if all_fail_nodes
-                else not bool(pt_rep_chk.get("confirmed_baseline_regression"))
+            all_nodes_qualify_snap = bool(all_fail_nodes) and all(
+                _node_qualifies_for_snapshot_ack(fn) for fn in all_fail_nodes
             )
+
+            def _line_has_non_assertion_summary(_pl: str) -> bool:
+                st_pl = _pl.strip()
+                if st_pl.startswith("ERROR ") and _extract_pytest_fail_node_id(st_pl):
+                    return True
+                if st_pl.startswith("FAILED "):
+                    _nid = _extract_pytest_fail_node_id(st_pl)
+                    if _nid:
+                        rest_fl = st_pl[len("FAILED") :].strip()[len(_nid) :].strip()
+                        if (
+                            rest_fl.startswith("- ")
+                            and not rest_fl[2:].strip().startswith(("AssertionError", "assert "))
+                        ) or rest_fl == "-":
+                            return True
+                return False
+
             _full_out_has_non_assertion_exc = any(
-                (
-                    (m := re.match(r"^FAILED\s+\S+\s+-\s+(.+)$", _pl.strip()))
-                    and not m.group(1).strip().startswith(("AssertionError", "assert "))
-                )
+                _line_has_non_assertion_summary(_pl)
                 or (
                     (m := re.match(r"^.+:\d+:\s+([A-Za-z_][A-Za-z0-9_.]*)\s*$", _pl.strip()))
                     and m.group(1).rsplit(".", 1)[-1] != "AssertionError"
                 )
                 or (
-                    (
-                        m := re.match(
-                            r"^E\s+([A-Za-z_][A-Za-z0-9_.]*(?:Error|Exception|Warning|Exit|Interrupt|Failure))(?::|\s|$)",
-                            _pl,
-                        )
-                    )
+                    (m := _NON_ASSERT_E_RE.match(_pl))
                     and m.group(1).rsplit(".", 1)[-1] != "AssertionError"
                 )
                 for _pl in _pt_lines

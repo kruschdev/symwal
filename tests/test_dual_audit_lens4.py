@@ -2695,3 +2695,129 @@ def test_r06_l4_3_ack_snapshot_rejects_passing_html_context_and_unlisted_excepti
     assert good_ack["ok"] is True, good_ack
     assert good_ack["verdict"] == "READY_TO_SUBMIT", good_ack
     assert good_ack.get("pytest_result", {}).get("acknowledged_pre_pr_snapshot_drift") is True, good_ack
+
+
+# =============================================================================
+# R07 Lens 4 Regression Tests (L4-1)
+# =============================================================================
+
+
+def test_r07_l4_1_ack_snapshot_fails_closed_on_empty_nodes_param_markup_id_and_stopiteration(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """L4-1: `--ack-snapshot` fails closed when failing nodes are empty, ignores markup in param node IDs, and rejects non-suffix exceptions like StopIteration."""
+    hl = _load_symwal()
+
+    # (a) `pytest.ini` with `addopts = -rN` suppresses summary lines -> `all_fail_nodes` is empty
+    #     Passing HTML assert above failing `assert VAL == 1` (`VAL = 99`) must stay ok=False on `--ack-snapshot`
+    #     even when `confirmed_baseline_regression` is False (e.g. non-py tracked file also modified).
+    ws_empty = _setup_workspace(
+        tmp_path,
+        monkeypatch,
+        "repo_r07_l4_1_empty_nodes",
+        {
+            "pytest.ini": "[pytest]\naddopts = -rN\n",
+            "pkg/__init__.py": "",
+            "pkg/view.py": 'HTML = "<html><body>ok</body></html>"\nVAL = 1\n',
+            "pkg/data.txt": "v1\n",
+            "tests/test_view.py": (
+                "from pkg.view import HTML, VAL\n"
+                "def test_view():\n"
+                '    assert HTML == "<html><body>ok</body></html>"\n'
+                "    assert VAL == 1\n"
+            ),
+        },
+    )
+    (ws_empty / "pkg" / "view.py").write_text('HTML = "<html><body>ok</body></html>"\nVAL = 99\n', encoding="utf-8")
+    (ws_empty / "pkg" / "data.txt").write_text("v2\n", encoding="utf-8")
+
+    hl.main(["--", "audit", "tests/test_view.py", "--ack-snapshot"])
+    empty_ack = json.loads(capsys.readouterr().out)
+    assert empty_ack["ok"] is False, empty_ack
+    assert empty_ack["verdict"] != "READY_TO_SUBMIT", empty_ack
+    assert not empty_ack.get("pytest_result", {}).get("acknowledged_pre_pr_snapshot_drift"), empty_ack
+    assert not empty_ack.get("pytest_result", {}).get("confirmed_baseline_regression"), empty_ack
+    assert not empty_ack.get("pytest_result", {}).get("failing_nodes"), empty_ack
+    assert "--ack-snapshot" not in json.dumps(empty_ack), empty_ack
+
+    # (b) Parameterized node ID containing markup (`test_val[<html>]`) with numeric failure `assert VAL == 1`
+    #     must stay ok=False on `--ack-snapshot` and MUST NOT advertise `--ack-snapshot`.
+    ws_param = _setup_workspace(
+        tmp_path,
+        monkeypatch,
+        "repo_r07_l4_1_param_id",
+        {
+            "pkg/__init__.py": "",
+            "pkg/val.py": "VAL = 1\n",
+            "tests/test_param.py": (
+                "import pytest\n"
+                "from pkg.val import VAL\n"
+                '@pytest.mark.parametrize("tag", ["<html>"])\n'
+                "def test_val(tag):\n"
+                "    assert VAL == 1\n"
+            ),
+        },
+    )
+    (ws_param / "pkg" / "val.py").write_text("VAL = 99\n", encoding="utf-8")
+
+    hl.main(["--", "audit", "tests/test_param.py"])
+    param_no_ack = json.loads(capsys.readouterr().out)
+    assert param_no_ack["ok"] is False, param_no_ack
+    assert "--ack-snapshot" not in json.dumps(param_no_ack), param_no_ack
+
+    hl.main(["--", "audit", "tests/test_param.py", "--ack-snapshot"])
+    param_ack = json.loads(capsys.readouterr().out)
+    assert param_ack["ok"] is False, param_ack
+    assert param_ack["verdict"] != "READY_TO_SUBMIT", param_ack
+    assert not param_ack.get("pytest_result", {}).get("acknowledged_pre_pr_snapshot_drift"), param_ack
+    assert "--ack-snapshot" not in json.dumps(param_ack), param_ack
+
+    # (c) Chained `StopIteration` before `AssertionError("<html> fallback failed")` stays ok=False on `--ack-snapshot`.
+    ws_stop = _setup_workspace(
+        tmp_path,
+        monkeypatch,
+        "repo_r07_l4_1_stopiter",
+        {
+            "pkg/__init__.py": "",
+            "pkg/iter_mod.py": "ITEMS = [1]\n",
+            "tests/test_stop.py": (
+                "from pkg.iter_mod import ITEMS\n"
+                "def test_chain():\n"
+                "    try:\n"
+                "        next(iter(ITEMS))\n"
+                "    except StopIteration:\n"
+                '        raise AssertionError("<html> fallback failed")\n'
+            ),
+        },
+    )
+    (ws_stop / "pkg" / "iter_mod.py").write_text("ITEMS = []\n", encoding="utf-8")
+
+    hl.main(["--", "audit", "tests/test_stop.py", "--ack-snapshot"])
+    stop_ack = json.loads(capsys.readouterr().out)
+    assert stop_ack["ok"] is False, stop_ack
+    assert stop_ack["verdict"] != "READY_TO_SUBMIT", stop_ack
+    assert not stop_ack.get("pytest_result", {}).get("acknowledged_pre_pr_snapshot_drift"), stop_ack
+    assert "--ack-snapshot" not in json.dumps(stop_ack), stop_ack
+
+    # (d) Genuine HTML snapshot assertion failure (normal pytest run) still unlocks `READY_TO_SUBMIT` on `--ack-snapshot`.
+    ws_good = _setup_workspace(
+        tmp_path,
+        monkeypatch,
+        "repo_r07_l4_1_good_snap",
+        {
+            "pkg/__init__.py": "",
+            "pkg/snap.py": 'HTML = "<html><body>old</body></html>"\n',
+            "tests/test_snap.py": (
+                "from pkg.snap import HTML\n"
+                "def test_snap():\n"
+                '    assert HTML == "<html><body>old</body></html>"\n'
+            ),
+        },
+    )
+    (ws_good / "pkg" / "snap.py").write_text('HTML = "<html><body>new</body></html>"\n', encoding="utf-8")
+
+    hl.main(["--", "audit", "tests/test_snap.py", "--ack-snapshot"])
+    good_ack = json.loads(capsys.readouterr().out)
+    assert good_ack["ok"] is True, good_ack
+    assert good_ack["verdict"] == "READY_TO_SUBMIT", good_ack
+    assert good_ack.get("pytest_result", {}).get("acknowledged_pre_pr_snapshot_drift") is True, good_ack
