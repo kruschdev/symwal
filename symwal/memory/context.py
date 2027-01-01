@@ -63,36 +63,48 @@ _GIT_C_ESCAPES: dict[str, int] = {
 
 def _unquote_git_path(raw: str) -> str:
     """Decode Git C-quoted pathnames (including octal-escaped UTF-8 bytes such as `\"caf\\303\\251.py\"`)."""
-    s = raw.strip()
-    if len(s) >= 2 and s[0] == '"' and s[-1] == '"':
-        inner = s[1:-1]
-        buf = bytearray()
-        i = 0
-        n = len(inner)
-        while i < n:
-            ch = inner[i]
-            if ch == "\\" and i + 1 < n:
-                nxt = inner[i + 1]
-                if (
-                    nxt in "01234567"
-                    and i + 3 < n
-                    and inner[i + 2] in "01234567"
-                    and inner[i + 3] in "01234567"
-                ):
-                    buf.append(int(inner[i + 1 : i + 4], 8))
-                    i += 4
-                    continue
-                if nxt in _GIT_C_ESCAPES:
-                    buf.append(_GIT_C_ESCAPES[nxt])
+    s = raw.rstrip("\r\n")
+    if s.startswith('"'):
+        end_q = -1
+        idx = 1
+        while idx < len(s):
+            ch = s[idx]
+            if ch == "\\":
+                idx += 2
+                continue
+            if ch == '"':
+                end_q = idx
+                break
+            idx += 1
+        if end_q > 0 and (end_q + 1 == len(s) or s[end_q + 1] == "\t"):
+            inner = s[1:end_q]
+            buf = bytearray()
+            i = 0
+            n = len(inner)
+            while i < n:
+                ch = inner[i]
+                if ch == "\\" and i + 1 < n:
+                    nxt = inner[i + 1]
+                    if (
+                        nxt in "01234567"
+                        and i + 3 < n
+                        and inner[i + 2] in "01234567"
+                        and inner[i + 3] in "01234567"
+                    ):
+                        buf.append(int(inner[i + 1 : i + 4], 8))
+                        i += 4
+                        continue
+                    if nxt in _GIT_C_ESCAPES:
+                        buf.append(_GIT_C_ESCAPES[nxt])
+                        i += 2
+                        continue
+                    buf.extend(nxt.encode("utf-8", errors="surrogateescape"))
                     i += 2
                     continue
-                buf.extend(nxt.encode("utf-8", errors="surrogateescape"))
-                i += 2
-                continue
-            buf.extend(ch.encode("utf-8", errors="surrogateescape"))
-            i += 1
-        return os.fsdecode(bytes(buf))
-    return s
+                buf.extend(ch.encode("utf-8", errors="surrogateescape"))
+                i += 1
+            return os.fsdecode(bytes(buf))
+    return s.split("\t", 1)[0]
 
 
 def _replace_exact_anchor_ref(text: str, old_path: str, old_s: int, old_e: int, new_spec: str) -> str:
@@ -126,8 +138,24 @@ def _parse_diff_added_by_file(diff_text: str) -> tuple[dict[str, str], set[str]]
                     touched.add(current_file)
                     added_lists.setdefault(current_file, [])
             else:
-                current_file = None
-                pending_old = None
+                rest = ln[len("diff --git ") :]
+                mid = len(rest) // 2
+                if (
+                    len(rest) % 2 == 1
+                    and rest[mid] == " "
+                    and rest[:mid].startswith("a/")
+                    and rest[mid + 1 :].startswith("b/")
+                    and rest[2:mid] == rest[mid + 3 :]
+                ):
+                    p_same = rest[2:mid]
+                    pending_old = p_same
+                    current_file = p_same
+                    if current_file:
+                        touched.add(current_file)
+                        added_lists.setdefault(current_file, [])
+                else:
+                    current_file = None
+                    pending_old = None
             continue
         if ln.startswith("--- "):
             raw_old = _unquote_git_path(ln[4:])

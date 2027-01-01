@@ -35,6 +35,7 @@ from symwal.graph.spans import _polyglot_literal_grep, fast_literal_grep, read_s
 from symwal.memory.context import (
     _parse_diff_added_by_file,
     _replace_exact_anchor_ref,
+    _unquote_git_path,
     hl_context_health,
     hl_context_nudge,
     hl_context_remember,
@@ -2560,3 +2561,81 @@ def test_r07_l1_2_trailing_space_anchors_nudge_certify_and_span_key_filepath(
         drifted_abs = check_certified_spans(conn, root)
         assert len(drifted_abs) == 1
         assert drifted_abs[0].startswith("pkg/a.py :1-1")
+
+
+def test_r08_l1_1_unquote_git_path_preserves_plain_utf8_trailing_space_in_nudge(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    iso_tmp = tmp_path / "tmp_r08_l1_1"
+    iso_tmp.mkdir()
+    monkeypatch.setattr("symwal.db.tempfile.gettempdir", lambda: str(iso_tmp))
+
+    # Direct _unquote_git_path checks: preserve leading/trailing spaces, strip only tab delimiter / CRLF
+    assert _unquote_git_path("b/pkg/a.py \t") == "b/pkg/a.py "
+    assert _unquote_git_path("b/pkg/a.py \t2027-01-01 00:00:00\r\n") == "b/pkg/a.py "
+    assert _unquote_git_path("b/ foo.py") == "b/ foo.py"
+    assert _unquote_git_path('"b/caf\\303\\251.py"\t') == "b/café.py"
+    assert _unquote_git_path('"b/a.py "\t') == "b/a.py "
+
+    repo = tmp_path / "repo_r08_l1_1"
+    _git_init(repo)
+    (repo / "pkg").mkdir(parents=True)
+    plain_a = repo / "pkg" / "a.py"
+    trail_a = repo / "pkg" / "a.py "
+    plain_a.write_text("PLAIN_A = 1\n", encoding="utf-8")
+    try:
+        trail_a.write_text("TRAIL_A = 1\n", encoding="utf-8")
+    except OSError as exc:
+        pytest.skip(f"OS does not support trailing-space filenames: {exc}")
+
+    subprocess.run(["git", "add", "."], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=repo, check=True)
+
+    # Edit ONLY "pkg/a.py " to add BAD_TOK
+    trail_a.write_text("TRAIL_A = BAD_TOK\n", encoding="utf-8")
+    ok_diff, git_diff = _run_git(["diff", "HEAD", "--"], repo, timeout=15.0)
+    assert ok_diff and git_diff
+
+    conn, _ = open_db(repo)
+    with contextlib.closing(conn):
+        # Anchor FORBID_TOKEN:BAD_TOK to untouched "pkg/a.py:1-1" -> no false positive on sibling
+        inv_plain = hl_context_remember(
+            conn,
+            repo,
+            category="invariant",
+            content="FORBID_TOKEN:BAD_TOK",
+            anchor_spec="pkg/a.py:1-1",
+        )
+        assert inv_plain["ok"] is True and inv_plain["anchor"] == "pkg/a.py:1-1"
+        assert hl_context_nudge(conn, repo) == []
+        assert hl_context_nudge(conn, repo, modified_files=["pkg/a.py "]) == []
+        assert hl_context_nudge(conn, repo, diff_text=git_diff) == []
+
+        # Anchor FORBID_TOKEN:BAD_TOK to edited "pkg/a.py :1-1" -> returns FORBID_TOKEN:BAD_TOK warning
+        inv_trail = hl_context_remember(
+            conn,
+            repo,
+            category="invariant",
+            content="FORBID_TOKEN:BAD_TOK",
+            anchor_spec="pkg/a.py :1-1",
+        )
+        assert inv_trail["ok"] is True and inv_trail["anchor"] == "pkg/a.py :1-1"
+
+        res_auto = hl_context_nudge(conn, repo, modified_files=None)
+        assert len(res_auto) == 1 and "FORBID_TOKEN:BAD_TOK" in res_auto[0]
+
+        res_mf = hl_context_nudge(conn, repo, modified_files=["pkg/a.py "])
+        assert len(res_mf) == 1 and "FORBID_TOKEN:BAD_TOK" in res_mf[0]
+
+        res_diff = hl_context_nudge(conn, repo, diff_text=git_diff)
+        assert len(res_diff) == 1 and "FORBID_TOKEN:BAD_TOK" in res_diff[0]
+
+    # Mode-only / empty diff --git a/pkg/a.py  b/pkg/a.py  populates touched with "pkg/a.py "
+    mode_only_diff = (
+        "diff --git a/pkg/a.py  b/pkg/a.py \n"
+        "old mode 100644\n"
+        "new mode 100755\n"
+    )
+    added_mode, touched_mode = _parse_diff_added_by_file(mode_only_diff)
+    assert touched_mode == {"pkg/a.py "}
+    assert added_mode == {"pkg/a.py ": ""}
