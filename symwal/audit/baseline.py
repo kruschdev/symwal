@@ -789,14 +789,13 @@ def _restore_worktree_snapshot_inner(
     """Run guarded snapshot restoration and return deferred signal/error state without raising."""
     restore_errors: list[tuple[str, OSError]] = []
     pending_interrupt: BaseException | None = None
-    deferred_sigint_args: tuple[int, object] | None = None
+    deferred_sigint_box: list[tuple[int, object]] = []
     prev_sigint: Any = None
     installed_sigint = False
 
     def _defer_sigint(signum: int, frame: object) -> None:
-        nonlocal deferred_sigint_args
-        if deferred_sigint_args is None:
-            deferred_sigint_args = (signum, frame)
+        if not deferred_sigint_box:
+            deferred_sigint_box.append((signum, frame))
 
     def _restore_one(rel: str, swap_kind: str, expected_val: bytes | str | None) -> None:
         p = _safe_contained_worktree_path(root_resolved, rel)
@@ -896,7 +895,12 @@ def _restore_worktree_snapshot_inner(
         ):
             signal.signal(signal.SIGINT, prev_sigint)
 
-    return deferred_sigint_args, prev_sigint, pending_interrupt, restore_errors
+    return (
+        deferred_sigint_box[0] if deferred_sigint_box else None,
+        prev_sigint,
+        pending_interrupt,
+        restore_errors,
+    )
 
 
 def _restore_worktree_snapshot(

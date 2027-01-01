@@ -1125,7 +1125,7 @@ def test_r02_pass64_ast_dump_recursion_error_guarded(
         "    fn = getattr(obj, '__call__', None)\n"
         "    return inspect.iscoroutinefunction(fn)\n"
         "def check_alias(x):\n"
-        "    return isinstance(x, typing.TypeAliasType)\n",
+        "    return isinstance(x, getattr(typing, 'TypeAliasType', object))\n",
         encoding="utf-8",
     )
 
