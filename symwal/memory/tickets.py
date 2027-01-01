@@ -13,7 +13,6 @@ from symwal.text import (
     _hash_file_span,
     _resolve_repo_path,
     _split_physical_lines,
-    is_canonical_sqlite_safe_path,
     sqlite_safe_text,
 )
 
@@ -171,31 +170,29 @@ def get_ticket_lineage(conn: sqlite3.Connection) -> dict[str, object]:
 
 def certify_span(conn: sqlite3.Connection, repo_root: Path, target_spec: str, note: str = "") -> dict[str, object]:
     """Span `certify` guard: hash a verified source span so subsequent implementer passes are warned if they mutate it."""
-    raw = target_spec.strip()
-    if not raw:
+    raw = target_spec or ""
+    if not raw.strip():
         return {"ok": False, "error": "Target path must be non-empty"}
     try:
         root_resolved = Path(repo_root).resolve()
     except (OSError, ValueError):
         return {"ok": False, "error": f"Path outside workspace: {raw}"}
 
-    m_sp = re.match(r"^(.*):(L?\d+(?:-L?\d+)?)$", raw)
+    m_sp = re.match(r"^(.*):(L?\d+(?:-L?\d+)?)\s*$", raw)
     if m_sp:
         rel_raw, sep, span = m_sp.group(1), ":", m_sp.group(2)
     else:
         raw_exists = False
         if ":" in raw and "\x00" not in raw:
             with contextlib.suppress(OSError, ValueError):
-                cand = (root_resolved / raw).resolve()
+                cand = Path(raw).resolve() if Path(raw).is_absolute() else (root_resolved / raw).resolve()
                 raw_exists = cand.is_relative_to(root_resolved) and cand.exists()
         if ":" in raw and not raw_exists:
             rel_raw, sep, span = raw.rpartition(":")
         else:
             rel_raw, sep, span = raw, "", ""
 
-    if not is_canonical_sqlite_safe_path(rel_raw):
-        rel_raw = rel_raw.strip()
-    if not rel_raw:
+    if not rel_raw or not rel_raw.strip():
         return {"ok": False, "error": "Target path must be non-empty"}
     if "\x00" in rel_raw:
         return {"ok": False, "error": f"Path outside workspace: {rel_raw}"}

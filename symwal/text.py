@@ -258,20 +258,21 @@ def _compute_span_sha256(repo_root: Path, rel_path: str, start_line: int, end_li
 
 
 def _parse_anchor_spec(repo_root: Path, anchor_spec: str) -> tuple[str, int, int, str]:
-    raw = (anchor_spec or "").strip()
-    if not raw:
+    raw = anchor_spec or ""
+    if not raw.strip():
         return ("", 0, 0, "")
-    m = re.match(r"^(.*?)[:#]L?(\d+)(?:-L?(\d+))?$", raw)
+    m = re.match(r"^(.*)[:#]L?(\d+)(?:-L?(\d+))?\s*$", raw)
     if m:
-        cand_g1 = m.group(1)
-        rel_p = cand_g1 if is_canonical_sqlite_safe_path(cand_g1) else cand_g1.strip().lstrip("/")
+        rel_p = m.group(1)
         s_ln = int(m.group(2))
         e_ln = int(m.group(3)) if m.group(3) else s_ln
     else:
-        rel_p = raw.lstrip("/")
+        rel_p = raw
         s_ln = 0
         e_ln = 0
-    if not rel_p or "\x00" in rel_p:
+    if not is_canonical_sqlite_safe_path(rel_p):
+        rel_p = rel_p.lstrip("/")
+    if not rel_p or not rel_p.strip() or "\x00" in rel_p:
         return ("", 0, 0, "")
     try:
         root_resolved = Path(repo_root).resolve()
@@ -350,8 +351,8 @@ def _is_test_filepath(rel: str) -> bool:
 
 
 def span_key_filepath(span_key: str) -> str:
-    """Extract the filepath prefix from `<filepath>[:<start>[-<end>]]`, preserving colons inside filenames."""
-    s = str(span_key or "").strip()
+    """Extract the filepath prefix from `<filepath>[:<start>[-<end>]]`, preserving colons and exact whitespace inside filenames."""
+    s = str(span_key or "")
     m = re.match(r"^(.*):\d+(?:-\d+)?$", s)
     return m.group(1) if m else s
 

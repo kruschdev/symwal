@@ -536,7 +536,7 @@ def hl_context_nudge(
     diff_text: str = "",
     modified_files: list[str] | None = None,
 ) -> list[str]:
-    """Verb 5 (`nudge`): Pre-commit audit checking staged diffs/files against active task invariants (`ARCH-SW-234`, max 3 findings)."""
+    """Verb 5 (`nudge`): Pre-commit audit checking staged diffs/files against active task invariants (`ARCH-SW-234`, max 3 findings; `modified_files` takes raw workspace-relative paths)."""
     _ensure_memories_table(conn)
     git_failed = False
     base_r: str | None = None
@@ -549,7 +549,6 @@ def hl_context_nudge(
         else:
             git_failed = True
     added_by_file, touched_in_diff = _parse_diff_added_by_file(diff_text)
-    caller_supplied_modified = modified_files is not None
     if modified_files is None:
         if explicit_diff:
             modified_files = sorted(touched_in_diff)
@@ -579,11 +578,7 @@ def hl_context_nudge(
         if diff_text.strip()
         else ""
     )
-    modified_set = (
-        {f if is_canonical_sqlite_safe_path(f) else sqlite_safe_text(f) for f in modified_files}
-        if caller_supplied_modified
-        else {sqlite_safe_text(f) for f in modified_files}
-    )
+    modified_set = {sqlite_safe_text(f) for f in modified_files}
     touched_set = {sqlite_safe_text(f) for f in touched_in_diff}
     added_lookup: dict[str, str] = {sqlite_safe_text(k): v for k, v in added_by_file.items()}
     findings: list[str] = []
@@ -595,7 +590,8 @@ def hl_context_nudge(
     for _mid, _cat, txt, ap in conn.execute(
         "SELECT id, category, content, anchor_path FROM memories WHERE status='ACTIVE' AND category IN ('invariant', 'blocker') ORDER BY id ASC"
     ).fetchall():
-        txt_s, ap_s = str(txt), str(ap).strip()
+        raw_ap = str(ap or "")
+        txt_s, ap_s = str(txt), (raw_ap if raw_ap.strip() else "")
         if txt_s.startswith("TUTORIAL_DOCS_TARGET:") and modified_files and all(
             not f.startswith("docs_src/") for f in modified_files
         ):
@@ -608,7 +604,7 @@ def hl_context_nudge(
                 f"ContextNudgeWarning: Staged diff exactly matches an earlier failed attempt ({txt_s.split(':', 2)[-1]})! Modify your approach before submitting."
             )
         if "MUST_TOUCH:" in txt_s and modified_files:
-            for req_p in re.findall(r"MUST_TOUCH:([A-Za-z0-9_./-]+)", txt_s):
+            for req_p in re.findall(r"MUST_TOUCH:([A-Za-z0-9_./%-]+)", txt_s):
                 req_key = req_p if is_canonical_sqlite_safe_path(req_p) else sqlite_safe_text(req_p)
                 if req_key not in modified_set:
                     _push_finding(

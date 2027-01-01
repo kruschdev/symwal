@@ -2341,3 +2341,222 @@ def test_r06_l1_4_strip_span_key_and_bundle_preserve_numeric_colon_filenames(
             conn.execute("SELECT value FROM meta WHERE key='init_test_files'").fetchone()[0]
         )
         assert "tests/test_case:2025 report.py" in init_tfs
+
+
+def test_r07_l1_1_hl_context_nudge_caller_supplied_raw_modified_files_and_percent_must_touch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    iso_tmp = tmp_path / "tmp_r07_l1_1"
+    iso_tmp.mkdir()
+    monkeypatch.setattr("symwal.db.tempfile.gettempdir", lambda: str(iso_tmp))
+
+    repo = tmp_path / "repo_r07_l1_1"
+    _git_init(repo)
+    raw_surr = os.fsdecode(b"mod_\xff.py")
+    surr_file = repo / raw_surr
+    try:
+        surr_file.write_text("def handler():\n    return 1\n", encoding="utf-8")
+    except OSError as exc:
+        pytest.skip(f"OS does not support non-UTF-8 POSIX filenames: {exc}")
+
+    lit_shadow = repo / "__symwal_surr__" / "mod_%FF.py"
+    lit_shadow.parent.mkdir(parents=True, exist_ok=True)
+    lit_shadow.write_text("SHADOW = 1\n", encoding="utf-8")
+
+    lit_app = repo / "__symwal_surr__" / "app.py"
+    lit_app.write_text("APP = 1\n", encoding="utf-8")
+
+    dbl_app = repo / "__symwal_surr__" / "__symwal_surr__" / "app.py"
+    dbl_app.parent.mkdir(parents=True, exist_ok=True)
+    dbl_app.write_text("DBL = 1\n", encoding="utf-8")
+
+    subprocess.run(["git", "add", "."], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=repo, check=True)
+
+    enc_surr = sqlite_safe_text(raw_surr)
+    assert enc_surr == "__symwal_surr__/mod_%FF.py"
+
+    conn, _ = open_db(repo)
+    with contextlib.closing(conn):
+        inv_guard = hl_context_remember(
+            conn,
+            repo,
+            category="invariant",
+            content="MUST_CONTAIN:REQUIRED_GUARD",
+            anchor_spec=f"{raw_surr}:1-2",
+        )
+        inv_touch_app = hl_context_remember(
+            conn,
+            repo,
+            category="invariant",
+            content="MUST_TOUCH:__symwal_surr__/app.py",
+        )
+        inv_touch_surr = hl_context_remember(
+            conn,
+            repo,
+            category="invariant",
+            content="MUST_TOUCH:__symwal_surr__/mod_%FF.py",
+        )
+        assert inv_guard["ok"] is True and inv_guard["anchor"] == "__symwal_surr__/mod_%FF.py:1-2"
+        assert inv_touch_app["ok"] is True
+        assert inv_touch_surr["ok"] is True
+
+        raw_diff = (
+            "diff --git a/__symwal_surr__/mod_%FF.py b/__symwal_surr__/mod_%FF.py\n"
+            "--- a/__symwal_surr__/mod_%FF.py\n"
+            "+++ b/__symwal_surr__/mod_%FF.py\n"
+            "@@ -1 +1 @@\n"
+            "-SHADOW = 1\n"
+            "+SHADOW = 2\n"
+            "diff --git a/__symwal_surr__/__symwal_surr__/app.py b/__symwal_surr__/__symwal_surr__/app.py\n"
+            "--- a/__symwal_surr__/__symwal_surr__/app.py\n"
+            "+++ b/__symwal_surr__/__symwal_surr__/app.py\n"
+            "@@ -1 +1 @@\n"
+            "-DBL = 1\n"
+            "+DBL = 2\n"
+        )
+        findings_raw = hl_context_nudge(
+            conn,
+            repo,
+            diff_text=raw_diff,
+            modified_files=[
+                "__symwal_surr__/mod_%FF.py",
+                "__symwal_surr__/__symwal_surr__/app.py",
+            ],
+        )
+        # Missing MUST_TOUCH:__symwal_surr__/app.py and MUST_TOUCH:__symwal_surr__/mod_%FF.py are both flagged
+        assert any("'__symwal_surr__/app.py'" in msg for msg in findings_raw)
+        assert any("'__symwal_surr__/mod_%FF.py'" in msg for msg in findings_raw)
+        # MUST_CONTAIN:REQUIRED_GUARD anchored to untouched b"mod_\xff.py" must NOT false-positive
+        assert not any("REQUIRED_GUARD" in msg for msg in findings_raw)
+
+        # Editing real b"mod_\xff.py" (with REQUIRED_GUARD) satisfies MUST_TOUCH:__symwal_surr__/mod_%FF.py
+        surr_diff = (
+            f"diff --git a/{raw_surr} b/{raw_surr}\n"
+            f"--- a/{raw_surr}\n"
+            f"+++ b/{raw_surr}\n"
+            "@@ -1,2 +1,2 @@\n"
+            " def handler():\n"
+            "-    return 1\n"
+            "+    return REQUIRED_GUARD\n"
+        )
+        findings_sat = hl_context_nudge(
+            conn,
+            repo,
+            diff_text=surr_diff,
+            modified_files=[raw_surr, "__symwal_surr__/app.py"],
+        )
+        assert not any("'__symwal_surr__/mod_%FF.py'" in msg for msg in findings_sat)
+        assert not any("'__symwal_surr__/app.py'" in msg for msg in findings_sat)
+        assert not any("REQUIRED_GUARD" in msg for msg in findings_sat)
+
+
+def test_r07_l1_2_trailing_space_anchors_nudge_certify_and_span_key_filepath(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    iso_tmp = tmp_path / "tmp_r07_l1_2"
+    iso_tmp.mkdir()
+    monkeypatch.setattr("symwal.db.tempfile.gettempdir", lambda: str(iso_tmp))
+
+    # 1. span_key_filepath preserves leading and trailing spaces in stored span keys
+    assert span_key_filepath(" foo.py:1-1") == " foo.py"
+    assert span_key_filepath("foo.py :1-1") == "foo.py "
+
+    root = tmp_path / "ws_r07_l1_2"
+    _git_init(root)
+    (root / "pkg").mkdir(parents=True)
+    plain_a = root / "pkg" / "a.py"
+    trail_a = root / "pkg" / "a.py "
+    plain_a.write_text("PLAIN_A = 1\n", encoding="utf-8")
+    try:
+        trail_a.write_text("TRAIL_A = 1\n", encoding="utf-8")
+    except OSError as exc:
+        pytest.skip(f"OS does not support trailing-space filenames: {exc}")
+
+    raw_base = os.fsdecode(b"mod_\xff")
+    raw_space = os.fsdecode(b"mod_\xff ")
+    base_file = root / raw_base
+    space_file = root / raw_space
+    try:
+        base_file.write_text("BASE_1 = 1\nBASE_2 = 2\n", encoding="utf-8")
+        space_file.write_text("SPACE_1 = 1\nSPACE_2 = 2\n", encoding="utf-8")
+    except OSError as exc:
+        pytest.skip(f"OS does not support non-UTF-8 POSIX filenames: {exc}")
+
+    enc_base = sqlite_safe_text(raw_base)
+    enc_space = sqlite_safe_text(raw_space)
+    assert enc_base == "__symwal_surr__/mod_%FF"
+    assert enc_space == "__symwal_surr__/mod_%FF "
+
+    subprocess.run(["git", "add", "."], cwd=root, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=root, check=True)
+
+    # 2. _parse_anchor_spec preserves bare canonical and span trailing-space anchors
+    ap_bare, sl_bare, el_bare, sh_bare = _parse_anchor_spec(root, enc_space)
+    assert (ap_bare, sl_bare, el_bare, sh_bare) == (enc_space, 0, 0, "")
+    ap_span, sl_span, el_span, sh_span = _parse_anchor_spec(root, f"{enc_space}:1-2")
+    assert (ap_span, sl_span, el_span) == (enc_space, 1, 2)
+    assert sh_span
+    _, _, _, sh_base = _parse_anchor_spec(root, f"{enc_base}:1-2")
+    assert sh_span != sh_base
+
+    conn, _ = open_db(root)
+    with contextlib.closing(conn):
+        # 3. certify_span handles bare canonical and span trailing-space canonical targets alongside sibling b"mod_\xff"
+        c_bare = certify_span(conn, root, enc_space, note="bare_surr_space")
+        assert c_bare["ok"] is True
+        assert c_bare["certified"] == f"{enc_space}:1-2"
+
+        c_span = certify_span(conn, root, f"{enc_space}:1-2", note="span_surr_space")
+        assert c_span["ok"] is True
+        assert c_span["certified"] == f"{enc_space}:1-2"
+
+        # Mutating sibling b"mod_\xff" does NOT trigger drift on b"mod_\xff "
+        base_file.write_text("BASE_1 = 99\nBASE_2 = 2\n", encoding="utf-8")
+        assert check_certified_spans(conn, root) == []
+
+        # Mutating b"mod_\xff " DOES trigger drift
+        space_file.write_text("SPACE_1 = 99\nSPACE_2 = 2\n", encoding="utf-8")
+        drifted_surr = check_certified_spans(conn, root)
+        assert len(drifted_surr) == 1
+        assert drifted_surr[0].startswith(f"{enc_space}:1-2")
+
+        # Restore b"mod_\xff " and clear certified_spans for absolute path test
+        space_file.write_text("SPACE_1 = 1\nSPACE_2 = 2\n", encoding="utf-8")
+        base_file.write_text("BASE_1 = 1\nBASE_2 = 2\n", encoding="utf-8")
+        conn.execute("DELETE FROM certified_spans")
+        conn.commit()
+
+        # 4. hl_context_nudge preserves trailing-space anchor_path alongside sibling b"mod_\xff"
+        inv_space = hl_context_remember(
+            conn,
+            root,
+            category="invariant",
+            content="FORBID_TOKEN:BAD_SPACE_TOK",
+            anchor_spec=f"{enc_space}:1-2",
+        )
+        assert inv_space["ok"] is True and inv_space["anchor"] == f"{enc_space}:1-2"
+
+        # Editing sibling b"mod_\xff" with BAD_SPACE_TOK must NOT trigger invariant anchored to b"mod_\xff "
+        base_file.write_text("BASE_1 = BAD_SPACE_TOK\nBASE_2 = 2\n", encoding="utf-8")
+        assert not any("BAD_SPACE_TOK" in msg for msg in hl_context_nudge(conn, root))
+
+        # Restoring b"mod_\xff" and editing b"mod_\xff " with BAD_SPACE_TOK MUST trigger
+        base_file.write_text("BASE_1 = 1\nBASE_2 = 2\n", encoding="utf-8")
+        space_file.write_text("SPACE_1 = BAD_SPACE_TOK\nSPACE_2 = 2\n", encoding="utf-8")
+        assert any("BAD_SPACE_TOK" in msg for msg in hl_context_nudge(conn, root))
+
+        # 5. Absolute trailing-space certify_span alongside pkg/a.py
+        c_abs_trail = certify_span(conn, root, str(root / "pkg/a.py ") + ":1-1", note="abs_trail")
+        assert c_abs_trail["ok"] is True
+        assert c_abs_trail["certified"] == "pkg/a.py :1-1"
+
+        # Mutating pkg/a.py must NOT trigger drift on pkg/a.py
+        plain_a.write_text("PLAIN_A = 999\n", encoding="utf-8")
+        assert check_certified_spans(conn, root) == []
+
+        # Mutating pkg/a.py  MUST trigger drift on pkg/a.py
+        trail_a.write_text("TRAIL_A = 999\n", encoding="utf-8")
+        drifted_abs = check_certified_spans(conn, root)
+        assert len(drifted_abs) == 1
+        assert drifted_abs[0].startswith("pkg/a.py :1-1")
