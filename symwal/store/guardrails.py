@@ -312,13 +312,13 @@ class StoreGuardrailsMixin:
                     }
                     if "session_scope" in r_tkt_cols:
                         has_bad_scope = r_conn.execute(
-                            "SELECT 1 FROM repo_sweep_tickets WHERE status = 'ACTIVE' AND session_scope != '' AND session_scope NOT LIKE 'sweep:%' LIMIT 1"
+                            "SELECT 1 FROM repo_sweep_tickets WHERE status = 'ACTIVE' AND session_scope != '' AND session_scope NOT GLOB 'sweep:*' LIMIT 1"
                         ).fetchone()
                         if has_bad_scope is not None:
                             r_conn.execute("BEGIN IMMEDIATE")
                             try:
                                 r_conn.execute(
-                                    "UPDATE repo_sweep_tickets SET session_scope = '' WHERE status = 'ACTIVE' AND session_scope != '' AND session_scope NOT LIKE 'sweep:%'"
+                                    "UPDATE repo_sweep_tickets SET session_scope = '' WHERE status = 'ACTIVE' AND session_scope != '' AND session_scope NOT GLOB 'sweep:*'"
                                 )
                                 r_conn.commit()
                             except BaseException:
@@ -363,7 +363,7 @@ class StoreGuardrailsMixin:
                         try:
                             repo_conn.execute("BEGIN IMMEDIATE")
                             repo_conn.execute(
-                                "UPDATE repo_sweep_tickets SET session_scope = '' WHERE status = 'ACTIVE' AND session_scope != '' AND session_scope NOT LIKE 'sweep:%'"
+                                "UPDATE repo_sweep_tickets SET session_scope = '' WHERE status = 'ACTIVE' AND session_scope != '' AND session_scope NOT GLOB 'sweep:*'"
                             )
                             cur_active = repo_conn.execute(
                                 "SELECT id, created_at, spec_text FROM repo_sweep_tickets WHERE status = 'ACTIVE' ORDER BY created_at DESC, id DESC LIMIT 1"

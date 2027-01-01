@@ -3076,3 +3076,195 @@ def test_r06_l2_3_git_root_trailing_space_enforces_cb13_byte_wipe(tmp_path: Path
             session_id="r06-l2-3",
         )
     assert wide_py.read_text(encoding="utf-8") == shrunk_src
+
+
+# ---------------------------------------------------------------------------
+# R07 Lens 2: Whitespace-preserving filepath roundtrips & case-sensitive sweep scope sync
+# ---------------------------------------------------------------------------
+
+
+def test_r07_l2_1_whitespace_filepath_roundtrip_replace_certify_and_peek(tmp_path: Path) -> None:
+    from symwal.store.retrieval import _current_file_peek_sig
+
+    store = SymWALStore(tmp_path / "r07_l2_1_store")
+    repo = tmp_path / "r07_l2_1_repo"
+    _init_repo(repo)
+
+    plain_file = repo / "foo.py"
+    lead_file = repo / " foo.py"
+    trail_file = repo / "foo.py "
+    surr_dir = repo / "__symwal_surr__"
+    surr_dir.mkdir(exist_ok=True)
+    surr_plain = surr_dir / "trail"
+    surr_trail = surr_dir / "trail "
+
+    plain_file.write_text("PLAIN = 1\n", encoding="utf-8")
+    lead_file.write_text("LEAD = 1\n", encoding="utf-8")
+    trail_file.write_text("TRAIL = 1\n", encoding="utf-8")
+    surr_plain.write_text("SURR_PLAIN = 1\n", encoding="utf-8")
+    surr_trail.write_text("SURR_TRAIL = 1\n", encoding="utf-8")
+
+    # 1. Edit /workspace/ foo.py:1-1 -> returns filepath " foo.py", then reuse " foo.py:1-1" directly
+    res_lead1 = store.replace_span(
+        repo_path=repo,
+        target_span="/workspace/ foo.py:1-1",
+        new_code="LEAD = 2",
+        model_id="gemma4:e4b",
+        session_id="r07-l2-1",
+    )
+    assert res_lead1["filepath"] == " foo.py"
+    assert lead_file.read_text(encoding="utf-8") == "LEAD = 2\n"
+    assert plain_file.read_text(encoding="utf-8") == "PLAIN = 1\n"
+
+    res_lead2 = store.replace_span(
+        repo_path=repo,
+        target_span=f"{res_lead1['filepath']}:1-1",
+        new_code="LEAD = 3",
+        model_id="gemma4:e4b",
+        session_id="r07-l2-1",
+    )
+    assert res_lead2["filepath"] == " foo.py"
+    assert lead_file.read_text(encoding="utf-8") == "LEAD = 3\n"
+    assert plain_file.read_text(encoding="utf-8") == "PLAIN = 1\n"
+
+    # 2. Edit /workspace/foo.py :1-1 -> edits "foo.py ", never touches "foo.py"
+    res_trail = store.replace_span(
+        repo_path=repo,
+        target_span="/workspace/foo.py :1-1",
+        new_code="TRAIL = 2",
+        model_id="gemma4:e4b",
+        session_id="r07-l2-1",
+    )
+    assert res_trail["filepath"] == "foo.py "
+    assert trail_file.read_text(encoding="utf-8") == "TRAIL = 2\n"
+    assert plain_file.read_text(encoding="utf-8") == "PLAIN = 1\n"
+
+    # 3. Edit /workspace/__symwal_surr__/__symwal_surr__/trail :1-1 -> edits "__symwal_surr__/trail "
+    res_surr = store.replace_span(
+        repo_path=repo,
+        target_span="/workspace/__symwal_surr__/__symwal_surr__/trail :1-1",
+        new_code="SURR_TRAIL = 2",
+        model_id="gemma4:e4b",
+        session_id="r07-l2-1",
+    )
+    assert res_surr["filepath"] == "__symwal_surr__/__symwal_surr__/trail "
+    assert surr_trail.read_text(encoding="utf-8") == "SURR_TRAIL = 2\n"
+    assert surr_plain.read_text(encoding="utf-8") == "SURR_PLAIN = 1\n"
+
+    # 4. Certify bare "__symwal_surr__/__symwal_surr__/trail " -> returns "__symwal_surr__/__symwal_surr__/trail :1-1"
+    cert_surr = store.manage_ticket(
+        repo_path=repo,
+        action="certify",
+        model_id="gemma4:e4b",
+        session_id="r07-l2-1",
+        target_span="__symwal_surr__/__symwal_surr__/trail ",
+    )
+    assert cert_surr["certified"] == "__symwal_surr__/__symwal_surr__/trail :1-1"
+    assert cert_surr["span_hash"] == hashlib.sha256(b"SURR_TRAIL = 2").hexdigest()[:16]
+
+    # 5. peek_spans + query_bundle on "/workspace/ foo.py:1-1" records file_sig for " foo.py" (not "foo.py")
+    #    and does NOT evict " foo.py:1-1" on subsequent query_bundle
+    root_resolved = repo.resolve()
+    lead_sig = _current_file_peek_sig(root_resolved, " foo.py", {})
+    plain_sig = _current_file_peek_sig(root_resolved, "foo.py", {})
+    assert lead_sig and plain_sig and lead_sig != plain_sig
+
+    pk_res = store.peek_spans(
+        repo_path=repo,
+        targets=["/workspace/ foo.py:1-1"],
+        model_id="gemma4:e4b",
+        session_id="r07-l2-peek",
+    )
+    assert " foo.py:1-1" in pk_res["peeks"]
+    assert "LEAD = 3" in pk_res["peeks"][" foo.py:1-1"]
+
+    ws_hash, _ = store.repo_db_path(repo)
+    m_conn, _, _ = store._open_model_db("gemma4:e4b")
+    try:
+        row_before = m_conn.execute(
+            "SELECT span_key, file_sig FROM ws_seen_peeks WHERE ws_hash = ? AND session_id = 'r07-l2-peek'",
+            (ws_hash,),
+        ).fetchone()
+    finally:
+        m_conn.close()
+    assert row_before == (" foo.py:1-1", lead_sig)
+
+    store.query_bundle(
+        repo_path=repo,
+        query="LEAD",
+        model_id="gemma4:e4b",
+        session_id="r07-l2-peek",
+    )
+    m_conn, _, _ = store._open_model_db("gemma4:e4b")
+    try:
+        row_after = m_conn.execute(
+            "SELECT span_key, file_sig FROM ws_seen_peeks WHERE ws_hash = ? AND session_id = 'r07-l2-peek' AND span_key = ' foo.py:1-1'",
+            (ws_hash,),
+        ).fetchone()
+    finally:
+        m_conn.close()
+    assert row_after == (" foo.py:1-1", lead_sig)
+
+
+def test_r07_l2_2_sync_sweep_lineage_normalizes_mixed_case_sweep_scope(tmp_path: Path) -> None:
+    store = SymWALStore(tmp_path / "r07_l2_2_store")
+    repo_mixed = tmp_path / "r07_l2_2_repo_mixed"
+    repo_valid = tmp_path / "r07_l2_2_repo_valid"
+    _init_repo(repo_mixed)
+    _init_repo(repo_valid)
+
+    # Seed schema_v11 repo DBs (no schema_v12, no model DBs yet) with ACTIVE 'Sweep:old' and 'sweep:valid'
+    r_mixed, ws_mixed, db_mixed = store._open_repo_db(repo_mixed)
+    try:
+        r_mixed.execute(
+            """
+            INSERT INTO repo_sweep_tickets(
+                ws_hash, repo_root, owner_model, status, supersedes_id, spec_text,
+                superseded_reason, git_diff_stat, session_scope, created_at
+            ) VALUES (?, ?, 'gemma4:e4b', 'ACTIVE', NULL, 'root_cause: Mixed case', '', '', 'Sweep:old', 100.0)
+            """,
+            (ws_mixed, str(repo_mixed)),
+        )
+        r_mixed.execute("DELETE FROM meta WHERE key = 'schema_v12'")
+        r_mixed.commit()
+    finally:
+        r_mixed.close()
+
+    r_valid, ws_valid, db_valid = store._open_repo_db(repo_valid)
+    try:
+        r_valid.execute(
+            """
+            INSERT INTO repo_sweep_tickets(
+                ws_hash, repo_root, owner_model, status, supersedes_id, spec_text,
+                superseded_reason, git_diff_stat, session_scope, created_at
+            ) VALUES (?, ?, 'gemma4:e4b', 'ACTIVE', NULL, 'root_cause: Valid lowercase', '', '', 'sweep:valid', 100.0)
+            """,
+            (ws_valid, str(repo_valid)),
+        )
+        r_valid.execute("DELETE FROM meta WHERE key = 'schema_v12'")
+        r_valid.commit()
+    finally:
+        r_valid.close()
+
+    assert list(store.models_dir.glob("*.sqlite")) == []
+
+    store.sync_sweep_lineage_from_models()
+
+    # Read directly via sqlite3.connect to confirm sync_sweep_lineage_from_models normalized it without _open_repo_db
+    c_mixed = sqlite3.connect(str(db_mixed), timeout=5.0)
+    try:
+        mixed_row = c_mixed.execute(
+            "SELECT session_scope, status FROM repo_sweep_tickets ORDER BY id DESC LIMIT 1"
+        ).fetchone()
+    finally:
+        c_mixed.close()
+    assert mixed_row == ("", "ACTIVE")
+
+    c_valid = sqlite3.connect(str(db_valid), timeout=5.0)
+    try:
+        valid_row = c_valid.execute(
+            "SELECT session_scope, status FROM repo_sweep_tickets ORDER BY id DESC LIMIT 1"
+        ).fetchone()
+    finally:
+        c_valid.close()
+    assert valid_row == ("sweep:valid", "ACTIVE")

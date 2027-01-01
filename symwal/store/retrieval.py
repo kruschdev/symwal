@@ -44,31 +44,34 @@ def _entry_filepath(entry: str) -> str:
 
 
 def _split_target_span(root_resolved: Path, raw_target: str) -> tuple[str, str]:
-    pk_s = raw_target.strip()
-    if not pk_s:
+    pk_s = raw_target or ""
+    if not pk_s.strip():
         return "", ""
-    m = re.match(r"^(.*):(\d+(?:-\d+)?)$", pk_s)
+    m = re.match(r"^(.*):(\s*\d+(?:\s*-\s*\d+)?)\s*$", pk_s)
     if m:
-        head_p = m.group(1)
-        return (head_p if is_canonical_sqlite_safe_path(head_p) else head_p.strip()), m.group(2)
+        return m.group(1), m.group(2).strip()
     if ":" in pk_s:
-        cand_rel = pk_s.lstrip("/")
-        cand_rel_ws = cand_rel.removeprefix("workspace/") if cand_rel.startswith("workspace/") else cand_rel
+        cand_rel = pk_s if is_canonical_sqlite_safe_path(pk_s) else pk_s.lstrip("/")
+        cand_rel_ws = (
+            cand_rel.removeprefix("workspace/")
+            if cand_rel.startswith("workspace/") and not is_canonical_sqlite_safe_path(cand_rel)
+            else cand_rel
+        )
         cand_exists = False
         if "\x00" not in pk_s:
             with contextlib.suppress(OSError, ValueError):
                 if Path(pk_s).is_absolute():
                     abs_c = Path(pk_s).resolve()
                     cand_exists = abs_c.is_relative_to(root_resolved) and abs_c.exists()
-                if not cand_exists and cand_rel:
+                if not cand_exists and cand_rel and cand_rel.strip():
                     res_c = _resolve_repo_path(root_resolved, cand_rel)
                     cand_exists = bool(res_c is not None and res_c[1].exists())
-                if not cand_exists and cand_rel_ws != cand_rel and cand_rel_ws:
+                if not cand_exists and cand_rel_ws != cand_rel and cand_rel_ws and cand_rel_ws.strip():
                     res_ws = _resolve_repo_path(root_resolved, cand_rel_ws)
                     cand_exists = bool(res_ws is not None and res_ws[1].exists())
         if not cand_exists:
             head, tail = pk_s.rsplit(":", 1)
-            return head.strip(), tail.strip()
+            return head, tail.strip()
     return pk_s, ""
 
 
@@ -721,7 +724,7 @@ class StoreRetrievalMixin:
                                 el = sl + 119
                         else:
                             sl, el = 1, 120
-                        rel_clean = rel_raw.lstrip("/")
+                        rel_clean = rel_raw if is_canonical_sqlite_safe_path(rel_raw) else rel_raw.lstrip("/")
                         if (
                             rel_clean.startswith("workspace/")
                             and not is_canonical_sqlite_safe_path(rel_clean)

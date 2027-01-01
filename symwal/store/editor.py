@@ -172,21 +172,24 @@ class StoreEditorMixin:
         """Syntax-checked, gutter-stripped line-span replacement with `EDIT_APPLIED_MUST_RUN_AUDIT_NEXT` gate (`p62/p63`)."""
         repo_root = self.resolve_repo_root(repo_path)
         root_resolved = repo_root.resolve()
-        ts_s = target_span.strip()
-        m_ts = re.match(r"^(.*):(\d+(?:-\d+)?)$", ts_s)
+        raw_ts = target_span or ""
+        if not raw_ts.strip():
+            raise ValueError(f"Forbidden or malformed target_span: {target_span}")
+        m_ts = re.match(r"^(.*):(\s*\d+(?:\s*-\s*\d+)?)\s*$", raw_ts)
         if m_ts:
-            rel_p, rng = m_ts.group(1), m_ts.group(2)
+            rel_p, rng = m_ts.group(1), m_ts.group(2).strip()
         else:
-            rel_p, _, rng = ts_s.rpartition(":")
+            rel_p, _, rng = raw_ts.rpartition(":")
+            rng = rng.strip()
         if not is_canonical_sqlite_safe_path(rel_p):
-            rel_p = rel_p.strip().lstrip("/")
+            rel_p = rel_p.lstrip("/")
         if (
             rel_p.startswith("workspace/")
             and not is_canonical_sqlite_safe_path(rel_p)
             and not (root_resolved / rel_p).exists()
         ):
             rel_p = rel_p.removeprefix("workspace/")
-        if not rel_p or not rng or "\x00" in rel_p:
+        if not rel_p or not rel_p.strip() or not rng or "\x00" in rel_p:
             raise ValueError(f"Forbidden or malformed target_span: {target_span}")
         cand_rel = rel_p
         if is_canonical_sqlite_safe_path(rel_p):
@@ -493,12 +496,14 @@ class StoreEditorMixin:
             now = time.time()
             if action == "certify":
                 root_resolved = repo_root.resolve()
-                ts_s = target_span.strip()
-                m_ts = re.match(r"^(.*):(\d+(?:-\d+)?)$", ts_s)
+                raw_ts = target_span or ""
+                if not raw_ts.strip():
+                    raise ValueError(f"Malformed target_span: {target_span}")
+                m_ts = re.match(r"^(.*):(\s*\d+(?:\s*-\s*\d+)?)\s*$", raw_ts)
                 if m_ts:
-                    rel, span = m_ts.group(1), m_ts.group(2)
-                elif ":" in ts_s:
-                    cand = ts_s.lstrip("/")
+                    rel, span = m_ts.group(1), m_ts.group(2).strip()
+                elif ":" in raw_ts:
+                    cand = raw_ts if is_canonical_sqlite_safe_path(raw_ts) else raw_ts.lstrip("/")
                     if (
                         cand.startswith("workspace/")
                         and not is_canonical_sqlite_safe_path(cand)
@@ -506,7 +511,7 @@ class StoreEditorMixin:
                     ):
                         cand = cand.removeprefix("workspace/")
                     cand_exists = False
-                    if cand and "\x00" not in cand:
+                    if cand and cand.strip() and "\x00" not in cand:
                         with contextlib.suppress(OSError, ValueError):
                             if not is_canonical_sqlite_safe_path(cand):
                                 cand_p = root_resolved / cand
@@ -517,22 +522,23 @@ class StoreEditorMixin:
                                 res_c = _resolve_repo_path(root_resolved, cand)
                                 cand_exists = bool(res_c is not None and res_c[1].exists())
                     if cand_exists:
-                        rel, span = ts_s, ""
+                        rel, span = raw_ts, ""
                     else:
-                        rel, sep, span = ts_s.rpartition(":")
-                        if sep and not span.strip():
+                        rel, sep, span = raw_ts.rpartition(":")
+                        span = span.strip()
+                        if sep and not span:
                             raise ValueError(f"Malformed line range in target_span: {target_span}")
                 else:
-                    rel, span = ts_s, ""
+                    rel, span = raw_ts, ""
                 if not is_canonical_sqlite_safe_path(rel):
-                    rel = rel.strip().lstrip("/")
+                    rel = rel.lstrip("/")
                 if (
                     rel.startswith("workspace/")
                     and not is_canonical_sqlite_safe_path(rel)
                     and not (root_resolved / rel).exists()
                 ):
                     rel = rel.removeprefix("workspace/")
-                if not rel or "\x00" in rel:
+                if not rel or not rel.strip() or "\x00" in rel:
                     raise ValueError(f"Malformed target_span: {target_span}")
                 cand_rel = rel
                 if is_canonical_sqlite_safe_path(rel):
