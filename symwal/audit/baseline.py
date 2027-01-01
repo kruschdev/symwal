@@ -16,6 +16,7 @@ import threading
 import uuid
 from collections import Counter
 from pathlib import Path
+from typing import Any
 
 try:
     from symwal.config import SCRATCH_NAME_RE
@@ -779,22 +780,17 @@ def _snapshot_and_swap_to_baseline(
     return True, root_resolved, saved_entries, deleted_touched, swapped_state
 
 
-def _restore_worktree_snapshot(
+def _restore_worktree_snapshot_inner(
     root_resolved: Path,
     saved_entries: dict[str, tuple[str, bytes | str, int]],
     deleted_touched: set[str],
     swapped_state: dict[str, tuple[str, bytes | str | None]],
-) -> None:
-    """Restore each swapped file independently while avoiding clobbering detectable concurrent external edits.
-
-    Defers `SIGINT` / `KeyboardInterrupt` until every swapped path has been restored/attempted,
-    retrying an interrupted entry once before replaying the original interrupt or handler.
-    Raises `OSError` if any swapped path failed to restore after attempting all remaining paths.
-    """
+) -> tuple[tuple[int, object] | None, Any, KeyboardInterrupt | None, list[tuple[str, OSError]]]:
+    """Run guarded snapshot restoration and return deferred signal/error state without raising."""
     restore_errors: list[tuple[str, OSError]] = []
     pending_interrupt: KeyboardInterrupt | None = None
     deferred_sigint_args: tuple[int, object] | None = None
-    prev_sigint = None
+    prev_sigint: Any = None
     installed_sigint = False
 
     def _defer_sigint(signum: int, frame: object) -> None:
@@ -841,12 +837,14 @@ def _restore_worktree_snapshot(
     last_interrupted_idx = -1
     entry_retries = 0
     setup_retries = 0
-    try_install_sigint = threading.current_thread() is threading.main_thread()
+    try_install_sigint: bool | None = None
+    in_restore_entry = False
     done = False
     try:
         while not done:
-            in_restore_entry = False
             try:
+                if try_install_sigint is None:
+                    try_install_sigint = threading.current_thread() is threading.main_thread()
                 if try_install_sigint and not installed_sigint:
                     try:
                         current_sigint = signal.getsignal(signal.SIGINT)
@@ -875,9 +873,11 @@ def _restore_worktree_snapshot(
                     in_restore_entry = False
                 done = True
             except KeyboardInterrupt as ki:
+                was_in_entry = in_restore_entry
+                in_restore_entry = False
                 if pending_interrupt is None:
                     pending_interrupt = ki
-                if in_restore_entry:
+                if was_in_entry:
                     if idx == last_interrupted_idx:
                         entry_retries += 1
                     else:
@@ -895,6 +895,36 @@ def _restore_worktree_snapshot(
             installed_sigint or signal.getsignal(signal.SIGINT) is _defer_sigint
         ):
             signal.signal(signal.SIGINT, prev_sigint)
+
+    return deferred_sigint_args, prev_sigint, pending_interrupt, restore_errors
+
+
+def _restore_worktree_snapshot(
+    root_resolved: Path,
+    saved_entries: dict[str, tuple[str, bytes | str, int]],
+    deleted_touched: set[str],
+    swapped_state: dict[str, tuple[str, bytes | str | None]],
+) -> None:
+    """Restore each swapped file independently while avoiding clobbering detectable concurrent external edits.
+
+    Defers `SIGINT` / `KeyboardInterrupt` until every swapped path has been restored/attempted,
+    retrying an interrupted entry once before replaying the original interrupt or handler.
+    Raises `OSError` if any swapped path failed to restore after attempting all remaining paths.
+    """
+    try:
+        deferred_sigint_args, prev_sigint, pending_interrupt, restore_errors = (
+            _restore_worktree_snapshot_inner(
+                root_resolved, saved_entries, deleted_touched, swapped_state
+            )
+        )
+    except KeyboardInterrupt as outer_ki:
+        deferred_sigint_args, prev_sigint, pending_interrupt, restore_errors = (
+            _restore_worktree_snapshot_inner(
+                root_resolved, saved_entries, deleted_touched, swapped_state
+            )
+        )
+        if pending_interrupt is None:
+            pending_interrupt = outer_ki
 
     if deferred_sigint_args is not None:
         if callable(prev_sigint):

@@ -2175,7 +2175,7 @@ def test_r05_l3_1_restore_worktree_snapshot_loop_header_interrupt(tmp_path: Path
         if (
             not fired
             and event == "line"
-            and frame.f_code.co_name == "_restore_worktree_snapshot"
+            and frame.f_code.co_name in {"_restore_worktree_snapshot", "_restore_worktree_snapshot_inner"}
             and frame.f_locals.get("idx") == 1
         ):
             src_line = linecache.getline(frame.f_code.co_filename, frame.f_lineno).strip()
@@ -2359,7 +2359,7 @@ def test_r06_l3_1_restore_worktree_snapshot_survives_sigint_during_init_and_repl
         if (
             not fired
             and event == "line"
-            and frame.f_code.co_name == "_restore_worktree_snapshot"
+            and frame.f_code.co_name in {"_restore_worktree_snapshot", "_restore_worktree_snapshot_inner"}
         ):
             src_line = linecache.getline(frame.f_code.co_filename, frame.f_lineno).strip()
             if "signal.getsignal(signal.SIGINT)" in src_line:
@@ -2538,3 +2538,133 @@ def test_r06_l3_2_overload_vararg_and_varkwarg_slot_collisions() -> None:
         )
         == []
     )
+
+
+# ---------------------------------------------------------------------------
+# Dual-Audit R07 Lens 3 P1 regression tests (L3-1)
+# ---------------------------------------------------------------------------
+
+
+def test_r07_l3_1_restore_worktree_snapshot_survives_sigint_on_every_preamble_line(
+    tmp_path: Path,
+) -> None:
+    import inspect
+    import linecache
+
+    # Verify `_restore_worktree_snapshot` has zero preamble statements before its outer `try:`
+    fn_tree = ast.parse(inspect.getsource(baseline_mod._restore_worktree_snapshot))
+    fn_def = fn_tree.body[0]
+    assert isinstance(fn_def, ast.FunctionDef)
+    non_doc_stmts = [
+        stmt
+        for stmt in fn_def.body
+        if not (
+            isinstance(stmt, ast.Expr)
+            and isinstance(stmt.value, ast.Constant)
+            and isinstance(stmt.value.value, str)
+        )
+    ]
+    assert non_doc_stmts and isinstance(non_doc_stmts[0], ast.Try)
+
+    ws = tmp_path / "repo_r07_l3_1"
+    (ws / "pkg").mkdir(parents=True)
+    _init_git_repo(ws)
+
+    (ws / "pkg" / "__init__.py").write_text("", encoding="utf-8")
+    for idx in (1, 2, 3):
+        (ws / "pkg" / f"f{idx}.py").write_text(f"VAL = {idx}\n", encoding="utf-8")
+    _commit_all(ws)
+
+    for idx in (1, 2, 3):
+        (ws / "pkg" / f"f{idx}.py").write_text(f"VAL = {idx * 100}\n", encoding="utf-8")
+
+    ok, root_resolved, saved_entries, deleted_touched, swapped_state = (
+        baseline_mod._snapshot_and_swap_to_baseline(
+            ws, "_swegemma_baseline", ["pkg/f1.py", "pkg/f2.py", "pkg/f3.py"], []
+        )
+    )
+    assert ok is True
+
+    target_fns = {"_restore_worktree_snapshot", "_restore_worktree_snapshot_inner"}
+    orig_handler = signal.getsignal(signal.SIGINT)
+    signal.signal(signal.SIGINT, signal.default_int_handler)
+    old_trace = sys.gettrace()
+    try:
+        # 1. Discover every executed line from function entry through the restore loop
+        seen_lines: list[tuple[str, int, str]] = []
+        seen_set: set[tuple[str, int]] = set()
+
+        def _discover(frame, event, _arg):
+            if event == "line" and frame.f_code.co_name in target_fns:
+                key = (frame.f_code.co_name, frame.f_lineno)
+                if key not in seen_set:
+                    seen_set.add(key)
+                    src = linecache.getline(frame.f_code.co_filename, frame.f_lineno).strip()
+                    seen_lines.append((frame.f_code.co_name, frame.f_lineno, src))
+            return _discover
+
+        sys.settrace(_discover)
+        try:
+            baseline_mod._restore_worktree_snapshot(
+                root_resolved, saved_entries, deleted_touched, swapped_state
+            )
+        finally:
+            sys.settrace(old_trace)
+
+        assert seen_lines[0][0] == "_restore_worktree_snapshot"
+        # Python 3.12+ emits a debugger-only `NOP` line event for the outer `try:` keyword
+        # before the exception table starts (it performs no work and never checks signals);
+        # every other line in `_restore_worktree_snapshot` and EVERY line (including preamble
+        # and inner `try:` lines) of `_restore_worktree_snapshot_inner` must survive SIGINT.
+        inject_targets = [
+            entry
+            for idx_line, entry in enumerate(seen_lines)
+            if not (idx_line == 0 and entry[0] == "_restore_worktree_snapshot" and entry[2] == "try:")
+        ]
+
+        assert any(fn == "_restore_worktree_snapshot" for fn, _, _ in inject_targets)
+        assert any(fn == "_restore_worktree_snapshot_inner" for fn, _, _ in inject_targets)
+        assert any("restore_errors:" in src for _, _, src in inject_targets)
+        assert any("while not done:" in src for _, _, src in inject_targets)
+        assert any("while idx < len(items):" in src for _, _, src in inject_targets)
+        assert len(inject_targets) >= 20
+
+        # 2. Inject a real SIGINT on every single discovered line and verify full restoration
+        for target_fn, target_lineno, target_src in inject_targets:
+            for idx in (1, 2, 3):
+                (ws / "pkg" / f"f{idx}.py").write_text(f"VAL = {idx}\n", encoding="utf-8")
+
+            fired = False
+
+            def _inject(frame, event, _arg, _fn=target_fn, _ln=target_lineno):
+                nonlocal fired
+                if (
+                    not fired
+                    and event == "line"
+                    and frame.f_code.co_name == _fn
+                    and frame.f_lineno == _ln
+                ):
+                    fired = True
+                    signal.raise_signal(signal.SIGINT)
+                return _inject
+
+            sys.settrace(_inject)
+            try:
+                with pytest.raises(KeyboardInterrupt):
+                    baseline_mod._restore_worktree_snapshot(
+                        root_resolved, saved_entries, deleted_touched, swapped_state
+                    )
+            finally:
+                sys.settrace(old_trace)
+
+            assert fired is True, f"trace never fired on {target_fn}:{target_lineno} ({target_src})"
+            assert (
+                signal.getsignal(signal.SIGINT) is signal.default_int_handler
+            ), f"SIGINT handler leaked on {target_fn}:{target_lineno} ({target_src})"
+            for idx in (1, 2, 3):
+                assert (
+                    (ws / "pkg" / f"f{idx}.py").read_text(encoding="utf-8") == f"VAL = {idx * 100}\n"
+                ), f"pkg/f{idx}.py not restored on {target_fn}:{target_lineno} ({target_src})"
+    finally:
+        sys.settrace(old_trace)
+        signal.signal(signal.SIGINT, orig_handler)
