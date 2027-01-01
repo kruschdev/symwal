@@ -611,7 +611,7 @@ def handle_jsonrpc_request(req: Any, store: SymWALStore) -> dict[str, Any] | Non
             "result": {
                 "protocolVersion": "2024-11-05",
                 "capabilities": {"tools": {"listChanged": False}},
-                "serverInfo": {"name": "symwal", "version": "0.1.0"},
+                "serverInfo": {"name": "symwal", "version": "0.1.1"},
             },
         }
 

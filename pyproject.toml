@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "symwal"
-version = "0.1.0"
+version = "0.1.1"
 description = "Zero-dependency SQLite WAL + FTS5 + Personalized PageRank symbol graph, AST docstring-folding auto-peek, symtable + pytest auditor, and persistent per-model procedural memory MCP server for AI coding agents."
 readme = "README.md"
 license = "Apache-2.0"

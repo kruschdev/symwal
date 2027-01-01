@@ -149,7 +149,7 @@ def test_mcp_jsonrpc_and_cli_standalone(tmp_path: Path, capsys) -> None:
     _init_git_repo(repo)
 
     init_resp = handle_jsonrpc_request({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}, store)
-    assert init_resp["result"]["serverInfo"] == {"name": "symwal", "version": "0.1.0"}
+    assert init_resp["result"]["serverInfo"] == {"name": "symwal", "version": "0.1.1"}
 
     list_resp = handle_jsonrpc_request({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}, store)
     tools = list_resp["result"]["tools"]

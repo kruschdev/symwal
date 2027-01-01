@@ -56,7 +56,7 @@ jobs:
           import json, sys
           lines = [json.loads(ln) for ln in sys.stdin if ln.strip()]
           assert len(lines) == 2, lines
-          assert lines[0]["result"]["serverInfo"] == {"name": "symwal", "version": "0.1.0"}, lines[0]
+          assert lines[0]["result"]["serverInfo"] == {"name": "symwal", "version": "0.1.1"}, lines[0]
           names = [t["name"] for t in lines[1]["result"]["tools"]]
           assert names == ["symwal_bundle", "symwal_peek", "symwal_ticket", "symwal_audit", "symwal_memory"], names
           print("MCP smoke test passed:", lines[0]["result"]["serverInfo"], names)
