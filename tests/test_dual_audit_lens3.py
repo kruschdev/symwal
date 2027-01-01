@@ -2668,3 +2668,89 @@ def test_r07_l3_1_restore_worktree_snapshot_survives_sigint_on_every_preamble_li
     finally:
         sys.settrace(old_trace)
         signal.signal(signal.SIGINT, orig_handler)
+
+
+# ---------------------------------------------------------------------------
+# Dual-Audit R08 Lens 3 P1 regression tests (L3-1)
+# ---------------------------------------------------------------------------
+
+
+def test_r08_l3_1_restore_worktree_snapshot_survives_custom_systemexit_sigint_on_preamble(
+    tmp_path: Path,
+) -> None:
+    import linecache
+
+    ws = tmp_path / "repo_r08_l3_1"
+    (ws / "pkg").mkdir(parents=True)
+    _init_git_repo(ws)
+
+    (ws / "pkg" / "__init__.py").write_text("", encoding="utf-8")
+    for idx in (1, 2, 3):
+        (ws / "pkg" / f"f{idx}.py").write_text(f"VAL = {idx}\n", encoding="utf-8")
+    _commit_all(ws)
+
+    for idx in (1, 2, 3):
+        (ws / "pkg" / f"f{idx}.py").write_text(f"VAL = {idx * 100}\n", encoding="utf-8")
+
+    ok, root_resolved, saved_entries, deleted_touched, swapped_state = (
+        baseline_mod._snapshot_and_swap_to_baseline(
+            ws, "_swegemma_baseline", ["pkg/f1.py", "pkg/f2.py", "pkg/f3.py"], []
+        )
+    )
+    assert ok is True
+
+    def _exit_handler(sig: int, frame: object) -> None:
+        raise SystemExit(130)
+
+    orig_handler = signal.getsignal(signal.SIGINT)
+    signal.signal(signal.SIGINT, _exit_handler)
+    try:
+        # Inject SIGINT raising SystemExit(130) on:
+        # 1. Pre-try preamble line (`restore_errors:`) -> exercises outer `_restore_worktree_snapshot` catch
+        # 2. Inner preamble line (`threading.current_thread()`) before `signal.signal` -> exercises inner catch
+        # 3. Mid-restore line (`_restore_one(`) -> exercises deferred SIGINT replay via `_exit_handler`
+        targets = (
+            ("outer_preamble", "restore_errors:"),
+            ("inner_preamble", "threading.current_thread()"),
+            ("mid_restore", "_restore_one("),
+        )
+        for label, needle in targets:
+            for idx in (1, 2, 3):
+                (ws / "pkg" / f"f{idx}.py").write_text(f"VAL = {idx}\n", encoding="utf-8")
+
+            fired = False
+
+            def _trace_inject(frame, event, _arg, _needle=needle):
+                nonlocal fired
+                if (
+                    not fired
+                    and event == "line"
+                    and frame.f_code.co_name == "_restore_worktree_snapshot_inner"
+                ):
+                    src_line = linecache.getline(frame.f_code.co_filename, frame.f_lineno).strip()
+                    if _needle in src_line:
+                        fired = True
+                        signal.raise_signal(signal.SIGINT)
+                return _trace_inject
+
+            sys.settrace(_trace_inject)
+            try:
+                with pytest.raises(SystemExit) as exc_info:
+                    baseline_mod._restore_worktree_snapshot(
+                        root_resolved, saved_entries, deleted_touched, swapped_state
+                    )
+            finally:
+                sys.settrace(None)
+
+            assert fired is True, f"trace never fired for {label} ({needle!r})"
+            assert exc_info.value.code == 130, f"unexpected exit code for {label}: {exc_info.value.code!r}"
+            assert (
+                signal.getsignal(signal.SIGINT) is _exit_handler
+            ), f"SIGINT handler not restored after {label}"
+            for idx in (1, 2, 3):
+                assert (
+                    (ws / "pkg" / f"f{idx}.py").read_text(encoding="utf-8") == f"VAL = {idx * 100}\n"
+                ), f"pkg/f{idx}.py not restored after {label}"
+    finally:
+        sys.settrace(None)
+        signal.signal(signal.SIGINT, orig_handler)

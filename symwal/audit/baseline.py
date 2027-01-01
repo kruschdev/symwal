@@ -785,10 +785,10 @@ def _restore_worktree_snapshot_inner(
     saved_entries: dict[str, tuple[str, bytes | str, int]],
     deleted_touched: set[str],
     swapped_state: dict[str, tuple[str, bytes | str | None]],
-) -> tuple[tuple[int, object] | None, Any, KeyboardInterrupt | None, list[tuple[str, OSError]]]:
+) -> tuple[tuple[int, object] | None, Any, BaseException | None, list[tuple[str, OSError]]]:
     """Run guarded snapshot restoration and return deferred signal/error state without raising."""
     restore_errors: list[tuple[str, OSError]] = []
-    pending_interrupt: KeyboardInterrupt | None = None
+    pending_interrupt: BaseException | None = None
     deferred_sigint_args: tuple[int, object] | None = None
     prev_sigint: Any = None
     installed_sigint = False
@@ -872,7 +872,7 @@ def _restore_worktree_snapshot_inner(
                     entry_retries = 0
                     in_restore_entry = False
                 done = True
-            except KeyboardInterrupt as ki:
+            except (KeyboardInterrupt, SystemExit) as ki:
                 was_in_entry = in_restore_entry
                 in_restore_entry = False
                 if pending_interrupt is None:
@@ -907,7 +907,7 @@ def _restore_worktree_snapshot(
 ) -> None:
     """Restore each swapped file independently while avoiding clobbering detectable concurrent external edits.
 
-    Defers `SIGINT` / `KeyboardInterrupt` until every swapped path has been restored/attempted,
+    Defers `SIGINT` / `KeyboardInterrupt` / `SystemExit` until every swapped path has been restored/attempted,
     retrying an interrupted entry once before replaying the original interrupt or handler.
     Raises `OSError` if any swapped path failed to restore after attempting all remaining paths.
     """
@@ -917,7 +917,7 @@ def _restore_worktree_snapshot(
                 root_resolved, saved_entries, deleted_touched, swapped_state
             )
         )
-    except KeyboardInterrupt as outer_ki:
+    except (KeyboardInterrupt, SystemExit) as outer_ki:
         deferred_sigint_args, prev_sigint, pending_interrupt, restore_errors = (
             _restore_worktree_snapshot_inner(
                 root_resolved, saved_entries, deleted_touched, swapped_state
